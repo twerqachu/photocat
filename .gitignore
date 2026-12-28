@@ -1,0 +1,37 @@
+# Swift / Xcode / Build artifacts
+.build/
+.swiftpm/
+build/
+DerivedData/
+*.xcodeproj/
+*.xcworkspace/
+xcuserdata/
+*.moved-aside
+*.pbxuser
+*.mode1v3
+*.mode2v3
+*.perspectivev3
+
+# Python / VLM environment
+.vlm_venv/
+__pycache__/
+*.py[cod]
+
+# Large downloaded AI model weights (~1 GB)
+Resources/Models/
+*.onnx
+*.onnx.data
+*.safetensors
+
+# Local databases & caches
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
