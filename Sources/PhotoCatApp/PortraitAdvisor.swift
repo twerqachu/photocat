@@ -239,22 +239,16 @@ struct PortraitHUDTogglePill: View {
     var activeFaceIndex: Int = 0
     var onZoomToFace: (() -> Void)? = nil
 
-    private var revertCapsuleButton: some View {
+    private var revertIconButton: some View {
         Button {
             state.resetPortraitSuggestions()
         } label: {
-            HStack(spacing: 3.5) {
-                Image(systemName: "arrow.counterclockwise")
-                    .font(.system(size: 9.5, weight: .semibold))
-                Text("Revert")
-                    .font(.system(size: 10, weight: .semibold))
-            }
-            .foregroundColor(PCTheme.rejectRed)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 2.5)
-            .background(PCTheme.rejectRed.opacity(0.16))
-            .clipShape(Capsule())
-            .overlay(Capsule().strokeBorder(PCTheme.rejectRed.opacity(0.38), lineWidth: 1))
+            Image(systemName: "arrow.counterclockwise")
+                .font(.system(size: 10, weight: .semibold))
+                .foregroundColor(PCTheme.rejectRed)
+                .frame(width: 22, height: 22)
+                .background(Circle().fill(PCTheme.rejectRed.opacity(0.16)))
+                .overlay(Circle().strokeBorder(PCTheme.rejectRed.opacity(0.38), lineWidth: 1))
         }
         .buttonStyle(.plain)
         .pointingHand()
@@ -270,77 +264,65 @@ struct PortraitHUDTogglePill: View {
             let faceCount = max(1, report.faces.count)
             let clampedIdx = activeFaceIndex % faceCount
 
-            HStack(spacing: 6) {
+            HStack(spacing: 4) {
                 if let onZoomToFace {
                     Button(action: onZoomToFace) {
-                        HStack(spacing: 4) {
+                        if faceCount > 1 {
+                            HStack(spacing: 3) {
+                                Image(systemName: isZoomedOnFace ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("\(clampedIdx + 1)/\(faceCount)")
+                                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
+                            }
+                            .foregroundColor(isZoomedOnFace ? PCTheme.accentForeground : PCTheme.accentWarm)
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                            .background(isZoomedOnFace ? PCTheme.accentWarm : PCTheme.accentWarmSoft)
+                            .clipShape(Capsule())
+                        } else {
                             Image(systemName: isZoomedOnFace ? "arrow.down.right.and.arrow.up.left" : "viewfinder")
                                 .font(.system(size: 10, weight: .semibold))
-                            Text(faceCount > 1 ? "Face \(clampedIdx + 1)/\(faceCount)" : "Face")
-                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundColor(isZoomedOnFace ? PCTheme.accentForeground : PCTheme.accentWarm)
+                                .frame(width: 22, height: 22)
+                                .background(Circle().fill(isZoomedOnFace ? PCTheme.accentWarm : PCTheme.accentWarmSoft))
                         }
-                        .foregroundColor(isZoomedOnFace ? PCTheme.accentForeground : PCTheme.accentWarm)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2.5)
-                        .background(isZoomedOnFace ? PCTheme.accentWarm : PCTheme.accentWarmSoft)
-                        .clipShape(Capsule())
                     }
                     .buttonStyle(.plain)
                     .pointingHand()
-                    .help(faceCount > 1 ? "Zoom to next detected face" : "Zoom to detected face")
+                    .help(faceCount > 1 ? "Zoom to next detected face (\(clampedIdx + 1)/\(faceCount))" : "Zoom to detected face")
                 }
 
                 if hasSuggestions {
-                    if onZoomToFace != nil {
-                        PCHairline(vertical: true).frame(height: 12)
-                    }
-                    HStack(spacing: 4) {
-                        Image(systemName: "sparkles")
-                            .font(.system(size: 10, weight: .semibold))
-                            .foregroundColor(PCTheme.accentWarm)
-                        Text("Portrait · \(report.suggestions.count)")
-                            .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(.white)
-                    }
-
-                    PCHairline(vertical: true).frame(height: 12)
-
                     if !allApplied {
                         Button {
                             state.applyAllPortraitSuggestions()
                         } label: {
-                            Text("Apply All")
-                                .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(PCTheme.accentForeground)
-                                .padding(.horizontal, 7)
-                                .padding(.vertical, 2.5)
-                                .background(PCTheme.accentWarm)
-                                .clipShape(Capsule())
+                            HStack(spacing: 3) {
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 10, weight: .semibold))
+                                Text("\(report.suggestions.count)")
+                                    .font(.system(size: 10, weight: .bold).monospacedDigit())
+                            }
+                            .foregroundColor(PCTheme.accentForeground)
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                            .background(PCTheme.accentWarm)
+                            .clipShape(Capsule())
                         }
                         .buttonStyle(.plain)
                         .pointingHand()
-
-                        if hasAnyApplied {
-                            Button {
-                                state.resetPortraitSuggestions()
-                            } label: {
-                                Image(systemName: "arrow.counterclockwise")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundColor(PCTheme.rejectRed)
-                                    .frame(width: 20, height: 20)
-                                    .background(Circle().fill(PCTheme.rejectRed.opacity(0.16)))
-                                    .overlay(Circle().strokeBorder(PCTheme.rejectRed.opacity(0.38), lineWidth: 1))
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHand()
-                            .help("Revert Portrait Retouch")
-                        }
+                        .help("Apply \(report.suggestions.count) Portrait Suggestions")
                     } else {
-                        Text("Applied")
-                            .font(.system(size: 10, weight: .semibold))
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .bold))
                             .foregroundColor(PCTheme.pickGreen)
+                            .frame(width: 22, height: 22)
+                            .background(Circle().fill(PCTheme.pickGreen.opacity(0.16)))
+                            .help("Portrait Suggestions Applied")
+                    }
 
-                        revertCapsuleButton
+                    if hasAnyApplied {
+                        revertIconButton
                     }
 
                     Button {
@@ -351,25 +333,21 @@ struct PortraitHUDTogglePill: View {
                         Image(systemName: state.showPortraitAnnotations ? "eye.fill" : "eye.slash")
                             .font(.system(size: 10.5))
                             .foregroundColor(state.showPortraitAnnotations ? PCTheme.textPrimary : PCTheme.textMuted)
-                            .frame(width: 20, height: 20)
+                            .frame(width: 22, height: 22)
                             .background(Circle().fill(Color.white.opacity(0.08)))
                     }
                     .buttonStyle(.plain)
                     .pointingHand()
-                    .help(state.showPortraitAnnotations ? "Hide Portrait Annotations" : "Show Portrait Annotations")
+                    .help(state.showPortraitAnnotations ? "Hide Annotations" : "Show Annotations")
                 } else if hasAnyApplied {
-                    if onZoomToFace != nil {
-                        PCHairline(vertical: true).frame(height: 12)
-                    }
-                    revertCapsuleButton
+                    revertIconButton
                 }
             }
-            .frame(height: 20)
-            .padding(.horizontal, 9)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 4)
             .background(Capsule().fill(.ultraThinMaterial))
             .background(Capsule().fill(Color.black.opacity(0.55)))
-            .overlay(Capsule().strokeBorder(PCTheme.accentWarm.opacity(0.35), lineWidth: 1))
+            .overlay(Capsule().strokeBorder(PCTheme.accentWarm.opacity(0.32), lineWidth: 1))
             .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
         }
     }
