@@ -5,6 +5,12 @@
 #include <sqlite3.h>
 #include <sys/stat.h>
 #include <time.h>
+#ifdef _WIN32
+#include <direct.h>
+#define PC_MKDIR(p) _mkdir(p)
+#else
+#define PC_MKDIR(p) mkdir((p), 0755)
+#endif
 
 struct pc_catalog {
     sqlite3 *db;
@@ -27,13 +33,18 @@ static void pc_mkdir_p(const char *path) {
     size_t len = strlen(tmp);
     if (len > 1 && tmp[len - 1] == '/') tmp[len - 1] = '\0';
     for (char *p = tmp + 1; *p; p++) {
-        if (*p == '/') {
+        if (*p == '/'
+#ifdef _WIN32
+            || *p == '\\'
+#endif
+        ) {
+            char sep = *p;
             *p = '\0';
-            mkdir(tmp, 0755);
-            *p = '/';
+            PC_MKDIR(tmp);
+            *p = sep;
         }
     }
-    mkdir(tmp, 0755);
+    PC_MKDIR(tmp);
 }
 
 static void pc_split_path(const char *path, char *folder, size_t fcap, char *name, size_t ncap) {

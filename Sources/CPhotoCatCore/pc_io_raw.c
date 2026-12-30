@@ -65,7 +65,11 @@ static void pc_fill_exif_from_libraw(libraw_data_t *lr, const char *path, pc_exi
     if (lr->other.timestamp > 0) {
         time_t t = (time_t)lr->other.timestamp;
         struct tm tmb;
-        if (localtime_r(&t, &tmb)) {
+#ifdef _WIN32
+        if (localtime_s(&tmb, &t) == 0) {
+#else
+        if (localtime_r(&t, &tmb) != NULL) {
+#endif
             strftime(out_exif->date_taken, sizeof(out_exif->date_taken), "%Y-%m-%d %H:%M:%S", &tmb);
         }
     }

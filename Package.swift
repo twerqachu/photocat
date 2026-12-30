@@ -1,5 +1,14 @@
 // swift-tools-version: 5.10
+import Foundation
 import PackageDescription
+
+let fm = FileManager.default
+let brewPrefix: String = {
+    if let env = ProcessInfo.processInfo.environment["HOMEBREW_PREFIX"], !env.isEmpty {
+        return env
+    }
+    return fm.fileExists(atPath: "/opt/homebrew/opt") ? "/opt/homebrew" : "/usr/local"
+}()
 
 let package = Package(
     name: "PhotoCat",
@@ -14,6 +23,7 @@ let package = Package(
         .target(
             name: "CPhotoCatCore",
             path: "Sources/CPhotoCatCore",
+            exclude: ["portable"],
             publicHeadersPath: "include",
             cSettings: [
                 .unsafeFlags([
@@ -24,16 +34,16 @@ let package = Package(
                     "-Wall",
                     "-Wextra",
                     "-Wno-unused-parameter",
-                    "-I/opt/homebrew/opt/libraw/include",
-                    "-I/opt/homebrew/opt/little-cms2/include",
-                    "-I/opt/homebrew/opt/libpng/include",
-                    "-I/opt/homebrew/opt/libtiff/include",
-                    "-I/opt/homebrew/opt/jpeg-turbo/include",
-                    "-I/opt/homebrew/opt/libheif/include",
-                    "-I/opt/homebrew/opt/webp/include",
-                    "-I/opt/homebrew/opt/onnxruntime/include/onnxruntime",
-                    "-I/opt/homebrew/opt/llama.cpp/include",
-                    "-I/opt/homebrew/opt/ggml/include"
+                    "-I\(brewPrefix)/opt/libraw/include",
+                    "-I\(brewPrefix)/opt/little-cms2/include",
+                    "-I\(brewPrefix)/opt/libpng/include",
+                    "-I\(brewPrefix)/opt/libtiff/include",
+                    "-I\(brewPrefix)/opt/jpeg-turbo/include",
+                    "-I\(brewPrefix)/opt/libheif/include",
+                    "-I\(brewPrefix)/opt/webp/include",
+                    "-I\(brewPrefix)/opt/onnxruntime/include/onnxruntime",
+                    "-I\(brewPrefix)/opt/llama.cpp/include",
+                    "-I\(brewPrefix)/opt/ggml/include"
                 ])
             ],
             linkerSettings: [
@@ -47,20 +57,20 @@ let package = Package(
                 .linkedFramework("Metal"),
                 .linkedFramework("MetalPerformanceShaders"),
                 .unsafeFlags([
-                    "-L/opt/homebrew/opt/libraw/lib", "-lraw_r",
-                    "-L/opt/homebrew/opt/little-cms2/lib", "-llcms2",
-                    "-L/opt/homebrew/opt/libpng/lib", "-lpng16",
-                    "-L/opt/homebrew/opt/libtiff/lib", "-ltiff",
-                    "-L/opt/homebrew/opt/jpeg-turbo/lib", "-ljpeg",
-                    "-L/opt/homebrew/opt/webp/lib", "-lwebp", "-lwebpmux", "-lz",
-                    "-L/opt/homebrew/opt/onnxruntime/lib", "-lonnxruntime",
-                    "-L/opt/homebrew/opt/llama.cpp/lib", "-lllama", "-lmtmd",
-                    "-L/opt/homebrew/opt/ggml/lib", "-lggml", "-lggml-base",
-                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/webp/lib",
-                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/onnxruntime/lib",
-                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/llama.cpp/lib",
-                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/opt/ggml/lib",
-                    "-Xlinker", "-rpath", "-Xlinker", "/opt/homebrew/lib"
+                    "-L\(brewPrefix)/opt/libraw/lib", "-lraw_r",
+                    "-L\(brewPrefix)/opt/little-cms2/lib", "-llcms2",
+                    "-L\(brewPrefix)/opt/libpng/lib", "-lpng16",
+                    "-L\(brewPrefix)/opt/libtiff/lib", "-ltiff",
+                    "-L\(brewPrefix)/opt/jpeg-turbo/lib", "-ljpeg",
+                    "-L\(brewPrefix)/opt/webp/lib", "-lwebp", "-lwebpmux", "-lz",
+                    "-L\(brewPrefix)/opt/onnxruntime/lib", "-lonnxruntime",
+                    "-L\(brewPrefix)/opt/llama.cpp/lib", "-lllama", "-lmtmd",
+                    "-L\(brewPrefix)/opt/ggml/lib", "-lggml", "-lggml-base",
+                    "-Xlinker", "-rpath", "-Xlinker", "\(brewPrefix)/opt/webp/lib",
+                    "-Xlinker", "-rpath", "-Xlinker", "\(brewPrefix)/opt/onnxruntime/lib",
+                    "-Xlinker", "-rpath", "-Xlinker", "\(brewPrefix)/opt/llama.cpp/lib",
+                    "-Xlinker", "-rpath", "-Xlinker", "\(brewPrefix)/opt/ggml/lib",
+                    "-Xlinker", "-rpath", "-Xlinker", "\(brewPrefix)/lib"
                 ])
             ]
         ),

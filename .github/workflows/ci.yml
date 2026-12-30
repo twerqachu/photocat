@@ -1,0 +1,99 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-arm64:
+    name: macOS (arm64 · App + Metal + Tests)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew update
+          brew install libraw little-cms2 libpng libtiff jpeg-turbo libheif webp onnxruntime llama.cpp
+
+      - name: Build & test (Swift + C11 + Metal)
+        run: |
+          swift build
+          swift test
+
+      - name: Build portable PhotoCat.app (--open --bundle-dylibs)
+        run: ./scripts/build_app.sh --open --bundle-dylibs
+
+      - name: Verify no Homebrew dylib leaks
+        run: |
+          otool -L build/PhotoCat.app/Contents/MacOS/PhotoCatApp
+          ! otool -L build/PhotoCat.app/Contents/MacOS/PhotoCatApp | grep -E "/opt/homebrew|/usr/local"
+
+      - name: Upload macOS app artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: PhotoCat-macos-arm64
+          path: build/PhotoCat.app
+          retention-days: 7
+
+  linux-x86_64:
+    name: Linux (x86_64 · CPhotoCatCore C11)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install APT dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libraw-dev liblcms2-dev libpng-dev libtiff-dev \
+            libjpeg-turbo8-dev libwebp-dev libheif-dev \
+            libsqlite3-dev zlib1g-dev
+
+      - name: Configure, build, and test C11 core
+        run: |
+          cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux
+          ctest --test-dir build-linux --output-on-failure
+
+  windows-x64:
+    name: Windows (x64 · CPhotoCatCore C11)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libraw
+            mingw-w64-ucrt-x86_64-lcms2
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libtiff
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-libwebp
+            mingw-w64-ucrt-x86_64-libheif
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-dlfcn
+
+      - name: Configure, build, and test C11 core
+        run: |
+          cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win
+          ctest --test-dir build-win --output-on-failure

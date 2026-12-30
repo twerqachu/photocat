@@ -803,7 +803,7 @@ private struct SidebarRowView: View {
                     .lineLimit(1)
                 Spacer()
                 Text("\(count)")
-                    .font(.system(size: 10.5, design: .monospaced))
+                    .font(.system(size: 10.5).monospacedDigit())
                     .foregroundColor(isActive ? PCTheme.textPrimary : PCTheme.textMuted)
             }
             .padding(.leading, 4)
@@ -895,7 +895,7 @@ private struct CatalogPhotoGridView: View {
                                             .font(.system(size: 12.5, weight: .semibold))
                                             .foregroundColor(PCTheme.textPrimary)
                                         Text("\(section.photos.count)")
-                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .font(.system(size: 10.5).monospacedDigit())
                                             .foregroundColor(PCTheme.textMuted)
                                         PCHairline()
                                     }
@@ -980,7 +980,7 @@ private struct CatalogFilterBar: View {
                         .font(.system(size: 11, weight: .medium))
                     if activeFilterCount > 0 {
                         Text("\(activeFilterCount)")
-                            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 9.5, weight: .bold))
                             .monospacedDigit()
                             .foregroundColor(PCTheme.accentForeground)
                             .padding(.horizontal, 5)
@@ -1532,7 +1532,7 @@ private struct InspectorPreviewCard: View {
                         .truncationMode(.middle)
                     Spacer()
                     Text("\(photo.width) × \(photo.height)")
-                        .font(.system(size: 9.5, design: .monospaced))
+                        .font(.system(size: 9.5).monospacedDigit())
                         .foregroundColor(PCTheme.textMuted)
                 }
             }
@@ -1558,8 +1558,6 @@ struct CatalogInspectorView: View {
                 if let photo = state.activePhoto {
                     LiveHistogramView(displayStore: state.displayStore)
                         .frame(maxWidth: .infinity)
-                        .aspectRatio(4.0, contentMode: .fit)
-                        .frame(minHeight: 60, maxHeight: 96)
 
                     InspectorPreviewCard(photo: photo, thumbRevision: state.thumbnailRevision)
 
@@ -1618,7 +1616,7 @@ struct CatalogInspectorView: View {
                     // Single-line EXIF summary
                     if photo.iso > 0 || photo.aperture > 0 || photo.exposureTime > 0 {
                         Text("\(photo.formattedFocal) · \(photo.formattedAperture) · \(photo.formattedShutter) · ISO \(photo.iso)")
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 10.5).monospacedDigit())
                             .foregroundColor(PCTheme.textSecondary)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 5)
@@ -1627,31 +1625,21 @@ struct CatalogInspectorView: View {
                     }
 
                     // Collapsible Location section
-                    DisclosureGroup(isExpanded: $showLocation) {
+                    InspectorDisclosureSection(
+                        icon: "mappin.and.ellipse",
+                        title: "Location",
+                        trailing: photo.locationLabel.isEmpty ? nil : photo.locationLabel,
+                        isExpanded: $showLocation
+                    ) {
                         PhotoMiniMapCard(photo: photo)
-                            .padding(.top, 6)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "mappin.and.ellipse")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(PCTheme.textMuted)
-                            Text("Location")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(PCTheme.textSecondary)
-                            if !photo.locationLabel.isEmpty {
-                                Spacer()
-                                Text(photo.locationLabel)
-                                    .font(.system(size: 10.5))
-                                    .foregroundColor(PCTheme.textMuted)
-                                    .lineLimit(1)
-                            }
-                        }
-                        .contentShape(Rectangle())
                     }
-                    .tint(PCTheme.textMuted)
 
                     // Collapsible Details section (Palette, AI Tags, File Info)
-                    DisclosureGroup(isExpanded: $showDetails) {
+                    InspectorDisclosureSection(
+                        icon: "info.circle",
+                        title: "Details",
+                        isExpanded: $showDetails
+                    ) {
                         VStack(alignment: .leading, spacing: 10) {
                             if !state.paletteSwatches.isEmpty {
                                 HStack(spacing: 5) {
@@ -1721,19 +1709,7 @@ struct CatalogInspectorView: View {
                                 if !photo.lensModel.isEmpty { infoRow("Lens", photo.lensModel) }
                             }
                         }
-                        .padding(.top, 6)
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "info.circle")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(PCTheme.textMuted)
-                            Text("Details")
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundColor(PCTheme.textSecondary)
-                        }
-                        .contentShape(Rectangle())
                     }
-                    .tint(PCTheme.textMuted)
                 } else {
                     Text("No selection")
                         .font(.system(size: 12))
@@ -1757,6 +1733,65 @@ struct CatalogInspectorView: View {
                 .foregroundColor(PCTheme.textPrimary)
                 .textSelection(.enabled)
             Spacer(minLength: 0)
+        }
+    }
+}
+
+private struct InspectorDisclosureSection<Content: View>: View {
+    let icon: String
+    let title: String
+    var trailing: String? = nil
+    @Binding var isExpanded: Bool
+    @ViewBuilder let content: () -> Content
+
+    @State private var isHovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Button {
+                PCHaptics.tap()
+                withAnimation(.easeInOut(duration: 0.16)) {
+                    isExpanded.toggle()
+                }
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 9.5, weight: .semibold))
+                        .foregroundColor(isHovering ? PCTheme.textSecondary : PCTheme.textMuted)
+                        .frame(width: 10)
+                        .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    Image(systemName: icon)
+                        .font(.system(size: 10.5))
+                        .foregroundColor(PCTheme.textMuted)
+                    Text(title)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundColor(isHovering ? PCTheme.textPrimary : PCTheme.textSecondary)
+                    Spacer(minLength: 4)
+                    if let trailing, !trailing.isEmpty {
+                        Text(trailing)
+                            .font(.system(size: 10.5))
+                            .foregroundColor(PCTheme.textMuted)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(
+                    RoundedRectangle(cornerRadius: 6)
+                        .fill(isHovering ? PCTheme.hoverBg : Color.clear)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .pointingHand()
+            .onHover { isHovering = $0 }
+
+            if isExpanded {
+                content()
+                    .padding(.top, 6)
+            }
         }
     }
 }

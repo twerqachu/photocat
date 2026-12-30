@@ -1,26 +1,31 @@
-# Models
+# AI Models & Licences
 
-Model files live in `Resources/Models` and are not in this repository. PhotoCat runs without any of them;
-the feature that needs a missing file is switched off.
+PhotoCat keeps all model weights **out of this repository**. The app runs cleanly with zero models installed — any feature whose weight file is missing gracefully turns itself off.
 
-| File | Used for | Source | Licence of code and weights | In `--open` build |
+Pass `--open` to `./scripts/build_app.sh` to exclude models whose weights restrict commercial use or have unknown provenance.
+
+| File | Feature | Source | Code / Weight Licence | Included in `--open` |
 |---|---|---|---|---|
-| `lut_models/adaint_ppr10k_a.onnx` | "Portrait" look, automatic choice for people | [AdaInt](https://github.com/ImCharlesY/AdaInt) | Apache-2.0 ¹ | yes |
-| `lut_models/adaint_fivek.onnx` | "Scenic" look, automatic choice for everything else | [AdaInt](https://github.com/ImCharlesY/AdaInt) | Apache-2.0 ¹ | yes |
-| `lut_models/seplut_*.onnx` | "Rich" and "Soft" looks | [SepLUT](https://github.com/ImCharlesY/SepLUT) | Apache-2.0 ¹ | yes |
-| `image_adaptive_3dlut_*` | Adaptive 3D LUT | [Image-Adaptive-3DLUT](https://github.com/HuiZeng/Image-Adaptive-3DLUT) | Apache-2.0 ¹ | yes |
-| `geoclip/*` | Location guesses, image embeddings | [GeoCLIP](https://github.com/VicenteVivan/geo-clip), [CLIP](https://github.com/openai/CLIP) | MIT | yes |
-| `laion_aesthetic_v2_l14.bin` | Photo scoring | [improved-aesthetic-predictor](https://github.com/christophschuhmann/improved-aesthetic-predictor) | Apache-2.0 | yes |
-| Qwen3.5-4B, 4-bit MLX (Hugging Face cache) | "Retouch" with a text goal | [mlx-community](https://huggingface.co/mlx-community/Qwen3.5-4B-MLX-4bit) | Apache-2.0 | downloaded on first use, 3 GB |
-| `rsfnet/*.onnx` | "Local A-D" looks, only when picked by hand | [RSFNet](https://github.com/Vicky0522/RSFNet) | academic, non-commercial | **no** |
-| `inpaint/migan_pipeline_v2.onnx` | Blemish removal | [MI-GAN](https://github.com/Picsart-AI-Research/MI-GAN) | code MIT, **weights non-commercial** | **no** |
-| `adaptive_photo_mobile_int8_qdq.onnx` | Slider prediction when no look model is installed | not recorded | **unknown** | **no** |
+| `lut_models/adaint_ppr10k_a.onnx` | Portrait AI retouch look | [AdaInt](https://github.com/ImCharlesY/AdaInt) | Apache-2.0 ¹ | Yes |
+| `lut_models/adaint_fivek.onnx` | Scenic / general AI retouch look | [AdaInt](https://github.com/ImCharlesY/AdaInt) | Apache-2.0 ¹ | Yes |
+| `lut_models/seplut_ppr10k_a.onnx` | Soft portrait AI retouch look | [SepLUT](https://github.com/ImCharlesY/SepLUT) | Apache-2.0 ¹ | Yes |
+| `lut_models/seplut_fivek.onnx` | Rich / night AI retouch look | [SepLUT](https://github.com/ImCharlesY/SepLUT) | Apache-2.0 ¹ | Yes |
+| `image_adaptive_3dlut_*` | Adaptive 3D LUT enhancement | [Image-Adaptive-3DLUT](https://github.com/HuiZeng/Image-Adaptive-3DLUT) | Apache-2.0 ¹ | Yes |
+| `geoclip/*` | Offline geolocation & CLIP ViT-L/14 embeddings | [GeoCLIP](https://github.com/VicenteVivan/geo-clip), [CLIP](https://github.com/openai/CLIP) | MIT | Yes |
+| `laion_aesthetic_v2_l14.bin` | Aesthetic scoring (`1–10`) for AI Magic culling | [improved-aesthetic-predictor](https://github.com/christophschuhmann/improved-aesthetic-predictor) | Apache-2.0 | Yes |
+| `depth/depth_anything_v2_small_fp16.onnx` | AI Depth Mask & AI Lens Blur / Bokeh | [Depth Anything V2](https://github.com/DepthAnything/Depth-Anything-V2) | Apache-2.0 | Yes |
+| `superres/realesr_general_x4v3.onnx` | AI Super Resolution (`2×` / `4×`) | [Real-ESRGAN](https://github.com/xinntao/Real-ESRGAN) | BSD-3-Clause | Yes |
+| `~/Library/Application Support/PhotoCat/ai_models/scunet_psnr.onnx` | AI RAW Denoise (tiled `256×256`) | [SCUNet](https://github.com/cszn/SCUNet) | Apache-2.0 | Optional download |
+| `~/Library/Application Support/PhotoCat/ai_models/lama.onnx` | GenErase object removal (inpainting) | [LaMa-ONNX](https://huggingface.co/Carve/LaMa-ONNX) | Apache-2.0 | Optional download |
+| `~/Library/Application Support/PhotoCat/vlm_models/Qwen3.5-4B-Q4_K_M.gguf` + `mmproj-F16.gguf` | Native C11 VLM Retouch Director (`llama.cpp` + `libmtmd` + Metal, **no Python**) | [Qwen3.5-4B](https://huggingface.co/Qwen) | Apache-2.0 | Optional download (`3.2 GB`) |
+| `rsfnet/*.onnx` | Local mask-based retouch looks (RSF A–D) | [RSFNet](https://github.com/Vicky0522/RSFNet) | Academic / non-commercial | **No** |
+| `inpaint/migan_pipeline_v2.onnx` | Fallback blemish inpainting | [MI-GAN](https://github.com/Picsart-AI-Research/MI-GAN) | Code MIT, **weights non-commercial** | **No** |
+| `adaptive_photo_mobile_int8_qdq.onnx` | Fallback slider predictor | Unknown provenance | **Unknown** | **No** |
 
-¹ The authors publish the weights in an Apache-2.0 repository, but trained them on
-[PPR10K](https://github.com/csjliang/PPR10K) or
-[MIT-Adobe FiveK](https://huggingface.co/datasets/logasja/mit-adobe-fivek/blob/main/LICENSE.md), whose photos are
-licensed for non-commercial research. Whether that reaches the weights is not settled. Get legal advice before selling
-a product that includes them.
+¹ Published in Apache-2.0 repositories, trained on [PPR10K](https://github.com/csjliang/PPR10K) or [MIT-Adobe FiveK](https://huggingface.co/datasets/logasja/mit-adobe-fivek/blob/main/LICENSE.md), which carry non-commercial research dataset licences. Seek legal advice before redistributing commercially.
 
-A replacement for MI-GAN with an open licence is [LaMa](https://huggingface.co/Carve/LaMa-ONNX) (Apache-2.0, 208 MB).
-It is not wired in yet.
+## Runtime Paths
+
+- Bundled models: `PhotoCat.app/Contents/Resources/Models/` (or `Resources/Models/` when running via SwiftPM).
+- Optional large models (`lama.onnx`, `scunet_psnr.onnx`): `~/Library/Application Support/PhotoCat/ai_models/`.
+- Optional native VLM models (`Qwen3.5-4B` GGUF + `mmproj`): `~/Library/Application Support/PhotoCat/vlm_models/`.

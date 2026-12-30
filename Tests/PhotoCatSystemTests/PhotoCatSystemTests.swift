@@ -2,6 +2,7 @@ import AppKit
 import CoreGraphics
 import CPhotoCatCore
 import Foundation
+import SwiftUI
 @testable import PhotoCatApp
 import XCTest
 
@@ -2701,6 +2702,380 @@ final class PhotoCatSystemTests: XCTestCase {
             XCTAssertEqual(PCTheme.accentWarm, scheme.palette.accentWarm)
             XCTAssertEqual(PCTheme.accentForeground, scheme.palette.accentForeground)
             XCTAssertEqual(defaults.string(forKey: PCThemeStore.userDefaultsKey), scheme.rawValue)
+        }
+    }
+
+    // MARK: - 19. Docs Screenshot Generator (env-gated, skipped in normal tests & CI)
+
+    @MainActor
+    func testGenerateDocsScreenshots() async throws {
+        guard ProcessInfo.processInfo.environment["PHOTOCAT_GENERATE_SCREENSHOTS"] == "1" else {
+            throw XCTSkip("Set PHOTOCAT_GENERATE_SCREENSHOTS=1 to regenerate docs screenshots")
+        }
+        guard let demoDir = ProcessInfo.processInfo.environment["PHOTOCAT_DEMO_DIR"], !demoDir.isEmpty else {
+            throw XCTSkip("PHOTOCAT_DEMO_DIR not set")
+        }
+
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let docsImgDir = repoRoot.appendingPathComponent("docs/images", isDirectory: true)
+        try FileManager.default.createDirectory(at: docsImgDir, withIntermediateDirectories: true)
+
+        let modelsDir = repoRoot.appendingPathComponent("Resources/Models").path
+        if FileManager.default.fileExists(atPath: modelsDir) {
+            _ = pc_ai_init(modelsDir)
+        }
+
+        let demoNames = ["alpine_sunrise.jpg", "portrait_golden.jpg", "tokyo_rain.jpg", "coastal_lighthouse.jpg"]
+        let demoURLs = demoNames.map { URL(fileURLWithPath: demoDir).appendingPathComponent($0) }
+        for u in demoURLs {
+            XCTAssertTrue(FileManager.default.fileExists(atPath: u.path), "Missing demo image: \(u.path)")
+        }
+
+        // Load into isolated temp catalog (never touches real user catalog)
+        let (state, cat, _, _) = makeIsolatedAppState(subpath: "docs-screenshots")
+        _ = await importURLs(demoURLs, into: cat)
+        await state.refreshCatalog()
+        XCTAssertEqual(state.photos.count, 4)
+
+        let byName = Dictionary(uniqueKeysWithValues: state.photos.map { ($0.filename, $0) })
+        if let alpine = byName["alpine_sunrise.jpg"] {
+            cat.setRating(photoID: alpine.id, rating: 5)
+            cat.setFlag(photoID: alpine.id, flag: Int(PC_FLAG_PICKED))
+            cat.setFavorite(photoID: alpine.id, isFavorite: true)
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_ENHANCE | PC_TOOL_LANDSCAPE | PC_TOOL_CALIBRATION | PC_TOOL_MASKS)
+            p.exposure = 0.28
+            p.contrast = 16
+            p.highlights = -28
+            p.shadows = 32
+            p.accent = 24
+            p.golden_hour = 26
+            p.dehaze = 12
+            p.cal_blue_hue = -12
+            p.cal_red_sat = 14
+            var m = pc_mask_layer_t()
+            m.id = 101; m.enabled = 1; m.type = Int32(PC_MASK_RADIAL)
+            m.opacity = 100; m.feather = 45; m.x0 = 0.50; m.y0 = 0.36; m.rx = 0.42; m.ry = 0.32
+            m.exposure = 0.22; m.temperature = 14
+            p.addMaskLayer(m)
+            cat.saveEdits(photoID: alpine.id, params: p, presetID: 0, presetAmount: 1.0)
+        }
+        if let portrait = byName["portrait_golden.jpg"] {
+            cat.setRating(photoID: portrait.id, rating: 5)
+            cat.setFlag(photoID: portrait.id, flag: Int(PC_FLAG_PICKED))
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_LENS_BLUR)
+            p.exposure = 0.15; p.shadows = 18; p.lens_blur_amount = 42; p.lens_blur_focus_range = 28
+            cat.saveEdits(photoID: portrait.id, params: p, presetID: 0, presetAmount: 1.0)
+        }
+        if let tokyo = byName["tokyo_rain.jpg"] {
+            cat.setRating(photoID: tokyo.id, rating: 4)
+            cat.setFlag(photoID: tokyo.id, flag: Int(PC_FLAG_PICKED))
+        }
+        if let lighthouse = byName["coastal_lighthouse.jpg"] {
+            cat.setRating(photoID: lighthouse.id, rating: 4)
+            if let copyID = await cat.createVirtualCopy(photoID: lighthouse.id, copyName: "B&W Edit") {
+                var bp = pc_edit_params_t.makeDefault()
+                bp.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_BW | PC_TOOL_STRUCTURE)
+                bp.bw_enabled = 1; bp.contrast = 26; bp.structure_amount = 22
+                cat.saveEdits(photoID: copyID, params: bp, presetID: 0, presetAmount: 1.0)
+            }
+        }
+        cat.waitForPendingWrites()
+        await state.refreshCatalog()
+        await state.refreshPresets()
+
+        // Single live offscreen window so ThumbnailCache & SwiftUI views share state and settle cleanly
+        let _ = NSApplication.shared
+        NSApp.setActivationPolicy(.prohibited)
+        let size = CGSize(width: 1440, height: 900)
+        let rootView = MainContentView()
+            .environmentObject(state)
+            .environmentObject(state.thumbStore)
+            .environmentObject(state.shortcutHints)
+            .preferredColorScheme(.dark)
+            .frame(width: size.width, height: size.height)
+            .background(PCTheme.canvasBg)
+        let hosting = NSHostingView(rootView: rootView)
+        hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.wantsLayer = true
+        let win = NSWindow(
+            contentRect: NSRect(origin: NSPoint(x: -5000, y: -5000), size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.isReleasedWhenClosed = false
+        win.appearance = NSAppearance(named: .darkAqua)
+        win.backgroundColor = NSColor(PCTheme.canvasBg)
+        win.contentView = hosting
+        win.orderFrontRegardless()
+
+        func captureCurrentWindow(to outURL: URL) throws {
+            for _ in 0..<24 {
+                RunLoop.main.run(until: Date().addingTimeInterval(0.08))
+                hosting.layoutSubtreeIfNeeded()
+            }
+            if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
+                hosting.cacheDisplay(in: hosting.bounds, to: rep)
+                if let png = rep.representation(using: .png, properties: [:]) {
+                    try png.write(to: outURL)
+                    return
+                }
+            }
+            XCTFail("Failed to capture \(outURL.lastPathComponent)")
+        }
+
+        // Warm thumbnails in catalog view first, then capture both views cleanly
+        state.mode = .catalog
+        state.showSidebar = true
+        if let alpine = state.photos.first(where: { $0.filename == "alpine_sunrise.jpg" }) {
+            state.selectPhoto(alpine, openIn: .catalog)
+        }
+        try await Task.sleep(nanoseconds: 2_000_000_000)
+        try captureCurrentWindow(to: docsImgDir.appendingPathComponent("catalog-grid.png"))
+
+        // Switch SAME live window to Edit Studio (filmstrip & preset thumbs already warm!)
+        if let alpine = state.photos.first(where: { $0.filename == "alpine_sunrise.jpg" }) {
+            state.selectPhoto(alpine, openIn: .edit)
+            state.showSidebar = false
+        }
+        try await Task.sleep(nanoseconds: 2_500_000_000)
+        try captureCurrentWindow(to: docsImgDir.appendingPathComponent("edit-studio.png"))
+
+        // Re-capture catalog grid now that inspector preview & thumbs are 100% warm
+        state.mode = .catalog
+        state.showSidebar = true
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+        try captureCurrentWindow(to: docsImgDir.appendingPathComponent("catalog-grid.png"))
+
+        win.orderOut(nil)
+        win.contentView = nil
+
+        // 3. Real C11 / ONNX Pipeline 2x2 Showcase Composite
+        let cw = 1600, ch = 1000
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil, width: cw, height: ch, bitsPerComponent: 8, bytesPerRow: cw * 4,
+            space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            XCTFail("CGContext nil")
+            return
+        }
+        ctx.setFillColor(red: 0.065, green: 0.068, blue: 0.078, alpha: 1.0)
+        ctx.fill(CGRect(x: 0, y: 0, width: cw, height: ch))
+
+        func drawCard(img: CGImage, rect: CGRect, title: String, subtitle: String) {
+            ctx.saveGState()
+            let bgPath = CGPath(roundedRect: rect, cornerWidth: 16, cornerHeight: 16, transform: nil)
+            ctx.addPath(bgPath)
+            ctx.setFillColor(red: 0.11, green: 0.115, blue: 0.13, alpha: 1.0)
+            ctx.fillPath()
+            ctx.addPath(bgPath)
+            ctx.clip()
+
+            let imgRect = CGRect(x: rect.minX, y: rect.minY + 52, width: rect.width, height: rect.height - 52)
+            let iw = CGFloat(img.width), ih = CGFloat(img.height)
+            let scale = max(imgRect.width / iw, imgRect.height / ih)
+            let dw = iw * scale, dh = ih * scale
+            let drawRect = CGRect(x: imgRect.midX - dw / 2, y: imgRect.midY - dh / 2, width: dw, height: dh)
+            ctx.saveGState()
+            ctx.clip(to: imgRect)
+            ctx.draw(img, in: drawRect)
+            ctx.restoreGState()
+
+            // Title bar text using NSGraphicsContext
+            let nsCtx = NSGraphicsContext(cgContext: ctx, flipped: false)
+            NSGraphicsContext.saveGraphicsState()
+            NSGraphicsContext.current = nsCtx
+            let titleAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 16, weight: .semibold),
+                .foregroundColor: NSColor(white: 0.95, alpha: 1.0)
+            ]
+            let subAttrs: [NSAttributedString.Key: Any] = [
+                .font: NSFont.systemFont(ofSize: 12.5, weight: .regular),
+                .foregroundColor: NSColor(red: 0.91, green: 0.66, blue: 0.29, alpha: 0.95)
+            ]
+            (title as NSString).draw(at: NSPoint(x: rect.minX + 18, y: rect.minY + 26), withAttributes: titleAttrs)
+            (subtitle as NSString).draw(at: NSPoint(x: rect.minX + 18, y: rect.minY + 10), withAttributes: subAttrs)
+            NSGraphicsContext.restoreGraphicsState()
+
+            ctx.restoreGState()
+            ctx.addPath(bgPath)
+            ctx.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.10)
+            ctx.setLineWidth(1.5)
+            ctx.strokePath()
+        }
+
+        let pad: CGFloat = 24
+        let cardW = (CGFloat(cw) - pad * 3) / 2
+        let cardH = (CGFloat(ch) - pad * 3) / 2
+        let rTL = CGRect(x: pad, y: pad * 2 + cardH, width: cardW, height: cardH)
+        let rTR = CGRect(x: pad * 2 + cardW, y: pad * 2 + cardH, width: cardW, height: cardH)
+        let rBL = CGRect(x: pad, y: pad, width: cardW, height: cardH)
+        let rBR = CGRect(x: pad * 2 + cardW, y: pad, width: cardW, height: cardH)
+
+        // Card 1: Before / After Split on alpine_sunrise.jpg
+        if let src = ManagedImage.load(path: demoURLs[0].path, maxDim: 1024, halfSizeRaw: false) {
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_ENHANCE | PC_TOOL_LANDSCAPE | PC_TOOL_CALIBRATION)
+            p.exposure = 0.35; p.contrast = 20; p.highlights = -35; p.shadows = 38
+            p.accent = 30; p.golden_hour = 38; p.dehaze = 14; p.cal_blue_hue = -18; p.cal_red_sat = 20
+            if let proc = src.process(params: p, applyCrop: false),
+               let beforeCG = src.toCGImage(), let afterCG = proc.toCGImage() {
+                let w = beforeCG.width, h = beforeCG.height
+                if let sc = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    sc.draw(beforeCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    sc.saveGState()
+                    sc.clip(to: CGRect(x: w / 2, y: 0, width: w / 2, height: h))
+                    sc.draw(afterCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    sc.restoreGState()
+                    sc.setStrokeColor(red: 0.91, green: 0.66, blue: 0.29, alpha: 1.0)
+                    sc.setLineWidth(4)
+                    sc.move(to: CGPoint(x: w / 2, y: 0))
+                    sc.addLine(to: CGPoint(x: w / 2, y: h))
+                    sc.strokePath()
+                    if let comp = sc.makeImage() {
+                        drawCard(img: comp, rect: rTL, title: "Before / After · Non-Destructive Pipeline", subtitle: "Develop + Enhance + Golden Hour + Camera Calibration")
+                    }
+                }
+            }
+        }
+
+        // Card 2: AI Depth Bokeh + Depth Map Inset on portrait_golden.jpg
+        if let src = ManagedImage.load(path: demoURLs[1].path, maxDim: 1024, halfSizeRaw: false) {
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_LENS_BLUR)
+            p.lens_blur_amount = 72; p.lens_blur_focus_x = 0.5; p.lens_blur_focus_y = 0.38
+            p.lens_blur_focus_range = 24; p.lens_blur_bokeh_boost = 45
+            let rendered = src.process(params: p, applyCrop: false) ?? src
+            if let mainCG = rendered.toCGImage() {
+                let w = mainCG.width, h = mainCG.height
+                if let sc = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    sc.draw(mainCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    if pc_ai_has_depth_model() != 0 {
+                        let dw = 240, dh = Int((Float(dw) * Float(h) / Float(w)).rounded())
+                        var depth = [Float](repeating: 0, count: dw * dh)
+                        if pc_ai_predict_depth(src.ptr, &depth, Int32(dw), Int32(dh)) == PC_OK {
+                            var rgba = [UInt8](repeating: 255, count: dw * dh * 4)
+                            for i in 0..<(dw * dh) {
+                                let v = min(1, max(0, depth[i]))
+                                rgba[i * 4 + 0] = UInt8((min(1, v * 1.45) * 255).rounded())
+                                rgba[i * 4 + 1] = UInt8((sin(v * Float.pi) * 220).rounded())
+                                rgba[i * 4 + 2] = UInt8(((1.0 - v * 0.85) * 255).rounded())
+                            }
+                            if let dprov = CGDataProvider(data: Data(rgba) as CFData),
+                               let dcg = CGImage(width: dw, height: dh, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: dw * 4, space: cs, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue), provider: dprov, decode: nil, shouldInterpolate: true, intent: .defaultIntent) {
+                                let ir = CGRect(x: CGFloat(w - dw - 24), y: 24, width: CGFloat(dw), height: CGFloat(dh))
+                                sc.setFillColor(red: 0, green: 0, blue: 0, alpha: 0.6)
+                                sc.fill(ir.insetBy(dx: -4, dy: -4))
+                                sc.draw(dcg, in: ir)
+                                sc.setStrokeColor(red: 0.91, green: 0.66, blue: 0.29, alpha: 0.9)
+                                sc.setLineWidth(2)
+                                sc.stroke(ir)
+                            }
+                        }
+                    }
+                    if let comp = sc.makeImage() {
+                        drawCard(img: comp, rect: rTR, title: "AI Lens Blur & Depth Map", subtitle: "Depth Anything V2 Small ONNX · golden-angle bokeh")
+                    }
+                }
+            }
+        }
+
+        // Card 3: Local Masking Engine + Red Overlay on coastal_lighthouse.jpg
+        if let src = ManagedImage.load(path: demoURLs[3].path, maxDim: 1024, halfSizeRaw: false) {
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_MASKS)
+            var m = pc_mask_layer_t()
+            m.id = 201; m.enabled = 1; m.type = Int32(PC_MASK_RADIAL)
+            m.opacity = 100; m.feather = 40; m.x0 = 0.67; m.y0 = 0.30; m.rx = 0.24; m.ry = 0.30
+            m.exposure = 0.55; m.temperature = 18
+            p.addMaskLayer(m)
+            let proc = src.process(params: p, applyCrop: false) ?? src
+            if let baseCG = proc.toCGImage() {
+                let w = baseCG.width, h = baseCG.height
+                if let sc = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    sc.draw(baseCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    var ovPtr: UnsafeMutablePointer<pc_rgba8_t>?
+                    if pc_mask_render_overlay(src.ptr, &p, 0, &ovPtr) == PC_OK, let ov = ovPtr {
+                        let bytes = Data(bytes: ov.pointee.pixels, count: Int(ov.pointee.width * ov.pointee.height * 4))
+                        let ow = Int(ov.pointee.width), oh = Int(ov.pointee.height)
+                        pc_rgba8_free(ov)
+                        if let oprov = CGDataProvider(data: bytes as CFData),
+                           let ocg = CGImage(width: ow, height: oh, bitsPerComponent: 8, bitsPerPixel: 32, bytesPerRow: ow * 4, space: cs, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.last.rawValue), provider: oprov, decode: nil, shouldInterpolate: true, intent: .defaultIntent) {
+                            sc.draw(ocg, in: CGRect(x: 0, y: 0, width: w, height: h))
+                        }
+                    }
+                    if let comp = sc.makeImage() {
+                        drawCard(img: comp, rect: rBL, title: "Local Masking Engine", subtitle: "Radial + Linear + Range + AI Subject · live red overlay")
+                    }
+                }
+            }
+        }
+
+        // Card 4: Point Color + BT.709 Vectorscope Inset on tokyo_rain.jpg
+        if let src = ManagedImage.load(path: demoURLs[2].path, maxDim: 1024, halfSizeRaw: false) {
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_POINT_COLOR)
+            p.contrast = 14
+            var slot = pc_point_color_t()
+            slot.enabled = 1; slot.src_h = 190; slot.src_s = 0.7; slot.src_l = 0.55; slot.range = 55; slot.shift_h = -22; slot.shift_s = 25
+            p.setPointColor(slot, at: 0)
+            let proc = src.process(params: p, applyCrop: false) ?? src
+            if let mainCG = proc.toCGImage() {
+                let w = mainCG.width, h = mainCG.height
+                if let sc = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) {
+                    sc.draw(mainCG, in: CGRect(x: 0, y: 0, width: w, height: h))
+                    let scopeData = proc.computeVectorscope()
+                    let vs = 216
+                    let sr = CGRect(x: CGFloat(w - vs - 24), y: 24, width: CGFloat(vs), height: CGFloat(vs))
+                    sc.setFillColor(red: 0.05, green: 0.05, blue: 0.06, alpha: 0.86)
+                    sc.fillEllipse(in: sr)
+                    sc.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 0.22)
+                    sc.setLineWidth(1.5)
+                    sc.strokeEllipse(in: sr)
+                    // 123 deg skin I-line
+                    let rad = CGFloat(123.0 * .pi / 180.0)
+                    sc.setStrokeColor(red: 0.91, green: 0.66, blue: 0.29, alpha: 0.6)
+                    sc.move(to: CGPoint(x: sr.midX, y: sr.midY))
+                    sc.addLine(to: CGPoint(x: sr.midX + cos(rad) * sr.width * 0.48, y: sr.midY + sin(rad) * sr.height * 0.48))
+                    sc.strokePath()
+                    // Plot chroma bins (boosted log curve so neon clusters read cleanly)
+                    let maxC = max(1, Float(scopeData.maxCount))
+                    for gy in 0..<64 {
+                        for gx in 0..<64 {
+                            let c = scopeData.grid[gy * 64 + gx]
+                            if c == 0 { continue }
+                            let inten = min(1.0, pow(Float(c) / maxC, 0.22) * 1.45)
+                            let fx = CGFloat(gx) / 63.0
+                            let fy = CGFloat(gy) / 63.0
+                            let px = sr.minX + 10 + fx * (sr.width - 20)
+                            let py = sr.minY + 10 + (1.0 - fy) * (sr.height - 20)
+                            let cb = Float(fx - 0.5) * 2.0
+                            let cr = Float((1.0 - fy) - 0.5) * 2.0
+                            let r = min(1, max(0.22, 0.62 + 1.4 * cr))
+                            let g = min(1, max(0.22, 0.62 - 0.34 * cb - 0.71 * cr))
+                            let b = min(1, max(0.22, 0.62 + 1.77 * cb))
+                            sc.setFillColor(red: CGFloat(r), green: CGFloat(g), blue: CGFloat(b), alpha: CGFloat(inten))
+                            sc.fill(CGRect(x: px - 2.2, y: py - 2.2, width: 4.4, height: 4.4))
+                        }
+                    }
+                    if let comp = sc.makeImage() {
+                        drawCard(img: comp, rect: rBR, title: "Point Color & BT.709 Vectorscope", subtitle: "4 selective HSL slots + 123° skin tone I-line")
+                    }
+                }
+            }
+        }
+
+        if let outCG = ctx.makeImage() {
+            let rep = NSBitmapImageRep(cgImage: outCG)
+            if let data = rep.representation(using: .jpeg, properties: [.compressionFactor: 0.90]) {
+                try data.write(to: docsImgDir.appendingPathComponent("pipeline-showcase.jpg"))
+            }
         }
     }
 }

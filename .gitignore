@@ -1,7 +1,9 @@
 # Swift / Xcode / Build artifacts
 .build/
+.build-cmake/
 .swiftpm/
 build/
+dist/
 DerivedData/
 *.xcodeproj/
 *.xcworkspace/

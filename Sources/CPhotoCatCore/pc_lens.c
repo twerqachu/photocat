@@ -163,6 +163,9 @@ pc_status_t pc_lens_match_profile(const char *camera_make, const char *camera_mo
     }
     if (pc_scan_lensfun_dir("/opt/homebrew/share/lensfun", query, out_profile)) return PC_OK;
     if (pc_scan_lensfun_dir("/usr/local/share/lensfun", query, out_profile)) return PC_OK;
+    if (pc_scan_lensfun_dir("/usr/share/lensfun/version_2", query, out_profile)) return PC_OK;
+    if (pc_scan_lensfun_dir("/usr/share/lensfun/version_1", query, out_profile)) return PC_OK;
+    if (pc_scan_lensfun_dir("/usr/share/lensfun", query, out_profile)) return PC_OK;
 
     /* 2. Built-in profile table */
     for (int i = 0; kBuiltinLenses[i].match_substr; i++) {

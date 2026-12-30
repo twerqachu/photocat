@@ -1208,8 +1208,20 @@ static int pc_heif_ensure_loaded(void) {
     if (g_heif.attempted) return g_heif.available;
     g_heif.attempted = 1;
 
-    void *lib = dlopen("/opt/homebrew/opt/libheif/lib/libheif.1.dylib", RTLD_LAZY | RTLD_LOCAL);
-    if (!lib) lib = dlopen("libheif.1.dylib", RTLD_LAZY | RTLD_LOCAL);
+    const char *candidates[] = {
+        "/opt/homebrew/opt/libheif/lib/libheif.1.dylib",
+        "/usr/local/opt/libheif/lib/libheif.1.dylib",
+        "libheif.1.dylib",
+        "libheif.so.1",
+        "libheif.so",
+        "libheif-1.dll",
+        "libheif.dll",
+        NULL
+    };
+    void *lib = NULL;
+    for (int i = 0; candidates[i] && !lib; i++) {
+        lib = dlopen(candidates[i], RTLD_LAZY | RTLD_LOCAL);
+    }
     if (!lib) return 0;
 
     #define LOAD_SYM(field, sym) do { \

@@ -1,0 +1,187 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version (e.g. 1.0.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    name: Release · macOS arm64 (.dmg + .zip)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${VER#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install Homebrew dependencies
+        run: |
+          brew update
+          brew install libraw little-cms2 libpng libtiff jpeg-turbo libheif webp onnxruntime llama.cpp
+
+      - name: Run tests
+        run: swift test
+
+      - name: Package DMG & ZIP
+        run: ./scripts/package_release.sh "${{ steps.ver.outputs.version }}" dist
+
+      - name: Upload macOS release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-macos-arm64
+          path: dist/*
+
+  build-linux:
+    name: Release · Linux x86_64 (CPhotoCatCore)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${VER#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install APT dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            cmake ninja-build pkg-config \
+            libraw-dev liblcms2-dev libpng-dev libtiff-dev \
+            libjpeg-turbo8-dev libwebp-dev libheif-dev \
+            libsqlite3-dev zlib1g-dev
+
+      - name: Build, test, and package C11 core
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          cmake -S . -B build-linux -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux
+          ctest --test-dir build-linux --output-on-failure
+          mkdir -p "pkg/CPhotoCatCore-${VER}-linux-x86_64/include" "pkg/CPhotoCatCore-${VER}-linux-x86_64/lib" dist
+          cp build-linux/libphotocat_core.a "pkg/CPhotoCatCore-${VER}-linux-x86_64/lib/"
+          cp build-linux/photocat_core_smoke "pkg/CPhotoCatCore-${VER}-linux-x86_64/"
+          cp Sources/CPhotoCatCore/include/photocat_core.h "pkg/CPhotoCatCore-${VER}-linux-x86_64/include/"
+          cp README.md MODELS.md "pkg/CPhotoCatCore-${VER}-linux-x86_64/"
+          tar -czf "dist/CPhotoCatCore-${VER}-linux-x86_64.tar.gz" -C pkg "CPhotoCatCore-${VER}-linux-x86_64"
+
+      - name: Upload Linux release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-linux-x86_64
+          path: dist/*
+
+  build-windows:
+    name: Release · Windows x64 (CPhotoCatCore)
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+          else
+            VER="${GITHUB_REF_NAME#v}"
+          fi
+          echo "version=${VER#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup MSYS2 UCRT64
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-libraw
+            mingw-w64-ucrt-x86_64-lcms2
+            mingw-w64-ucrt-x86_64-libpng
+            mingw-w64-ucrt-x86_64-libtiff
+            mingw-w64-ucrt-x86_64-libjpeg-turbo
+            mingw-w64-ucrt-x86_64-libwebp
+            mingw-w64-ucrt-x86_64-libheif
+            mingw-w64-ucrt-x86_64-sqlite3
+            mingw-w64-ucrt-x86_64-dlfcn
+            zip
+
+      - name: Build, test, and package C11 core
+        run: |
+          VER="${{ steps.ver.outputs.version }}"
+          cmake -S . -B build-win -G Ninja -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-win
+          ctest --test-dir build-win --output-on-failure
+          mkdir -p "pkg/CPhotoCatCore-${VER}-windows-x64/include" "pkg/CPhotoCatCore-${VER}-windows-x64/lib" dist
+          cp build-win/libphotocat_core.a "pkg/CPhotoCatCore-${VER}-windows-x64/lib/"
+          cp build-win/photocat_core_smoke.exe "pkg/CPhotoCatCore-${VER}-windows-x64/"
+          cp Sources/CPhotoCatCore/include/photocat_core.h "pkg/CPhotoCatCore-${VER}-windows-x64/include/"
+          cp README.md MODELS.md "pkg/CPhotoCatCore-${VER}-windows-x64/"
+          (cd pkg && zip -r "../dist/CPhotoCatCore-${VER}-windows-x64.zip" "CPhotoCatCore-${VER}-windows-x64")
+
+      - name: Upload Windows release assets
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-x64
+          path: dist/*
+
+  publish:
+    name: Publish GitHub Release
+    needs: [build-macos, build-linux, build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Determine tag
+        id: tag
+        run: |
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
+            VER="${{ inputs.version }}"
+            echo "tag=v${VER#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "tag=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          name: PhotoCat ${{ steps.tag.outputs.tag }}
+          generate_release_notes: true
+          files: release-assets/*

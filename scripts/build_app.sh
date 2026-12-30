@@ -1,15 +1,24 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# --open: leave out model files whose licence forbids commercial use or whose origin is unknown (see MODELS.md)
+# --open:          leave out model files whose licence forbids commercial use or whose origin is unknown (see MODELS.md)
+# --bundle-dylibs: copy Homebrew/non-system dylibs into Contents/Frameworks and rewrite load commands for portability
 OPEN_ONLY=0
-[[ "${1:-}" == "--open" ]] && OPEN_ONLY=1
+BUNDLE_DYLIBS=0
+for arg in "$@"; do
+    case "$arg" in
+        --open) OPEN_ONLY=1 ;;
+        --bundle-dylibs) BUNDLE_DYLIBS=1 ;;
+        *) echo "Unknown option: $arg" >&2; exit 1 ;;
+    esac
+done
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="PhotoCat"
 APP_DIR="$ROOT_DIR/build/${APP_NAME}.app"
 CONTENTS_DIR="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
+FRAMEWORKS_DIR="$CONTENTS_DIR/Frameworks"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 
 echo "==> Building release binary..."
@@ -86,12 +95,26 @@ cat > "$CONTENTS_DIR/Info.plist" <<'EOF'
 </plist>
 EOF
 
-# Generate AppIcon.icns procedurally via Swift/CoreGraphics
+# Generate AppIcon.icns from docs/images/logo.png if present, else procedural fallback
 ICONSET_DIR="$ROOT_DIR/build/AppIcon.iconset"
 rm -rf "$ICONSET_DIR"
 mkdir -p "$ICONSET_DIR"
 
-swift - "$ICONSET_DIR" <<'SWIFT'
+LOGO_SRC="$ROOT_DIR/docs/images/logo.png"
+if [[ -f "$LOGO_SRC" ]] && command -v sips >/dev/null 2>&1; then
+    echo "==> Generating AppIcon.icns from docs/images/logo.png..."
+    for spec in \
+        "icon_16x16.png:16" "icon_16x16@2x.png:32" \
+        "icon_32x32.png:32" "icon_32x32@2x.png:64" \
+        "icon_128x128.png:128" "icon_128x128@2x.png:256" \
+        "icon_256x256.png:256" "icon_256x256@2x.png:512" \
+        "icon_512x512.png:512" "icon_512x512@2x.png:1024"; do
+        name="${spec%%:*}"
+        px="${spec##*:}"
+        sips -z "$px" "$px" "$LOGO_SRC" --out "$ICONSET_DIR/$name" >/dev/null
+    done
+else
+    swift - "$ICONSET_DIR" <<'SWIFT'
 import AppKit
 import Foundation
 
@@ -135,10 +158,125 @@ for (name, px) in sizes {
     try! data.write(to: URL(fileURLWithPath: "\(iconsetPath)/\(name)"))
 }
 SWIFT
+fi
 
 if command -v iconutil >/dev/null 2>&1; then
     iconutil -c icns "$ICONSET_DIR" -o "$RESOURCES_DIR/AppIcon.icns" || true
 fi
 rm -rf "$ICONSET_DIR"
+
+if [[ "$BUNDLE_DYLIBS" == 1 ]]; then
+    echo "==> Bundling non-system dylibs into Contents/Frameworks..."
+    mkdir -p "$FRAMEWORKS_DIR"
+
+    python3 - "$MACOS_DIR/PhotoCatApp" "$FRAMEWORKS_DIR" <<'PY'
+import os, re, shutil, subprocess, sys
+
+main_exe, fw_dir = sys.argv[1], sys.argv[2]
+brew_prefixes = ("/opt/homebrew/", "/usr/local/")
+
+def otool_deps(path):
+    out = subprocess.check_output(["otool", "-L", path], text=True)
+    deps = []
+    for line in out.splitlines()[1:]:
+        m = re.match(r"^\s*(\S+)\s+\(", line)
+        if m:
+            deps.append(m.group(1))
+    return deps
+
+def resolve_rpath_or_loader(dep, parent_path):
+    if dep.startswith("@loader_path/"):
+        cand = os.path.normpath(os.path.join(os.path.dirname(parent_path), dep[len("@loader_path/"):]))
+        if os.path.exists(cand):
+            return cand
+    if dep.startswith("@rpath/"):
+        base = dep[len("@rpath/"):]
+        for root in ("/opt/homebrew/lib", "/usr/local/lib"):
+            cand = os.path.join(root, base)
+            if os.path.exists(cand):
+                return cand
+    if os.path.exists(dep):
+        return dep
+    return None
+
+def is_non_system(dep):
+    return dep.startswith(brew_prefixes) or dep.startswith("@loader_path/") or dep.startswith("@rpath/")
+
+copied = {}  # basename -> original resolved path
+queue = [main_exe]
+visited = set()
+
+while queue:
+    target = queue.pop(0)
+    if target in visited:
+        continue
+    visited.add(target)
+    is_main = (target == main_exe)
+    orig_parent = target if is_main else copied.get(os.path.basename(target), target)
+
+    for dep in otool_deps(target):
+        if dep.startswith("/usr/lib/") or dep.startswith("/System/"):
+            continue
+        if not is_non_system(dep):
+            continue
+        resolved = resolve_rpath_or_loader(dep, orig_parent)
+        if not resolved:
+            continue
+        real_src = os.path.realpath(resolved)
+        base = os.path.basename(dep)
+        dst = os.path.join(fw_dir, base)
+        if base not in copied:
+            shutil.copy2(real_src, dst)
+            os.chmod(dst, 0o755)
+            copied[base] = real_src
+            queue.append(dst)
+
+# Also copy ggml Metal backend plugin if present
+for p in ("/opt/homebrew/opt/ggml/libexec", "/usr/local/opt/ggml/libexec"):
+    if os.path.isdir(p):
+        for fn in os.listdir(p):
+            if fn.startswith("libggml-metal") and (fn.endswith(".so") or fn.endswith(".dylib")):
+                src = os.path.join(p, fn)
+                dst = os.path.join(fw_dir, fn)
+                if not os.path.exists(dst):
+                    shutil.copy2(os.path.realpath(src), dst)
+                    os.chmod(dst, 0o755)
+                    copied[fn] = os.path.realpath(src)
+
+# Rewrite load commands
+def rewrite(bin_path, is_main):
+    if not is_main:
+        base = os.path.basename(bin_path)
+        subprocess.run(["install_name_tool", "-id", f"@rpath/{base}", bin_path], check=True)
+    for dep in otool_deps(bin_path):
+        if dep.startswith("/usr/lib/") or dep.startswith("/System/"):
+            continue
+        base = os.path.basename(dep)
+        if base in copied and dep != f"@rpath/{base}":
+            subprocess.run(["install_name_tool", "-change", dep, f"@rpath/{base}", bin_path], check=True)
+
+rewrite(main_exe, True)
+for base in list(copied.keys()):
+    dst = os.path.join(fw_dir, base)
+    if os.path.exists(dst):
+        rewrite(dst, False)
+
+# Ensure @executable_path/../Frameworks rpath exists on main executable
+lcmds = subprocess.check_output(["otool", "-l", main_exe], text=True)
+if "@executable_path/../Frameworks" not in lcmds:
+    subprocess.run(["install_name_tool", "-add_rpath", "@executable_path/../Frameworks", main_exe], check=True)
+
+print(f"Bundled {len(copied)} dynamic libraries.")
+PY
+
+    echo "==> Ad-hoc code signing..."
+    codesign --force --deep --sign - "$APP_DIR"
+
+    echo "==> Verifying no Homebrew/local dylib leaks..."
+    if otool -L "$MACOS_DIR/PhotoCatApp" | grep -E "/opt/homebrew|/usr/local"; then
+        echo "ERROR: non-portable dylib reference remains in PhotoCatApp!" >&2
+        exit 1
+    fi
+fi
 
 echo "==> Done: $APP_DIR"
