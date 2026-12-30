@@ -362,9 +362,9 @@ def export_adaint(pth_path: Path, onnx_path: Path, is_res18: bool) -> None:
 
 
 def main() -> None:
-    pth_dir = Path("/Users/dp/.gemini/antigravity/brain/dcc69265-c5a0-4a05-8434-c1388a1ea4f6/scratch/retouch_pth")
-    rsf_out = Path("/Users/dp/Documents/photocat/Resources/Models/rsfnet")
-    lut_out = Path("/Users/dp/Documents/photocat/Resources/Models/lut_models")
+    pth_dir = Path(sys.argv[1])  # folder with the downloaded .pth checkpoints
+    rsf_out = SCRIPT_DIR.parent / "Resources/Models/rsfnet"
+    lut_out = SCRIPT_DIR.parent / "Resources/Models/lut_models"
     rsf_out.mkdir(parents=True, exist_ok=True)
     lut_out.mkdir(parents=True, exist_ok=True)
 

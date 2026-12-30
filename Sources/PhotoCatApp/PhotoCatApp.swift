@@ -31,9 +31,35 @@ struct PhotoCatApp: App {
                 .preferredColorScheme(.dark)
                 .frame(minWidth: 1120, minHeight: 720)
                 .background(PCTheme.canvasBg)
+                .alert("Catalog unavailable", isPresented: Binding(
+                    get: { state.catalogError != nil },
+                    set: { if !$0 { state.catalogError = nil } }
+                )) {
+                    Button("OK", role: .cancel) {}
+                } message: {
+                    Text(state.catalogError ?? "")
+                }
+                .alert(
+                    state.pendingBulkAction?.title ?? "",
+                    isPresented: Binding(
+                        get: { state.pendingBulkAction != nil },
+                        set: { if !$0 { state.pendingBulkAction = nil } }
+                    ),
+                    presenting: state.pendingBulkAction
+                ) { action in
+                    Button(action.button, role: .destructive) { Task { await state.perform(action) } }
+                    Button("Cancel", role: .cancel) {}
+                } message: { action in
+                    Text(action.message)
+                }
         }
         .windowStyle(.hiddenTitleBar)
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Settings...") { state.showSettingsPopover.toggle() }
+                    .keyboardShortcut(",", modifiers: [.command])
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("Import Photos...") { state.openImportPhotosDialog() }
                     .keyboardShortcut("i", modifiers: [.command])
@@ -46,6 +72,8 @@ struct PhotoCatApp: App {
                 Divider()
                 Button("Import Preset (.pcpreset)...") { state.importPresetFile() }
                 Button("Import 3D LUT (.cube)...") { state.importCubeLUT() }
+                Divider()
+                Button("Show Catalog Backups") { state.showCatalogBackups() }
             }
 
             CommandGroup(replacing: .undoRedo) {
@@ -60,10 +88,14 @@ struct PhotoCatApp: App {
             CommandGroup(replacing: .pasteboard) {
                 Button("Cut") { NSApp.sendAction(#selector(NSText.cut(_:)), to: nil, from: nil) }
                     .keyboardShortcut("x", modifiers: [.command])
-                Button("Copy") { NSApp.sendAction(#selector(NSText.copy(_:)), to: nil, from: nil) }
-                    .keyboardShortcut("c", modifiers: [.command])
-                Button("Paste") { NSApp.sendAction(#selector(NSText.paste(_:)), to: nil, from: nil) }
-                    .keyboardShortcut("v", modifiers: [.command])
+                Button("Copy") {
+                    _ = state.handleCopyShortcut(firstResponder: NSApp.keyWindow?.firstResponder)
+                }
+                .keyboardShortcut("c", modifiers: [.command])
+                Button("Paste") {
+                    _ = state.handlePasteShortcut(firstResponder: NSApp.keyWindow?.firstResponder)
+                }
+                .keyboardShortcut("v", modifiers: [.command])
                 Button("Delete") { NSApp.sendAction(#selector(NSText.delete(_:)), to: nil, from: nil) }
                 Divider()
                 Button("Select All") {
@@ -74,6 +106,11 @@ struct PhotoCatApp: App {
                     state.deselectAllPhotos()
                 }
                 .keyboardShortcut("d", modifiers: [.command])
+                Button("Find...") {
+                    state.mode = .catalog
+                    state.showFilterPopover = true
+                }
+                .keyboardShortcut("f", modifiers: [.command])
                 Button("Invert Selection") {
                     state.invertSelection()
                 }
@@ -104,7 +141,7 @@ struct PhotoCatApp: App {
                 Button("Copy Adjustments") { state.copyAdjustments() }
                     .keyboardShortcut("c", modifiers: [.command, .shift])
                     .disabled(state.activePhoto == nil)
-                Button("Paste Adjustments") { state.pasteAdjustments(toSelectedInCatalog: state.mode == .catalog) }
+                Button("Paste Adjustments") { state.pasteAdjustments(toSelectedInCatalog: true) }
                     .keyboardShortcut("v", modifiers: [.command, .shift])
                     .disabled(state.clipboardParams == nil)
                 Button("Sync Adjustments...") { state.openSyncSheet() }
@@ -139,14 +176,27 @@ struct PhotoCatApp: App {
                     .keyboardShortcut(KeyEquivalent(Character("\(stars)")), modifiers: [])
                 }
                 Divider()
+                Button("Create Virtual Copy") { state.createVirtualCopy() }
+                    .keyboardShortcut("'", modifiers: [.command])
+                    .disabled(state.activePhoto == nil)
+                Button("Save XMP Sidecar") { state.saveXMPSidecar() }
+                    .disabled(state.activePhoto == nil)
+                Button("Load XMP Sidecar") { state.loadXMPSidecar() }
+                    .disabled(state.activePhoto == nil)
+                Button("Super Resolution 2× (Save Copy)") { state.exportSuperResolutionCopy(scale: 2) }
+                    .disabled(state.activePhoto == nil || state.isRunningSuperRes)
+                Divider()
                 Button("Detect Location (GeoCLIP)") { state.detectLocationForActivePhoto() }
                     .disabled(state.activePhoto == nil)
-                Button("Clear Location") { state.clearLocation() }
+                Button("Clear Location") { state.request(.clearLocation) }
                     .disabled(state.selectedPhotoIDs.isEmpty && state.activePhoto == nil)
-                Button("Clear Edits") { state.clearEdits() }
+                Button("Clear Edits") { state.request(.clearEdits) }
                     .disabled(state.selectedPhotoIDs.isEmpty && state.activePhoto == nil)
                 Button("Organize All by Location...") { state.organizePhotosByLocation() }
                     .disabled(state.isOrganizingGeo)
+                Button("AI Magic Studio (Enhance & Cull All)...") { state.showAIMagicSheet = true }
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
+                    .disabled(state.counts.all == 0)
                 Button("AI Auto-Catalog by Criteria...") { state.showAICatalogSheet = true }
                     .disabled(state.isOrganizingAI)
                 Button("Open Locations Map...") { state.showMapSheet = true }
@@ -164,9 +214,9 @@ struct PhotoCatApp: App {
             }
 
             CommandMenu("View") {
-                Button("Catalog") { state.mode = .catalog }
+                Button("Grid View") { state.mode = .catalog }
                     .keyboardShortcut("1", modifiers: [.command])
-                Button("Edit") {
+                Button("Open Photo") {
                     state.ensureActivePhotoLoaded()
                     state.mode = .edit
                 }
@@ -186,6 +236,12 @@ struct PhotoCatApp: App {
                     }
                 }
                 .keyboardShortcut("s", modifiers: [.option, .command])
+                Button("Toggle Right Panel") {
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        state.showInspector.toggle()
+                    }
+                }
+                .keyboardShortcut("i", modifiers: [.option, .command])
                 Button("Toggle Filmstrip") {
                     withAnimation(.easeInOut(duration: 0.16)) {
                         state.showFilmstrip.toggle()
@@ -206,8 +262,20 @@ struct PhotoCatApp: App {
 
 struct MainContentView: View {
     @EnvironmentObject var state: AppState
-    @State private var hasEnteredWorkspace = false
-    @State private var hasVisitedEdit = false
+    @State private var showNewAlbumPopover = false
+    @State private var newAlbumName = ""
+    @State private var sidebarWidth: Double = {
+        let v = UserDefaults.standard.double(forKey: "photocat.sidebarWidth")
+        return v > 0 ? v : 208
+    }()
+    @State private var rightPanelWidth: Double = {
+        let v = UserDefaults.standard.double(forKey: "photocat.rightPanelWidth")
+        return v > 0 ? v : 304
+    }()
+    @State private var filmstripHeight: Double = {
+        let v = UserDefaults.standard.double(forKey: "photocat.filmstripHeight")
+        return v > 0 ? v : 86
+    }()
 
     var body: some View {
         ZStack(alignment: .bottom) {
@@ -216,44 +284,93 @@ struct MainContentView: View {
                     .zIndex(30)
                 PCHairline()
 
-                ZStack {
-                    CatalogView()
-                        .opacity(state.mode == .catalog ? 1 : 0)
-                        .allowsHitTesting(state.mode == .catalog)
-                        .accessibilityHidden(state.mode != .catalog)
+                // Single unified 3-column workspace: Left Sidebar | Center (Grid or Photo) | Right Panel
+                GeometryReader { geo in
+                    let maxSidebar = Double(min(280, max(172, geo.size.width * 0.28)))
+                    let maxRight = Double(min(420, max(268, geo.size.width * 0.38)))
+                    let maxFilmstrip = Double(min(200, max(64, geo.size.height * 0.34)))
+                    let effSidebarW = CGFloat(min(max(sidebarWidth, 172), maxSidebar))
+                    let effRightW = CGFloat(min(max(rightPanelWidth, 268), maxRight))
+                    let effFilmstripH = CGFloat(min(max(filmstripHeight, 64), maxFilmstrip))
 
-                    if hasEnteredWorkspace || state.mode != .catalog {
+                    VStack(spacing: 0) {
                         HStack(spacing: 0) {
-                            VStack(spacing: 0) {
-                                if state.isCompareMode {
-                                    CompareCanvasView(viewport: state.viewport)
+                            if state.showSidebar {
+                                CatalogSidebarView(
+                                    showNewAlbumPopover: $showNewAlbumPopover,
+                                    newAlbumName: $newAlbumName
+                                )
+                                .frame(width: effSidebarW)
+                                .transition(.move(edge: .leading))
+
+                                PanelResizeHandle(
+                                    axis: .horizontal,
+                                    value: $sidebarWidth,
+                                    range: 172...maxSidebar,
+                                    defaultValue: 208,
+                                    direction: 1,
+                                    onCommit: { UserDefaults.standard.set(sidebarWidth, forKey: "photocat.sidebarWidth") }
+                                )
+                                .zIndex(20)
+                            }
+
+                            // Center stage: Grid or Single Photo Canvas (mount only the active view)
+                            Group {
+                                if state.mode == .catalog {
+                                    CatalogView()
+                                } else if state.isCompareMode {
+                                    CompareCanvasView(viewport: state.viewport, displayStore: state.displayStore)
                                 } else {
-                                    PhotoCanvasView(viewport: state.viewport)
-                                }
-                                if state.showFilmstrip {
-                                    PCHairline()
-                                    FilmstripView()
-                                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                                    PhotoCanvasView(viewport: state.viewport, displayStore: state.displayStore)
                                 }
                             }
-                            PCHairline(vertical: true)
-                            if hasVisitedEdit || state.mode == .edit {
-                                EditPanelView()
-                                    .frame(width: 324)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                            // Unified Right Panel (resizable; mounts only active panel)
+                            if state.showInspector {
+                                PanelResizeHandle(
+                                    axis: .horizontal,
+                                    value: $rightPanelWidth,
+                                    range: 268...maxRight,
+                                    defaultValue: 304,
+                                    direction: -1,
+                                    onCommit: { UserDefaults.standard.set(rightPanelWidth, forKey: "photocat.rightPanelWidth") }
+                                )
+                                .zIndex(20)
+
+                                Group {
+                                    if state.mode == .catalog {
+                                        CatalogInspectorView()
+                                    } else {
+                                        EditPanelView()
+                                    }
+                                }
+                                .frame(width: effRightW)
+                                .background(PCTheme.panelBg)
+                                .transition(.move(edge: .trailing))
                             }
                         }
-                        .opacity(state.mode != .catalog ? 1 : 0)
-                        .allowsHitTesting(state.mode != .catalog)
-                        .accessibilityHidden(state.mode == .catalog)
+
+                        // Full-width resizable bottom filmstrip when viewing a photo
+                        if state.mode != .catalog && state.showFilmstrip {
+                            PanelResizeHandle(
+                                axis: .vertical,
+                                value: $filmstripHeight,
+                                range: 64...maxFilmstrip,
+                                defaultValue: 86,
+                                direction: -1,
+                                onCommit: { UserDefaults.standard.set(filmstripHeight, forKey: "photocat.filmstripHeight") }
+                            )
+                            .zIndex(20)
+
+                            FilmstripView(height: effFilmstripH)
+                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                        }
                     }
                 }
             }
             .background(PCTheme.canvasBg)
             .onAppear {
-                if state.mode != .catalog {
-                    hasEnteredWorkspace = true
-                    if state.mode == .edit { hasVisitedEdit = true }
-                }
                 DispatchQueue.main.async {
                     state.resignTextFocus()
                 }
@@ -262,9 +379,6 @@ struct MainContentView: View {
                 state.resignTextFocus()
                 if newMode == .catalog {
                     state.zoomTiles.releaseFullResMemory()
-                } else {
-                    hasEnteredWorkspace = true
-                    if newMode == .edit { hasVisitedEdit = true }
                 }
             }
 
@@ -407,7 +521,10 @@ struct MainContentView: View {
                     .background(Color.black.opacity(0.55))
                     .clipShape(Capsule())
                     .overlay(Capsule().stroke(PCTheme.borderStrong, lineWidth: 1))
-                    .padding(.bottom, (state.mode == .catalog || !state.showFilmstrip) ? 18 : 96)
+                    // Above the selection bar, which sits at the bottom of the grid
+                    .padding(.bottom, state.mode == .catalog
+                        ? (state.selectedPhotoIDs.count > 1 ? 64 : 18)
+                        : (state.showFilmstrip ? 96 : 18))
                     .transition(.move(edge: .bottom).combined(with: .opacity))
             }
 
@@ -417,6 +534,19 @@ struct MainContentView: View {
                 hasBottomHUD: state.mode != .catalog || state.selectedPhotoIDs.count > 1
             )
                 .zIndex(45)
+
+            if !state.showAIMagicSheet && !state.isImporting && !state.isOrganizingAI && !state.isOrganizingGeo {
+                let pillBottomPad: CGFloat = (state.mode != .catalog && state.showFilmstrip)
+                    ? 96
+                    : (state.mode == .catalog && state.selectedPhotoIDs.count > 1 ? 64 : 18)
+                AIMagicBottomProgressPill(
+                    batchProgress: state.batchProgress,
+                    bottomPadding: pillBottomPad,
+                    onOpen: { state.showAIMagicSheet = true },
+                    onCancel: { state.cancelAIMagicBatch() }
+                )
+                .zIndex(44)
+            }
         }
         .ignoresSafeArea(.container, edges: .top)
         .animation(.easeOut(duration: 0.18), value: state.statusMessage)
@@ -443,9 +573,83 @@ struct MainContentView: View {
             AICatalogSheetView()
                 .environmentObject(state)
         }
+        .sheet(isPresented: $state.showAIMagicSheet) {
+            AIMagicSheetView(batchProgress: state.batchProgress)
+                .environmentObject(state)
+        }
         .sheet(item: $state.geoCorrectionContext) { ctx in
             GeoCorrectionSheetView(context: ctx)
                 .environmentObject(state)
+        }
+    }
+}
+
+private struct AIMagicBottomProgressPill: View {
+    @ObservedObject var batchProgress: BatchProgressState
+    let bottomPadding: CGFloat
+    let onOpen: () -> Void
+    let onCancel: () -> Void
+
+    var body: some View {
+        if batchProgress.aiMagicRunning {
+            HStack(spacing: 12) {
+                ProgressView()
+                    .controlSize(.small)
+                VStack(alignment: .leading, spacing: 3) {
+                    HStack(spacing: 8) {
+                        Text(batchProgress.aiMagicTotal > 0
+                             ? "AI Magic \(batchProgress.aiMagicProgress) / \(batchProgress.aiMagicTotal)"
+                             : "AI Magic...")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .foregroundColor(.white)
+                            .monospacedDigit()
+                        Text(batchProgress.aiMagicStatus)
+                            .font(.system(size: 11))
+                            .foregroundColor(PCTheme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    if batchProgress.aiMagicTotal > 0 {
+                        ProgressView(value: Double(batchProgress.aiMagicProgress), total: Double(max(1, batchProgress.aiMagicTotal)))
+                            .progressViewStyle(.linear)
+                            .tint(PCTheme.accentWarm)
+                            .frame(width: 240)
+                    }
+                }
+                Button("Open") {
+                    PCHaptics.tap()
+                    onOpen()
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundColor(PCTheme.accentForeground)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(PCTheme.accentWarm)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .buttonStyle(.plain)
+                .pointingHand()
+                Button("Cancel") {
+                    PCHaptics.alignment()
+                    onCancel()
+                }
+                .font(.system(size: 11, weight: .medium))
+                .foregroundColor(PCTheme.textSecondary)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 4)
+                .background(PCTheme.elevatedBg)
+                .clipShape(RoundedRectangle(cornerRadius: 5))
+                .buttonStyle(.plain)
+                .pointingHand()
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .background(.ultraThinMaterial.opacity(0.95))
+            .background(Color.black.opacity(0.62))
+            .clipShape(RoundedRectangle(cornerRadius: 10))
+            .overlay(RoundedRectangle(cornerRadius: 10).stroke(PCTheme.borderStrong, lineWidth: 1))
+            .padding(.bottom, bottomPadding)
+            .transition(.move(edge: .bottom).combined(with: .opacity))
+            .animation(.easeOut(duration: 0.18), value: batchProgress.aiMagicRunning)
         }
     }
 }

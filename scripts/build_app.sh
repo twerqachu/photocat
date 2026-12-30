@@ -1,6 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+# --open: leave out model files whose licence forbids commercial use or whose origin is unknown (see MODELS.md)
+OPEN_ONLY=0
+[[ "${1:-}" == "--open" ]] && OPEN_ONLY=1
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_NAME="PhotoCat"
 APP_DIR="$ROOT_DIR/build/${APP_NAME}.app"
@@ -28,12 +32,11 @@ if [[ -d "$ROOT_DIR/Resources/Models" ]]; then
     echo "==> Copying ONNX models into app bundle..."
     mkdir -p "$RESOURCES_DIR/Models"
     cp -cR "$ROOT_DIR/Resources/Models/." "$RESOURCES_DIR/Models/" 2>/dev/null || cp -R "$ROOT_DIR/Resources/Models/." "$RESOURCES_DIR/Models/"
-fi
-
-if [[ -f "$ROOT_DIR/scripts/vlm_retouch_worker.py" ]]; then
-    echo "==> Copying VLM retouch worker script into app bundle..."
-    cp "$ROOT_DIR/scripts/vlm_retouch_worker.py" "$RESOURCES_DIR/vlm_retouch_worker.py"
-    chmod +x "$RESOURCES_DIR/vlm_retouch_worker.py"
+    if [[ "$OPEN_ONLY" == 1 ]]; then
+        echo "==> Leaving out restricted models..."
+        rm -rf "$RESOURCES_DIR/Models/rsfnet" "$RESOURCES_DIR/Models/inpaint" \
+            "$RESOURCES_DIR/Models/adaptive_photo_mobile_int8_qdq.onnx"
+    fi
 fi
 
 cat > "$CONTENTS_DIR/Info.plist" <<'EOF'

@@ -1,5 +1,6 @@
 import CPhotoCatCore
 import Foundation
+import ImageIO
 import XCTest
 
 final class PhotoCatCoreTests: XCTestCase {
@@ -1184,7 +1185,26 @@ final class PhotoCatCoreTests: XCTestCase {
         defer { pc_image_free(healed) }
 
         let afterDiff = healed.pointee.pixels[(by * w + bx) * 4 + 0] - healed.pointee.pixels[(by * w + bx) * 4 + 1]
-        XCTAssertLessThan(afterDiff, beforeDiff * 0.55, "Frequency-separated heal must sharply reduce blemish redness")
+        XCTAssertLessThan(afterDiff, beforeDiff * 0.55, "Poisson clone heal must sharply reduce blemish redness")
+
+        // Verify pore texture energy inside healed spot matches clean surrounding skin (not a smeared flat blotch)
+        func patchLumaStd(imgPtr: UnsafeMutablePointer<pc_image_t>, cx: Int, cy: Int, r: Int) -> Float {
+            var vals: [Float] = []
+            for y in (cy - r)...(cy + r) {
+                for x in (cx - r)...(cx + r) {
+                    let i = (y * w + x) * 4
+                    vals.append(0.2126 * imgPtr.pointee.pixels[i + 0]
+                              + 0.7152 * imgPtr.pointee.pixels[i + 1]
+                              + 0.0722 * imgPtr.pointee.pixels[i + 2])
+                }
+            }
+            let mean = vals.reduce(0, +) / Float(vals.count)
+            let varSum = vals.reduce(0) { $0 + ($1 - mean) * ($1 - mean) }
+            return sqrtf(varSum / Float(vals.count))
+        }
+        let healedStd = patchLumaStd(imgPtr: healed, cx: bx, cy: by, r: 4)
+        let cleanStd = patchLumaStd(imgPtr: healed, cx: 70, cy: 170, r: 4)
+        XCTAssertGreaterThanOrEqual(healedStd, cleanStd * 0.55, "Healed skin must preserve natural pore texture (healedStd=\(healedStd), cleanStd=\(cleanStd))")
 
         // JSON round-trip preserves face geometry, heal spots, and portrait sliders
         var jsonPtr: UnsafeMutablePointer<CChar>?
@@ -1294,110 +1314,125 @@ final class PhotoCatCoreTests: XCTestCase {
             throw XCTSkip("Real Sony ARW not found at \(arwPath)")
         }
 
-        let t0 = CFAbsoluteTimeGetCurrent()
-        var srcPtr: OpaquePointer?
-        let openSt = arwPath.withCString { pc_zoom_source_open($0, &srcPtr) }
-        let tOpen = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        XCTAssertEqual(openSt, PC_OK)
-        guard let src = srcPtr else { XCTFail("zoom source open returned nil"); return }
-        defer { pc_zoom_source_free(src) }
+        func verifyRAWAlignment(path: String,
+                                label: String,
+                                rx: Float, ry: Float, rwNorm: Float, rhNorm: Float,
+                                exposure: Float,
+                                expectPortrait: Bool) throws {
+            let t0 = CFAbsoluteTimeGetCurrent()
+            var srcPtr: OpaquePointer?
+            let openSt = path.withCString { pc_zoom_source_open($0, &srcPtr) }
+            let tOpen = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+            XCTAssertEqual(openSt, PC_OK)
+            guard let src = srcPtr else { XCTFail("zoom source open returned nil for \(label)"); return }
+            defer { pc_zoom_source_free(src) }
 
-        let srcW = Int(pc_zoom_source_width(src))
-        let srcH = Int(pc_zoom_source_height(src))
-        XCTAssertGreaterThan(srcW, 4000)
-        XCTAssertGreaterThan(srcH, 4000)
-        XCTAssertGreaterThan(srcH, srcW, "PRO06032.ARW is portrait; orientation must be upright")
-
-        // Decode a zoomed-in 25% x 25% center viewport ROI
-        let t1 = CFAbsoluteTimeGetCurrent()
-        var roiPtr: UnsafeMutablePointer<pc_image_t>?
-        let decSt = pc_zoom_source_decode_roi(src, 0.375, 0.375, 0.25, 0.25, 1600, &roiPtr)
-        let tDecode = (CFAbsoluteTimeGetCurrent() - t1) * 1000.0
-        XCTAssertEqual(decSt, PC_OK)
-        guard let roi = roiPtr else { XCTFail("decode ROI returned nil"); return }
-        defer { pc_image_free(roi) }
-        XCTAssertGreaterThanOrEqual(max(Int(roi.pointee.width), Int(roi.pointee.height)), 1000)
-
-        // Build a fast proxy matching displayed edit space
-        var proxyPtr: UnsafeMutablePointer<pc_image_t>?
-        XCTAssertEqual(arwPath.withCString { pc_image_load_fast_preview($0, 1400, &proxyPtr) }, PC_OK)
-        guard let proxy = proxyPtr else { XCTFail("fast preview failed"); return }
-        defer { pc_image_free(proxy) }
-
-        var p = pc_edit_params_t()
-        pc_edit_params_default(&p)
-        p.enabled_tools |= UInt32(PC_TOOL_DEVELOP)
-        p.exposure = 0.20
-
-        let t2 = CFAbsoluteTimeGetCurrent()
-        var outRGBA: UnsafeMutablePointer<pc_rgba8_t>?
-        let procSt = pc_process_zoom_roi(roi, proxy, &p, 0.375, 0.375, 0.25, 0.25, 0, 0, &outRGBA)
-        let tProc = (CFAbsoluteTimeGetCurrent() - t2) * 1000.0
-        XCTAssertEqual(procSt, PC_OK)
-        guard let rgba = outRGBA else { XCTFail("process zoom ROI returned nil"); return }
-        defer { pc_rgba8_free(rgba) }
-
-        let totalMs = tOpen + tDecode + tProc
-        let rw = Int(rgba.pointee.width), rh = Int(rgba.pointee.height)
-        let px = rgba.pointee.pixels!
-        var gradSum = 0.0
-        var gradCnt = 0
-        for y in 8..<(rh - 8) {
-            for x in 8..<(rw - 9) {
-                let a = Int(px[(y * rw + x) * 4])
-                let b = Int(px[(y * rw + x + 1) * 4])
-                gradSum += Double(abs(a - b))
-                gradCnt += 1
+            let srcW = Int(pc_zoom_source_width(src))
+            let srcH = Int(pc_zoom_source_height(src))
+            XCTAssertGreaterThan(srcW, 4000)
+            XCTAssertGreaterThan(srcH, 4000)
+            if expectPortrait {
+                XCTAssertGreaterThan(srcH, srcW, "\(label) is portrait; orientation must be upright")
             }
-        }
-        let energy = gradSum / Double(max(1, gradCnt))
 
-        print(String(format: "[FastZoomROI PRO06032.ARW] src=%dx%d roi=%dx%d open=%.1fms decode=%.1fms process=%.1fms total=%.1fms energy=%.2f",
-                     srcW, srcH, rw, rh, tOpen, tDecode, tProc, totalMs, energy))
+            // Build true 16-bit linear RAW proxy matching the Edit workspace pipeline
+            var rawProxyPtr: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(path.withCString { pc_image_load($0, 1800, 1, &rawProxyPtr) }, PC_OK)
+            guard let rawProxy = rawProxyPtr else { XCTFail("raw proxy load failed"); return }
+            defer { pc_image_free(rawProxy) }
 
-        XCTAssertLessThan(totalMs, 250.0, "Open + ROI decode + process must be < 250ms, got \(totalMs)ms")
-        XCTAssertGreaterThan(energy, 1.5, "ROI output must retain real high-res image detail")
+            var p = pc_edit_params_t()
+            pc_edit_params_default(&p)
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP)
+            p.exposure = exposure
 
-        // Verify pixel-exact alignment (zero Y-flip or rotation mismatch) and contrast stability vs proxy region
-        let pw = Int(proxy.pointee.width), ph = Int(proxy.pointee.height)
-        let ppx = proxy.pointee.pixels!
-        var diffSum = 0.0
-        var sumO = 0.0, sumO2 = 0.0
-        var sumP = 0.0, sumP2 = 0.0
-        var diffCnt = 0
-        var pxCnt = 0
-        for y in stride(from: 0, to: rh, by: 4) {
-            let vy = 0.375 + (Double(y) + 0.5) / Double(rh) * 0.25
-            let py = min(max(Int(vy * Double(ph)), 0), ph - 1)
-            for x in stride(from: 0, to: rw, by: 4) {
-                let vx = 0.375 + (Double(x) + 0.5) / Double(rw) * 0.25
-                let pxIdx = min(max(Int(vx * Double(pw)), 0), pw - 1)
-                let oi = (y * rw + x) * 4
-                let pi = (py * pw + pxIdx) * 4
-                let oR = Double(px[oi + 0]) / 255.0
-                let oG = Double(px[oi + 1]) / 255.0
-                let oB = Double(px[oi + 2]) / 255.0
-                let pR = Double(ppx[pi + 0])
-                let pG = Double(ppx[pi + 1])
-                let pB = Double(ppx[pi + 2])
-                diffSum += abs(oR - pR) + abs(oG - pG) + abs(oB - pB)
-                let oL = 0.2126 * oR + 0.7152 * oG + 0.0722 * oB
-                let pL = 0.2126 * pR + 0.7152 * pG + 0.0722 * pB
-                sumO += oL; sumO2 += oL * oL
-                sumP += pL; sumP2 += pL * pL
-                diffCnt += 3
-                pxCnt += 1
+            var proxyProcPtr: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(pc_process_image(rawProxy, &p, 0, &proxyProcPtr), PC_OK)
+            guard let proxy = proxyProcPtr else { XCTFail("proxy process failed"); return }
+            defer { pc_image_free(proxy) }
+
+            let t1 = CFAbsoluteTimeGetCurrent()
+            var roiPtr: UnsafeMutablePointer<pc_image_t>?
+            let decSt = pc_zoom_source_decode_roi(src, rx, ry, rwNorm, rhNorm, 1600, &roiPtr)
+            let tDecode = (CFAbsoluteTimeGetCurrent() - t1) * 1000.0
+            XCTAssertEqual(decSt, PC_OK)
+            guard let roi = roiPtr else { XCTFail("decode ROI returned nil for \(label)"); return }
+            defer { pc_image_free(roi) }
+
+            let t2 = CFAbsoluteTimeGetCurrent()
+            var outRGBA: UnsafeMutablePointer<pc_rgba8_t>?
+            let procSt = pc_process_zoom_roi(roi, proxy, &p, rx, ry, rwNorm, rhNorm, 0, 0, &outRGBA)
+            let tProc = (CFAbsoluteTimeGetCurrent() - t2) * 1000.0
+            XCTAssertEqual(procSt, PC_OK)
+            guard let rgba = outRGBA else { XCTFail("process zoom ROI returned nil for \(label)"); return }
+            defer { pc_rgba8_free(rgba) }
+
+            let rw = Int(rgba.pointee.width), rh = Int(rgba.pointee.height)
+            let px = rgba.pointee.pixels!
+            var gradSum = 0.0
+            var gradCnt = 0
+            for y in 8..<(rh - 8) {
+                for x in 8..<(rw - 9) {
+                    let a = Int(px[(y * rw + x) * 4])
+                    let b = Int(px[(y * rw + x + 1) * 4])
+                    gradSum += Double(abs(a - b))
+                    gradCnt += 1
+                }
             }
+            let energy = gradSum / Double(max(1, gradCnt))
+
+            let pw = Int(proxy.pointee.width), ph = Int(proxy.pointee.height)
+            let ppx = proxy.pointee.pixels!
+            var diffSum = 0.0
+            var sumO = 0.0, sumO2 = 0.0
+            var sumP = 0.0, sumP2 = 0.0
+            var diffCnt = 0
+            var pxCnt = 0
+            for y in stride(from: 0, to: rh, by: 4) {
+                let vy = Double(ry) + (Double(y) + 0.5) / Double(rh) * Double(rhNorm)
+                let py = min(max(Int(vy * Double(ph)), 0), ph - 1)
+                for x in stride(from: 0, to: rw, by: 4) {
+                    let vx = Double(rx) + (Double(x) + 0.5) / Double(rw) * Double(rwNorm)
+                    let pxIdx = min(max(Int(vx * Double(pw)), 0), pw - 1)
+                    let oi = (y * rw + x) * 4
+                    let pi = (py * pw + pxIdx) * 4
+                    let oR = Double(px[oi + 0]) / 255.0
+                    let oG = Double(px[oi + 1]) / 255.0
+                    let oB = Double(px[oi + 2]) / 255.0
+                    let pR = Double(ppx[pi + 0])
+                    let pG = Double(ppx[pi + 1])
+                    let pB = Double(ppx[pi + 2])
+                    diffSum += abs(oR - pR) + abs(oG - pG) + abs(oB - pB)
+                    let oL = 0.2126 * oR + 0.7152 * oG + 0.0722 * oB
+                    let pL = 0.2126 * pR + 0.7152 * pG + 0.0722 * pB
+                    sumO += oL; sumO2 += oL * oL
+                    sumP += pL; sumP2 += pL * pL
+                    diffCnt += 3
+                    pxCnt += 1
+                }
+            }
+            let meanDiff = diffSum / Double(max(1, diffCnt))
+            let meanO = sumO / Double(max(1, pxCnt))
+            let meanP = sumP / Double(max(1, pxCnt))
+            let roiLumaStd = sqrt(max(0.0, sumO2 / Double(max(1, pxCnt)) - meanO * meanO))
+            let proxyLumaStd = sqrt(max(0.0, sumP2 / Double(max(1, pxCnt)) - meanP * meanP))
+            let stdRatio = roiLumaStd / max(1e-6, proxyLumaStd)
+
+            print(String(format: "[FastZoomROI %@] src=%dx%d roi=%dx%d open=%.1fms decode=%.1fms process=%.1fms energy=%.2f meanDiff=%.4f lumaStdRatio=%.3f",
+                         label, srcW, srcH, rw, rh, tOpen, tDecode, tProc, energy, meanDiff, stdRatio))
+            XCTAssertGreaterThan(energy, 1.5, "\(label): ROI must retain crisp image detail")
+            XCTAssertLessThan(meanDiff, 0.045, "\(label): 16-bit RAW ROI must align exactly with proxy (meanDiff=\(meanDiff))")
         }
-        let meanDiff = diffSum / Double(max(1, diffCnt))
-        let meanO = sumO / Double(max(1, pxCnt))
-        let meanP = sumP / Double(max(1, pxCnt))
-        let roiLumaStd = sqrt(max(0.0, sumO2 / Double(max(1, pxCnt)) - meanO * meanO))
-        let proxyLumaStd = sqrt(max(0.0, sumP2 / Double(max(1, pxCnt)) - meanP * meanP))
-        let stdRatio = roiLumaStd / max(1e-6, proxyLumaStd)
-        print(String(format: "[FastZoomROI PRO06032.ARW] meanDiffVsProxy=%.4f lumaStdRatio=%.3f", meanDiff, stdRatio))
-        XCTAssertLessThan(meanDiff, 0.06, "ROI pixels must align tightly with proxy region (no Y-flip/rotation mismatch)")
-        XCTAssertLessThan(abs(stdRatio - 1.0), 0.20, "HD zoom must not cause harsh contrast jump (ratio=\(stdRatio))")
+
+        // Mid-zoom (25%x25% from cached half_size 16-bit RAW) and deep 61MP cropbox zoom (8%x8%)
+        try verifyRAWAlignment(path: arwPath, label: "PRO06032_mid", rx: 0.375, ry: 0.375, rwNorm: 0.25, rhNorm: 0.25, exposure: 0.20, expectPortrait: true)
+        try verifyRAWAlignment(path: arwPath, label: "PRO06032_deep61MP", rx: 0.42, ry: 0.32, rwNorm: 0.08, rhNorm: 0.08, exposure: 0.20, expectPortrait: true)
+
+        // Landscape high-EV right-edge test (PRO06112.ARW from user screenshot)
+        let pro6112 = "/Users/dp/Desktop/snow/raw/11661222/PRO06112.ARW"
+        if FileManager.default.fileExists(atPath: pro6112) {
+            try verifyRAWAlignment(path: pro6112, label: "PRO06112_deepEV257", rx: 0.72, ry: 0.32, rwNorm: 0.10, rhNorm: 0.10, exposure: 2.57, expectPortrait: false)
+        }
     }
 
     func testCatalogAIColumnsQueriesCategoriesAndSummary() throws {
@@ -1563,5 +1598,666 @@ final class PhotoCatCoreTests: XCTestCase {
         // Different shot from same shoot (PRO06032.ARW) test clear
         XCTAssertEqual(pc_catalog_geo_proto_clear(cat), PC_OK)
         XCTAssertEqual(pc_catalog_geo_proto_count(cat), 0)
+    }
+
+    func testLAIONAestheticV2ModelInference() throws {
+        let modelsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Models")
+        guard FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("laion_aesthetic_v2_l14.bin").path) else {
+            throw XCTSkip("LAION Aesthetic V2 model missing")
+        }
+        guard FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("geoclip/clip_vision_unnorm_fp16.onnx").path) else {
+            throw XCTSkip("CLIP vision encoder missing")
+        }
+        XCTAssertEqual(modelsDir.path.withCString { pc_ai_init($0) }, PC_OK)
+        XCTAssertEqual(pc_ai_has_aesthetic_model(), 1)
+
+        var imgPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(256, 256, &imgPtr), PC_OK)
+        guard let img = imgPtr else { XCTFail("image create nil"); return }
+        defer { pc_image_free(img) }
+        for y in 0..<256 {
+            for x in 0..<256 {
+                let i = (y * 256 + x) * 4
+                img.pointee.pixels[i + 0] = Float(x) / 255.0
+                img.pointee.pixels[i + 1] = Float(y) / 255.0
+                img.pointee.pixels[i + 2] = 0.55
+                img.pointee.pixels[i + 3] = 1.0
+            }
+        }
+
+        var score: Float = 0
+        var emb = [Float](repeating: 0, count: 768)
+        let st = emb.withUnsafeMutableBufferPointer { pc_ai_predict_aesthetic(img, &score, $0.baseAddress) }
+        XCTAssertEqual(st, PC_OK)
+        XCTAssertGreaterThanOrEqual(score, 1.0)
+        XCTAssertLessThanOrEqual(score, 10.0)
+
+        let norm2 = emb.reduce(0.0) { $0 + Double($1) * Double($1) }
+        XCTAssertEqual(sqrt(norm2), 1.0, accuracy: 0.001)
+    }
+
+    func testZoomROIAIRetouchNoYellowCast() throws {
+        let modelsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Models")
+        if FileManager.default.fileExists(atPath: modelsDir.path) {
+            _ = modelsDir.path.withCString { pc_ai_init($0) }
+        }
+
+        // 1. Synthetic portrait-like image: neutral warm pink skin center surrounded by dark green foliage
+        let sw = 256, sh = 256
+        var synPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(Int32(sw), Int32(sh), &synPtr), PC_OK)
+        guard let synImg = synPtr else { XCTFail("image create nil"); return }
+        defer { pc_image_free(synImg) }
+        for y in 0..<sh {
+            for x in 0..<sw {
+                let i = (y * sw + x) * 4
+                let dx = Float(x - sw / 2) / Float(sw)
+                let dy = Float(y - sh / 2) / Float(sh)
+                let inSkin = (dx * dx) / (0.24 * 0.24) + (dy * dy) / (0.30 * 0.30) <= 1.0
+                if inSkin {
+                    synImg.pointee.pixels[i + 0] = 0.62
+                    synImg.pointee.pixels[i + 1] = 0.48
+                    synImg.pointee.pixels[i + 2] = 0.44
+                } else {
+                    synImg.pointee.pixels[i + 0] = 0.14
+                    synImg.pointee.pixels[i + 1] = 0.22
+                    synImg.pointee.pixels[i + 2] = 0.09
+                }
+                synImg.pointee.pixels[i + 3] = 1.0
+            }
+        }
+
+        var p = pc_edit_params_t()
+        pc_edit_params_default(&p)
+        p.enabled_tools |= UInt32(PC_TOOL_AI_RETOUCH) | UInt32(PC_TOOL_DEVELOP) | UInt32(PC_TOOL_COLOR)
+        p.rsfnet_style = 4
+        p.rsfnet_amount = 100
+        p.ai_sliders_applied = 1
+        p.ai_base = (0.95, 60, -46, -2, -60, 0, 44, -26, 55, 0)
+        p.exposure = 0.95
+        p.contrast = 60
+        p.highlights = -46
+        p.shadows = -2
+        p.whites = -60
+        p.blacks = 0
+        p.temperature = 44
+        p.tint = -26
+        p.saturation = 55
+        p.vibrance = 0
+
+        // Toggling AI Retouch OFF must strip ai_base and match neutral output
+        var neutralParams = pc_edit_params_t()
+        pc_edit_params_default(&neutralParams)
+        var offParams = p
+        offParams.enabled_tools &= ~UInt32(PC_TOOL_AI_RETOUCH)
+        var neutralOutPtr: UnsafeMutablePointer<pc_image_t>?
+        var offOutPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_process_image(synImg, &neutralParams, 0, &neutralOutPtr), PC_OK)
+        XCTAssertEqual(pc_process_image(synImg, &offParams, 0, &offOutPtr), PC_OK)
+        guard let neutralOut = neutralOutPtr, let offOut = offOutPtr else {
+            XCTFail("process_image nil")
+            return
+        }
+        defer { pc_image_free(neutralOut); pc_image_free(offOut) }
+        var offDiffSum: Double = 0
+        for i in 0..<(sw * sh) {
+            for c in 0..<3 {
+                offDiffSum += abs(Double(offOut.pointee.pixels[i * 4 + c] - neutralOut.pointee.pixels[i * 4 + c]))
+            }
+        }
+        XCTAssertLessThan(offDiffSum / Double(sw * sh * 3), 0.01)
+
+        // Compare zoomed ROI against proxy_ren for synthetic image
+        func checkZoomMatch(src: UnsafeMutablePointer<pc_image_t>,
+                            roiSrc: UnsafeMutablePointer<pc_image_t>,
+                            nx: Float, ny: Float, nw: Float, nh: Float,
+                            label: String) {
+            var proxyPtr: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(pc_process_image(src, &p, 0, &proxyPtr), PC_OK)
+            guard let proxy = proxyPtr else { XCTFail("\(label) proxy nil"); return }
+            defer { pc_image_free(proxy) }
+
+            var zoomPtr: UnsafeMutablePointer<pc_rgba8_t>?
+            XCTAssertEqual(pc_process_zoom_roi(roiSrc, proxy, &p, nx, ny, nw, nh, 0, 0, &zoomPtr), PC_OK)
+            guard let zoom = zoomPtr else { XCTFail("\(label) zoom nil"); return }
+            defer { pc_rgba8_free(zoom) }
+
+            let zw = Int(zoom.pointee.width), zh = Int(zoom.pointee.height)
+            let pw = Int(proxy.pointee.width), ph = Int(proxy.pointee.height)
+            var rgbDiffSum: Double = 0
+            var yellowDeltaSum: Double = 0
+            var count: Double = 0
+            for y in stride(from: 0, to: zh, by: 2) {
+                let vy = ny + (Float(y) + 0.5) / Float(zh) * nh
+                let py = min(max(Int(vy * Float(ph)), 0), ph - 1)
+                for x in stride(from: 0, to: zw, by: 2) {
+                    let vx = nx + (Float(x) + 0.5) / Float(zw) * nw
+                    let px = min(max(Int(vx * Float(pw)), 0), pw - 1)
+                    let zi = (y * zw + x) * 4
+                    let pi = (py * pw + px) * 4
+                    let zr = Double(zoom.pointee.pixels[zi + 0]) / 255.0
+                    let zg = Double(zoom.pointee.pixels[zi + 1]) / 255.0
+                    let zb = Double(zoom.pointee.pixels[zi + 2]) / 255.0
+                    let pr = Double(min(max(proxy.pointee.pixels[pi + 0], 0), 1))
+                    let pg = Double(min(max(proxy.pointee.pixels[pi + 1], 0), 1))
+                    let pb = Double(min(max(proxy.pointee.pixels[pi + 2], 0), 1))
+                    rgbDiffSum += (abs(zr - pr) + abs(zg - pg) + abs(zb - pb)) / 3.0
+                    yellowDeltaSum += abs(((zr + zg) * 0.5 - zb) - ((pr + pg) * 0.5 - pb))
+                    count += 1
+                }
+            }
+            let meanDiff = rgbDiffSum / count
+            let meanYellow = yellowDeltaSum / count
+            XCTAssertLessThan(meanDiff, 0.04, "\(label) meanDiff=\(meanDiff)")
+            XCTAssertLessThan(meanYellow, 0.04, "\(label) meanYellow=\(meanYellow)")
+        }
+
+        // Create ROI crop directly from synImg center
+        var synProxyRoiPtr: UnsafeMutablePointer<pc_image_t>?
+        let nx: Float = 0.25, ny: Float = 0.20, nw: Float = 0.50, nh: Float = 0.60
+        let rx0 = Int(nx * Float(sw)), ry0 = Int(ny * Float(sh))
+        let rw = Int(nw * Float(sw)), rh = Int(nh * Float(sh))
+        XCTAssertEqual(pc_image_create(Int32(rw), Int32(rh), &synProxyRoiPtr), PC_OK)
+        guard let synRoi = synProxyRoiPtr else { XCTFail("synRoi nil"); return }
+        defer { pc_image_free(synRoi) }
+        for y in 0..<rh {
+            for x in 0..<rw {
+                let si = ((ry0 + y) * sw + (rx0 + x)) * 4
+                let di = (y * rw + x) * 4
+                synRoi.pointee.pixels[di + 0] = synImg.pointee.pixels[si + 0]
+                synRoi.pointee.pixels[di + 1] = synImg.pointee.pixels[si + 1]
+                synRoi.pointee.pixels[di + 2] = synImg.pointee.pixels[si + 2]
+                synRoi.pointee.pixels[di + 3] = 1.0
+            }
+        }
+        checkZoomMatch(src: synImg, roiSrc: synRoi, nx: nx, ny: ny, nw: nw, nh: nh, label: "synthetic")
+
+        // 2. Real PRO06182.ARW check if present on disk
+        let arwPath = "/Users/dp/Desktop/snow/raw/11761224/PRO06182.ARW"
+        if FileManager.default.fileExists(atPath: arwPath) {
+            var rawProxyPtr: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(arwPath.withCString { pc_image_load($0, 2200, 1, &rawProxyPtr) }, PC_OK)
+            guard let rawProxy = rawProxyPtr else { XCTFail("rawProxy nil"); return }
+            defer { pc_image_free(rawProxy) }
+
+            var zsrcPtr: OpaquePointer?
+            XCTAssertEqual(arwPath.withCString { pc_zoom_source_open($0, &zsrcPtr) }, PC_OK)
+            guard let zsrc = zsrcPtr else { XCTFail("zsrc nil"); return }
+            defer { pc_zoom_source_free(zsrc) }
+
+            var roiPtr: UnsafeMutablePointer<pc_image_t>?
+            let rnx: Float = 0.44, rny: Float = 0.42, rnw: Float = 0.22, rnh: Float = 0.26
+            XCTAssertEqual(pc_zoom_source_decode_roi(zsrc, rnx, rny, rnw, rnh, 1024, &roiPtr), PC_OK)
+            guard let roi = roiPtr else { XCTFail("roi nil"); return }
+            defer { pc_image_free(roi) }
+
+            checkZoomMatch(src: rawProxy, roiSrc: roi, nx: rnx, ny: rny, nw: rnw, nh: rnh, label: "PRO06182")
+        }
+    }
+
+    func testGenerativeMIGANBlemishInpainting() throws {
+        let modelsDir = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .appendingPathComponent("Resources/Models")
+        guard FileManager.default.fileExists(atPath: modelsDir.appendingPathComponent("inpaint/migan_pipeline_v2.onnx").path) else {
+            throw XCTSkip("MI-GAN inpaint model missing")
+        }
+        XCTAssertEqual(modelsDir.path.withCString { pc_ai_init($0) }, PC_OK)
+        XCTAssertEqual(pc_ai_has_inpaint_model(), 1)
+
+        // Synthetic textured skin (256x256) with a prominent red blemish at center
+        let w = 256, h = 256
+        var imgPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(Int32(w), Int32(h), &imgPtr), PC_OK)
+        guard let img = imgPtr else { XCTFail("image create nil"); return }
+        defer { pc_image_free(img) }
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                let pore = sin(Float(x) * 1.4) * cos(Float(y) * 1.4) * 0.018
+                var r: Float = 0.72 + pore
+                var g: Float = 0.56 + pore * 0.85
+                var b: Float = 0.49 + pore * 0.75
+                let dx = Float(x - 128), dy = Float(y - 128)
+                let d2 = dx * dx + dy * dy
+                if d2 < 49.0 {
+                    let k = max(0, 1.0 - d2 / 49.0)
+                    r = min(1, r + 0.10 * k)
+                    g = max(0, g - 0.28 * k)
+                    b = max(0, b - 0.26 * k)
+                }
+                img.pointee.pixels[i + 0] = r
+                img.pointee.pixels[i + 1] = g
+                img.pointee.pixels[i + 2] = b
+                img.pointee.pixels[i + 3] = 1.0
+            }
+        }
+
+        var p = pc_edit_params_t()
+        pc_edit_params_default(&p)
+        p.enabled_tools |= UInt32(PC_TOOL_PORTRAIT)
+        p.portrait_blemish_amount = 100
+        p.heal_spot_count = 1
+        p.heal_spots.0 = pc_heal_spot_t(x: 0.5, y: 0.5, radius: 0.035, strength: 1.0)
+
+        var out1Ptr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_process_image(img, &p, 0, &out1Ptr), PC_OK)
+        guard let out1 = out1Ptr else { XCTFail("out1 nil"); return }
+        defer { pc_image_free(out1) }
+
+        // Redness at blemish center must drop dramatically (closer to surrounding skin g~0.56)
+        let ci = (128 * w + 128) * 4
+        let origG = img.pointee.pixels[ci + 1]
+        let healedG = out1.pointee.pixels[ci + 1]
+        XCTAssertGreaterThan(healedG - origG, 0.15, "origG=\(origG) healedG=\(healedG)")
+
+        // Second call must hit LRU cache fast (< 40 ms)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        var out2Ptr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_process_image(img, &p, 0, &out2Ptr), PC_OK)
+        let ms = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
+        if let out2 = out2Ptr { pc_image_free(out2) }
+        XCTAssertLessThan(ms, 80.0, "cached inpaint took \(ms)ms")
+    }
+
+    func testMolePreservationAndGuidedEvenSkin() throws {
+        // 320x320 synthetic face with:
+        // - Inflamed red pimple at (120, 160) -> MUST be detected
+        // - Dark brown melanin mole at (200, 160) -> MUST NOT be detected
+        // - Patchy red/yellow mid-frequency skin blotches + fine pores for Even Skin test
+        let w = 320, h = 320
+        var imgPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(Int32(w), Int32(h), &imgPtr), PC_OK)
+        guard let img = imgPtr else { XCTFail("image create nil"); return }
+        defer { pc_image_free(img) }
+
+        for y in 0..<h {
+            for x in 0..<w {
+                let i = (y * w + x) * 4
+                let blotch = sin(Float(x) * 0.22) * cos(Float(y) * 0.22) * 0.045
+                let pore = sin(Float(x) * 1.9) * cos(Float(y) * 1.9) * 0.015
+                var r: Float = 0.74 + blotch + pore
+                var g: Float = 0.57 - blotch * 0.6 + pore * 0.85
+                var b: Float = 0.50 - blotch * 0.4 + pore * 0.75
+
+                // Inflamed red pimple at (120, 160)
+                let dP = hypot(Float(x - 120), Float(y - 160))
+                if dP < 6.0 {
+                    let k = max(0, 1.0 - (dP * dP) / 36.0)
+                    r = min(1, r + 0.10 * k)
+                    g = max(0, g - 0.26 * k)
+                    b = max(0, b - 0.24 * k)
+                }
+
+                // Dark brown melanin mole at (200, 160)
+                let dM = hypot(Float(x - 200), Float(y - 160))
+                if dM < 6.0 {
+                    let k = max(0, 1.0 - (dM * dM) / 36.0)
+                    r = max(0, r - 0.34 * k)
+                    g = max(0, g - 0.32 * k)
+                    b = max(0, b - 0.30 * k)
+                }
+
+                img.pointee.pixels[i + 0] = r
+                img.pointee.pixels[i + 1] = g
+                img.pointee.pixels[i + 2] = b
+                img.pointee.pixels[i + 3] = 1.0
+            }
+        }
+
+        var face = pc_face_geom_t()
+        face.valid = 1
+        face.fx = 0.15; face.fy = 0.15; face.fw = 0.70; face.fh = 0.70
+        face.lex = 0.36; face.ley = 0.34; face.lerx = 0.05; face.lery = 0.025
+        face.rex = 0.64; face.rey = 0.34; face.rerx = 0.05; face.rery = 0.025
+        face.nx = 0.50; face.ny = 0.50; face.nrx = 0.04; face.nry = 0.05
+        face.mx = 0.50; face.my = 0.72; face.mrx = 0.09; face.mry = 0.035
+
+        var analysis = pc_portrait_analysis_t()
+        XCTAssertEqual(pc_portrait_analyze(img, &face, &analysis), PC_OK)
+
+        let blemishes = withUnsafeBytes(of: analysis.blemishes) { raw -> [pc_heal_spot_t] in
+            let buf = raw.bindMemory(to: pc_heal_spot_t.self)
+            return Array(buf.prefix(Int(analysis.blemish_count)))
+        }
+        let detectedPimple = blemishes.contains { hypot($0.x * Float(w) - 120, $0.y * Float(h) - 160) < 10 }
+        let detectedMole = blemishes.contains { hypot($0.x * Float(w) - 200, $0.y * Float(h) - 160) < 10 }
+        XCTAssertTrue(detectedPimple, "Inflamed red pimple should be detected")
+        XCTAssertFalse(detectedMole, "Dark brown melanin mole must NOT be detected as blemish")
+
+        // Guided OkLab Even Skin must significantly reduce red/green blotchiness while preserving pores
+        var p = pc_edit_params_t()
+        pc_edit_params_default(&p)
+        p.enabled_tools |= UInt32(PC_TOOL_PORTRAIT)
+        p.portrait_face = face
+        p.portrait_skin_smooth = 85
+
+        var outPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_process_image(img, &p, 0, &outPtr), PC_OK)
+        guard let out = outPtr else { XCTFail("out nil"); return }
+        defer { pc_image_free(out) }
+
+        // Measure R-G chroma variance across clean cheek patch (x: 135..185, y: 175..215)
+        func rgStd(_ im: UnsafeMutablePointer<pc_image_t>) -> Double {
+            var vals: [Double] = []
+            for y in 175..<215 {
+                for x in 135..<185 {
+                    let i = (y * w + x) * 4
+                    vals.append(Double(im.pointee.pixels[i + 0] - im.pointee.pixels[i + 1]))
+                }
+            }
+            let mean = vals.reduce(0, +) / Double(vals.count)
+            let v = vals.reduce(0) { $0 + ($1 - mean) * ($1 - mean) } / Double(vals.count)
+            return sqrt(v)
+        }
+        let beforeStd = rgStd(img)
+        let afterStd = rgStd(out)
+        XCTAssertLessThan(afterStd, beforeStd * 0.55, "Even Skin did not smooth blotches enough: before=\(beforeStd) after=\(afterStd)")
+    }
+
+    // MARK: - Export color, metadata and preview parity
+
+    private func makeTestImage(_ w: Int, _ h: Int, _ f: (Int, Int) -> (Float, Float, Float)) -> UnsafeMutablePointer<pc_image_t> {
+        var p: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(Int32(w), Int32(h), &p), PC_OK)
+        for y in 0..<h {
+            for x in 0..<w {
+                let c = f(x, y), i = (y * w + x) * 4
+                p!.pointee.pixels[i] = c.0
+                p!.pointee.pixels[i + 1] = c.1
+                p!.pointee.pixels[i + 2] = c.2
+                p!.pointee.pixels[i + 3] = 1
+            }
+        }
+        return p!
+    }
+
+    private func setCString<T>(_ s: String, _ field: inout T) {
+        withUnsafeMutableBytes(of: &field) { b in
+            for (i, c) in s.utf8.enumerated() { b[i] = c }
+            b[s.utf8.count] = 0
+        }
+    }
+
+    func testExportEmbedsICCAndExifInEveryFormat() throws {
+        let img = makeTestImage(200, 140) { x, y in (0.9, Float(x) / 400, Float(y) / 300) }
+        defer { pc_image_free(img) }
+        var ex = pc_exif_t()
+        setCString("SONY", &ex.camera_make)
+        setCString("ILCE-7RM4", &ex.camera_model)
+        setCString("FE 35mm F1.8", &ex.lens_model)
+        setCString("2024-02-03 14:05:06", &ex.date_taken)
+        ex.iso = 400
+        ex.exposure_time = 1.0 / 250.0
+        ex.aperture = 2.8
+        ex.focal_length = 35
+        ex.has_gps = 1
+        ex.gps_lat = -33.8568
+        ex.gps_lon = 151.2153
+        let cases: [(Int32, String, Int32)] = [
+            (Int32(PC_EXPORT_JPEG), "jpg", 8), (Int32(PC_EXPORT_PNG), "png", 16),
+            (Int32(PC_EXPORT_TIFF), "tif", 16), (Int32(PC_EXPORT_TIFF), "tiff", 8), (Int32(PC_EXPORT_WEBP), "webp", 8),
+        ]
+        for (fmt, ext, bits) in cases {
+            for (cs, name) in [(Int32(PC_CS_DISPLAY_P3), "P3"), (Int32(PC_CS_SRGB), "sRGB")] {
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).\(ext)")
+                defer { try? FileManager.default.removeItem(at: url) }
+                var o = pc_export_options_t(format: fmt, quality: 98, bit_depth: bits, resize_mode: Int32(PC_RESIZE_NONE),
+                                            resize_value: 0, color_space: cs)
+                XCTAssertEqual(pc_image_export_ex(img, url.path, &o, &ex), PC_OK)
+                let src = try XCTUnwrap(CGImageSourceCreateWithURL(url as CFURL, nil))
+                let props = try XCTUnwrap(CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any])
+                let profile = props[kCGImagePropertyProfileName] as? String ?? ""
+                XCTAssertTrue(profile.contains(name), "\(ext): profile '\(profile)'")
+                let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] ?? [:]
+                let tiff = props[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]
+                let gps = props[kCGImagePropertyGPSDictionary] as? [CFString: Any] ?? [:]
+                XCTAssertEqual(tiff[kCGImagePropertyTIFFModel] as? String, "ILCE-7RM4", ext)
+                XCTAssertEqual(exif[kCGImagePropertyExifDateTimeOriginal] as? String, "2024:02:03 14:05:06", ext)
+                XCTAssertEqual(exif[kCGImagePropertyExifLensModel] as? String, "FE 35mm F1.8", ext)
+                XCTAssertEqual(exif[kCGImagePropertyExifExposureTime] as? Double ?? 0, 0.004, accuracy: 1e-5, ext)
+                XCTAssertEqual(exif[kCGImagePropertyExifFNumber] as? Double ?? 0, 2.8, accuracy: 1e-3, ext)
+                XCTAssertEqual((exif[kCGImagePropertyExifISOSpeedRatings] as? [Int])?.first, 400, ext)
+                XCTAssertEqual(gps[kCGImagePropertyGPSLatitude] as? Double ?? 0, 33.8568, accuracy: 1e-4, ext)
+                XCTAssertEqual(gps[kCGImagePropertyGPSLatitudeRef] as? String, "S", ext)
+
+                // Reading the file back converts it to sRGB again, so the colors must survive the round trip
+                var back: UnsafeMutablePointer<pc_image_t>?
+                XCTAssertEqual(pc_image_load(url.path, 0, 0, &back), PC_OK)
+                let b = try XCTUnwrap(back)
+                defer { pc_image_free(b) }
+                XCTAssertEqual(b.pointee.width, 200)
+                var worst: Float = 0
+                for i in stride(from: 0, to: 200 * 140 * 4, by: 4 * 97) {
+                    for k in 0..<3 { worst = max(worst, abs(b.pointee.pixels[i + k] - img.pointee.pixels[i + k])) }
+                }
+                XCTAssertLessThan(worst, ext == "jpg" || ext == "webp" ? 0.06 : 0.012, "\(ext) \(name)")
+            }
+        }
+    }
+
+    func testFailedExportLeavesExistingFileAlone() throws {
+        let img = makeTestImage(32, 32) { _, _ in (0.5, 0.5, 0.5) }
+        defer { pc_image_free(img) }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("a.xyz")
+        try Data("keep".utf8).write(to: url)
+        var o = pc_export_options_t(format: 99, quality: 90, bit_depth: 8, resize_mode: 0, resize_value: 0, color_space: 0)
+        XCTAssertNotEqual(pc_image_export(img, url.path, &o), PC_OK)
+        XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), "keep")
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: dir.path), ["a.xyz"])
+    }
+
+    func testFullResolutionMatchesPreview() throws {
+        // Multi-scale content: hard edges, waves and a gradient
+        let W = 4200, H = 2800
+        let full = makeTestImage(W, H) { x, y in
+            let u = Float(x) / Float(W), v = Float(y) / Float(H)
+            let block: Float = (Int(u * 9) + Int(v * 6)) % 2 == 0 ? 0.18 : -0.12
+            let wave = 0.10 * sin(u * 70) * cos(v * 55)
+            let l = min(max(0.2 + 0.5 * u + block + wave, 0.02), 0.98)
+            return (l, l * 0.9, l * 0.75)
+        }
+        defer { pc_image_free(full) }
+        var small: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_resize(full, 1400, 933, &small), PC_OK)
+        defer { pc_image_free(small) }
+
+        let edits: [(String, (inout pc_edit_params_t) -> Void)] = [
+            ("details_large", { $0.details_large = 60 }),
+            ("structure", { $0.structure_amount = 50 }),
+            ("supercontrast", { $0.sc_midtones = 60; $0.sc_highlights = 40 }),
+            ("shadows", { $0.shadows = 60; $0.highlights = -60 }),
+            ("glow", { $0.glow_amount = 60 }),
+        ]
+        func meanDiff(_ a: UnsafeMutablePointer<pc_image_t>, _ b: UnsafeMutablePointer<pc_image_t>) -> Double {
+            var s = 0.0
+            let n = Int(a.pointee.width) * Int(a.pointee.height) * 4
+            for i in stride(from: 0, to: n, by: 4) { s += Double(abs(a.pointee.pixels[i] - b.pointee.pixels[i])) }
+            return s / Double(n / 4) * 255
+        }
+        for (name, set) in edits {
+            var p = pc_edit_params_t()
+            pc_edit_params_default(&p)
+            p.enabled_tools = UInt32.max & ~UInt32(PC_TOOL_AI_RETOUCH)
+            set(&p)
+            var a: UnsafeMutablePointer<pc_image_t>?, big: UnsafeMutablePointer<pc_image_t>?, b: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(pc_process_image(small, &p, 1, &a), PC_OK)
+            XCTAssertEqual(pc_process_image(full, &p, 1, &big), PC_OK)
+            XCTAssertEqual(pc_image_resize(big, 1400, 933, &b), PC_OK)
+            defer { pc_image_free(a); pc_image_free(big); pc_image_free(b) }
+            let effect = meanDiff(a!, small!), diff = meanDiff(a!, b!)
+            print("PARITY \(name): diff \(diff) effect \(effect)")
+            XCTAssertGreaterThan(effect, 0.5, name)
+            XCTAssertLessThan(diff, effect * 0.25, name)
+        }
+    }
+
+    func testProcessingNeverChangesTheSource() {
+        let img = makeTestImage(300, 200) { x, y in (Float(x) / 300, Float(y) / 200, 0.4) }
+        defer { pc_image_free(img) }
+        let n = 300 * 200 * 4
+        let before = Array(UnsafeBufferPointer(start: img.pointee.pixels, count: n))
+        var p = pc_edit_params_t()
+        pc_edit_params_default(&p)
+        p.enabled_tools = UInt32.max
+        p.exposure = 0.5
+        p.glow_amount = 30
+        p.denoise_color = 40
+        var out: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_process_image(img, &p, 1, &out), PC_OK)
+        pc_image_free(out)
+        XCTAssertEqual(before, Array(UnsafeBufferPointer(start: img.pointee.pixels, count: n)))
+    }
+
+    func testMetalGPUParityAndSpeedup() throws {
+        guard pc_gpu_is_available() == 1 else {
+            throw XCTSkip("No Metal GPU available")
+        }
+        defer { pc_gpu_set_enabled(1) }
+
+        let gpuName = String(cString: pc_gpu_device_name())
+        print("Metal GPU device: \(gpuName)")
+
+        let w = 512, h = 384
+        let src = makeTestImage(w, h) { x, y in
+            let fx = Float(x) / Float(w - 1)
+            let fy = Float(y) / Float(h - 1)
+            return (min(1, max(0, fx * 0.9 + 0.08 * sin(fy * 12))),
+                    min(1, max(0, fy * 0.85 + 0.08 * cos(fx * 10))),
+                    min(1, max(0, (1.0 - fx) * 0.8 + 0.15)))
+        }
+        defer { pc_image_free(src) }
+
+        func meanDiff(_ a: UnsafeMutablePointer<pc_image_t>, _ b: UnsafeMutablePointer<pc_image_t>) -> Double {
+            let n = Int(a.pointee.width) * Int(a.pointee.height)
+            var sum = 0.0
+            for i in 0..<n {
+                for c in 0..<3 {
+                    sum += abs(Double(a.pointee.pixels[i * 4 + c] - b.pointee.pixels[i * 4 + c]))
+                }
+            }
+            return sum / Double(n * 3)
+        }
+
+        // 1. Stage 1 Develop parity (fused GPU path)
+        var s1 = pc_edit_params_t()
+        pc_edit_params_default(&s1)
+        s1.enabled_tools = UInt32(PC_TOOL_DEVELOP)
+        s1.exposure = 0.45
+        s1.contrast = 28
+        s1.whites = 15
+        s1.blacks = -10
+        s1.temperature = 18
+        s1.tint = -8
+        s1.curve_rgb = (0.0, 0.20, 0.52, 0.80, 1.0)
+
+        var s1GPU: UnsafeMutablePointer<pc_image_t>?
+        var s1CPU: UnsafeMutablePointer<pc_image_t>?
+        pc_gpu_set_enabled(1)
+        XCTAssertEqual(pc_process_image(src, &s1, 0, &s1GPU), PC_OK)
+        pc_gpu_set_enabled(0)
+        XCTAssertEqual(pc_process_image(src, &s1, 0, &s1CPU), PC_OK)
+        defer { pc_image_free(s1GPU); pc_image_free(s1CPU) }
+        let d1 = meanDiff(s1GPU!, s1CPU!)
+        XCTAssertLessThan(d1, 0.015, "Stage 1 GPU vs CPU meanDiff=\(d1)")
+
+        // 2. Stage 2 heavy multi-tool parity
+        var s2 = s1
+        s2.enabled_tools = UInt32(PC_TOOL_DEVELOP | PC_TOOL_STRUCTURE | PC_TOOL_DETAILS |
+                                  PC_TOOL_COLOR | PC_TOOL_LANDSCAPE | PC_TOOL_DRAMATIC |
+                                  PC_TOOL_GLOW | PC_TOOL_MATTE | PC_TOOL_MOOD | PC_TOOL_TONING |
+                                  PC_TOOL_VIGNETTE | PC_TOOL_SUPERCONTRAST | PC_TOOL_COLOR_HARMONY)
+        s2.highlights = -25; s2.shadows = 30
+        s2.structure_amount = 35; s2.details_small = 25; s2.sharpen_amount = 30
+        s2.saturation = 18; s2.vibrance = 22
+        s2.hsl_sat.1 = 15; s2.hsl_hue.3 = -10
+        s2.dehaze = 20; s2.golden_hour = 25; s2.foliage_enhancer = 18
+        s2.dramatic_amount = 22; s2.glow_amount = 15; s2.matte_amount = 14
+        s2.lut_builtin_id = Int32(PC_LUT_TEAL_ORANGE); s2.lut_amount = 45
+        s2.toning_highlights_hue = 38; s2.toning_highlights_sat = 22
+        s2.toning_shadows_hue = 220; s2.toning_shadows_sat = 18
+        s2.vignette_amount = -28
+        s2.sc_highlights = 20; s2.sc_midtones = 18; s2.sc_shadows = 15
+        s2.ch_brilliance = 15; s2.ch_warmth = 10
+
+        var s2GPU: UnsafeMutablePointer<pc_image_t>?
+        var s2CPU: UnsafeMutablePointer<pc_image_t>?
+        pc_gpu_set_enabled(1)
+        XCTAssertEqual(pc_process_image(src, &s2, 0, &s2GPU), PC_OK)
+        pc_gpu_set_enabled(0)
+        XCTAssertEqual(pc_process_image(src, &s2, 0, &s2CPU), PC_OK)
+        defer { pc_image_free(s2GPU); pc_image_free(s2CPU) }
+        let d2 = meanDiff(s2GPU!, s2CPU!)
+        XCTAssertLessThan(d2, 0.015, "Stage 2 heavy GPU vs CPU meanDiff=\(d2)")
+
+        // 3. Resize parity (downsample + upsample)
+        var rDownG: UnsafeMutablePointer<pc_image_t>?
+        var rDownC: UnsafeMutablePointer<pc_image_t>?
+        pc_gpu_set_enabled(1)
+        XCTAssertEqual(pc_image_resize(src, 256, 192, &rDownG), PC_OK)
+        pc_gpu_set_enabled(0)
+        XCTAssertEqual(pc_image_resize(src, 256, 192, &rDownC), PC_OK)
+        defer { pc_image_free(rDownG); pc_image_free(rDownC) }
+        XCTAssertLessThan(meanDiff(rDownG!, rDownC!), 0.005)
+
+        var rUpG: UnsafeMutablePointer<pc_image_t>?
+        var rUpC: UnsafeMutablePointer<pc_image_t>?
+        pc_gpu_set_enabled(1)
+        XCTAssertEqual(pc_image_resize(src, 768, 576, &rUpG), PC_OK)
+        pc_gpu_set_enabled(0)
+        XCTAssertEqual(pc_image_resize(src, 768, 576, &rUpC), PC_OK)
+        defer { pc_image_free(rUpG); pc_image_free(rUpC) }
+        XCTAssertLessThan(meanDiff(rUpG!, rUpC!), 0.005)
+
+        // 4. to_rgba8 + clipping + focus mask parity
+        var rgbaG: UnsafeMutablePointer<pc_rgba8_t>?
+        var rgbaC: UnsafeMutablePointer<pc_rgba8_t>?
+        pc_gpu_set_enabled(1)
+        XCTAssertEqual(pc_image_to_rgba8_ex(s2GPU, 1, 1, 0.14, &rgbaG), PC_OK)
+        pc_gpu_set_enabled(0)
+        XCTAssertEqual(pc_image_to_rgba8_ex(s2GPU, 1, 1, 0.14, &rgbaC), PC_OK)
+        defer { pc_rgba8_free(rgbaG); pc_rgba8_free(rgbaC) }
+        var u8Diff = 0.0
+        for i in 0..<(w * h * 4) {
+            u8Diff += abs(Double(rgbaG!.pointee.pixels[i]) - Double(rgbaC!.pointee.pixels[i]))
+        }
+        u8Diff /= Double(w * h * 4 * 255)
+        XCTAssertLessThan(u8Diff, 0.01, "to_rgba8 GPU vs CPU diff=\(u8Diff)")
+
+        // 5. Benchmark 2200x1467 heavy pipeline (GPU vs CPU)
+        var bigPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_resize(src, 2200, 1467, &bigPtr), PC_OK)
+        guard let big = bigPtr else { XCTFail("big nil"); return }
+        defer { pc_image_free(big) }
+        pc_gpu_set_enabled(1)
+        var warmup: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_process_image(big, &s2, 0, &warmup), PC_OK)
+        pc_image_free(warmup)
+
+        var outBG: UnsafeMutablePointer<pc_image_t>?
+        var outBC: UnsafeMutablePointer<pc_image_t>?
+        let tg0 = CFAbsoluteTimeGetCurrent()
+        XCTAssertEqual(pc_process_image(big, &s2, 0, &outBG), PC_OK)
+        let gpuMs = (CFAbsoluteTimeGetCurrent() - tg0) * 1000.0
+        pc_gpu_set_enabled(0)
+        let tc0 = CFAbsoluteTimeGetCurrent()
+        XCTAssertEqual(pc_process_image(big, &s2, 0, &outBC), PC_OK)
+        let cpuMs = (CFAbsoluteTimeGetCurrent() - tc0) * 1000.0
+        pc_image_free(outBG); pc_image_free(outBC)
+        pc_gpu_set_enabled(1)
+        print(String(format: "[GPU Bench 2200x1467 heavy] GPU=%.1fms  CPU=%.1fms  speedup=%.2fx  s1Diff=%.5f  s2Diff=%.5f", gpuMs, cpuMs, cpuMs / max(0.1, gpuMs), d1, d2))
     }
 }

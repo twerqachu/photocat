@@ -4,170 +4,42 @@ import UniformTypeIdentifiers
 
 struct CatalogView: View {
     @EnvironmentObject var state: AppState
-    @State private var showNewAlbumPopover = false
-    @State private var newAlbumName = ""
     @State private var isDropTargeted = false
     @State private var lastClickPhotoID: Int64?
     @State private var lastClickTime: TimeInterval = 0
 
     var body: some View {
-        HStack(spacing: 0) {
-            // Left Sidebar
-            if state.showSidebar {
-                CatalogSidebarView(showNewAlbumPopover: $showNewAlbumPopover, newAlbumName: $newAlbumName)
-                    .frame(width: 224)
-                    .transition(.move(edge: .leading))
+        // Center Photo Grid (left sidebar & right panel are unified in MainContentView)
+        VStack(spacing: 0) {
+            CatalogFilterBar()
+                .zIndex(10)
+            PCHairline()
 
-                PCHairline(vertical: true)
-            }
-
-            // Center Photo Grid
-            VStack(spacing: 0) {
-                CatalogFilterBar()
-                    .zIndex(10)
-                PCHairline()
-
-                ZStack(alignment: .bottom) {
-                    if state.photos.isEmpty {
+            ZStack(alignment: .bottom) {
+                if state.photos.isEmpty {
+                    if state.hasLoadedCatalog {
                         emptyStateView
                     } else {
-                        CatalogPhotoGridView(
-                            gridLayout: state.catalogGrid,
-                            lastClickPhotoID: $lastClickPhotoID,
-                            lastClickTime: $lastClickTime,
-                            contextMenuBuilder: { photo in AnyView(photoContextMenu(for: photo)) }
-                        )
+                        ProgressView().controlSize(.small)
+                            .accessibilityLabel("Loading catalog")
                     }
+                } else {
+                    CatalogPhotoGridView(
+                        gridLayout: state.catalogGrid,
+                        lastClickPhotoID: $lastClickPhotoID,
+                        lastClickTime: $lastClickTime,
+                        contextMenuBuilder: { photo in AnyView(photoContextMenu(for: photo)) }
+                    )
+                }
 
                     // Floating Multi-Selection Batch Bar
                     if state.selectedPhotoIDs.count > 1 {
                         let targets = state.selectedPhotoIDs
-                        HStack(spacing: 10) {
-                            Text("\(targets.count) selected")
-                                .font(.system(size: 11.5, weight: .semibold))
-                                .foregroundColor(.white)
-
-                            if targets.count < state.photos.count {
-                                Button("All") {
-                                    state.selectAllPhotos()
-                                }
-                                .font(.system(size: 10.5, weight: .medium))
-                                .foregroundColor(PCTheme.accentBlue)
-                                .buttonStyle(.plain)
-                                .pointingHand()
-                                .help("Select All (⌘A)")
-                            }
-
-                            PCHairline(vertical: true).frame(height: 16)
-
-                            Button { state.setFlag(1, for: targets) } label: {
-                                Label("Pick", systemImage: "flag.fill")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(PCTheme.pickGreen)
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHand()
-
-                            Button { state.setFlag(-1, for: targets) } label: {
-                                Label("Reject", systemImage: "xmark.circle.fill")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(PCTheme.rejectRed)
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHand()
-
-                            Button {
-                                state.openSyncSheet()
-                            } label: {
-                                Label("Sync Edits", systemImage: "arrow.triangle.2.circlepath")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(PCTheme.accentWarm)
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHand()
-
-                            Menu {
-                                Button {
-                                    state.clearEdits(for: targets)
-                                } label: {
-                                    Label("Clear Edits", systemImage: "slider.horizontal.3")
-                                }
-                                Button {
-                                    state.clearLocation(for: targets)
-                                } label: {
-                                    Label("Clear Location", systemImage: "location.slash")
-                                }
-                                Button {
-                                    state.clearAITags(for: targets)
-                                } label: {
-                                    Label("Clear AI Tags", systemImage: "wand.and.stars.inverse")
-                                }
-                                Button {
-                                    state.setRating(0, for: targets)
-                                } label: {
-                                    Label("Clear Rating", systemImage: "star.slash")
-                                }
-                                Button {
-                                    state.setFlag(0, for: targets)
-                                } label: {
-                                    Label("Clear Flag", systemImage: "flag.slash")
-                                }
-                                Button {
-                                    state.setFavorite(false, for: targets)
-                                } label: {
-                                    Label("Remove Favorite", systemImage: "heart.slash")
-                                }
-                                Divider()
-                                Button(role: .destructive) {
-                                    state.clearAllAttributes(for: targets)
-                                } label: {
-                                    Label("Clear All (Edits & Tags)", systemImage: "eraser.fill")
-                                }
-                            } label: {
-                                Label("Clear", systemImage: "eraser")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(PCTheme.textPrimary)
-                            }
-                            .menuStyle(.borderlessButton)
-                            .fixedSize()
-
-                            Button {
-                                let arr = state.photos.filter { targets.contains($0.id) }
-                                if arr.count >= 2 {
-                                    state.selectPhoto(arr[0], openIn: .edit)
-                                    state.compareCandidateID = arr[1].id
-                                    if !state.isCompareMode {
-                                        state.toggleCompareMode()
-                                    }
-                                }
-                            } label: {
-                                Label("Compare", systemImage: "rectangle.split.2x1")
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundColor(PCTheme.textPrimary)
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHand()
-
-                            Button {
-                                state.showExportSheet = true
-                            } label: {
-                                Label("Export", systemImage: "square.and.arrow.up")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(PCTheme.accentBlue)
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHand()
-
-                            PCHairline(vertical: true).frame(height: 16)
-
-                            Button("Deselect") {
-                                state.deselectAllPhotos()
-                            }
-                            .font(.system(size: 11))
-                            .foregroundColor(PCTheme.textSecondary)
-                            .buttonStyle(.plain)
-                            .pointingHand()
-                            .help("Deselect All (⌘D)")
+                        // Next to both side panels there is no room for icons and words: keep the words
+                        ViewThatFits(in: .horizontal) {
+                            selectionBarItems(targets).labelStyle(.titleAndIcon)
+                            selectionBarItems(targets).labelStyle(.titleOnly)
+                            selectionBarItems(targets).labelStyle(.iconOnly)
                         }
                         .padding(.horizontal, 14)
                         .padding(.vertical, 8)
@@ -194,22 +66,188 @@ struct CatalogView: View {
                                         .foregroundColor(.white)
                                 }
                             )
-                            .allowsHitTesting(false)
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(PCTheme.canvasBg)
-                .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
-                    state.handleDrop(providers: providers)
+                    .allowsHitTesting(false)
                 }
             }
-
-            if state.showInspector {
-                PCHairline(vertical: true)
-                CatalogInspectorView()
-                    .frame(width: 274)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .background(PCTheme.canvasBg)
+            .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+                state.handleDrop(providers: providers)
             }
         }
+    }
+
+    private func selectionBarItems(_ targets: Set<Int64>) -> some View {
+        HStack(spacing: 10) {
+            Text("\(targets.count) selected")
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundColor(.white)
+
+            if targets.count < state.photos.count {
+                Button("All") {
+                    state.selectAllPhotos()
+                }
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundColor(PCTheme.accentBlue)
+                .buttonStyle(.plain)
+                .pointingHand()
+                .help("Select All (⌘A)")
+            }
+
+            PCHairline(vertical: true).frame(height: 16)
+
+            Button { state.setFlag(1, for: targets) } label: {
+                Label("Pick", systemImage: "flag.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(PCTheme.pickGreen)
+            }
+            .buttonStyle(.plain)
+            .pointingHand()
+
+            Button { state.setFlag(-1, for: targets) } label: {
+                Label("Reject", systemImage: "xmark.circle.fill")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(PCTheme.rejectRed)
+            }
+            .buttonStyle(.plain)
+            .pointingHand()
+
+            Button {
+                state.openSyncSheet()
+            } label: {
+                Label("Sync Edits", systemImage: "arrow.triangle.2.circlepath")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(PCTheme.accentWarm)
+            }
+            .buttonStyle(.plain)
+            .pointingHand()
+
+            if state.clipboardParams != nil {
+                Button {
+                    state.pasteAdjustments(toSelectedInCatalog: true, explicitTargets: targets)
+                } label: {
+                    Label("Paste", systemImage: "doc.on.clipboard")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(PCTheme.accentWarm)
+                }
+                .buttonStyle(.plain)
+                .pointingHand()
+                .help("Paste Style (⌘V)")
+            }
+
+            Menu {
+                if state.hasRSFNet {
+                    Section("AI Retouch") {
+                        ForEach(RSFNetStyle.availableCases) { style in
+                            Button(style.title) {
+                                state.applyRSFNetToPhotos(style, photoIDs: targets)
+                            }
+                        }
+                        Button("AI Retouch Off") {
+                            state.applyRSFNetToPhotos(nil, photoIDs: targets)
+                        }
+                    }
+                }
+                Section("Presets") {
+                    ForEach(state.presets) { preset in
+                        Button(preset.name) {
+                            state.applyPresetToPhotos(preset, photoIDs: targets)
+                        }
+                    }
+                }
+            } label: {
+                Label("Look", systemImage: "sparkles")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(PCTheme.textPrimary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Menu {
+                Button {
+                    state.request(.clearEdits, for: targets)
+                } label: {
+                    Label("Clear Edits", systemImage: "slider.horizontal.3")
+                }
+                Button {
+                    state.request(.clearLocation, for: targets)
+                } label: {
+                    Label("Clear Location", systemImage: "location.slash")
+                }
+                Button {
+                    state.request(.clearAITags, for: targets)
+                } label: {
+                    Label("Clear AI Tags", systemImage: "wand.and.stars.inverse")
+                }
+                Button {
+                    state.request(.clearRating, for: targets)
+                } label: {
+                    Label("Clear Rating", systemImage: "star.slash")
+                }
+                Button {
+                    state.request(.clearFlag, for: targets)
+                } label: {
+                    Label("Clear Flag", systemImage: "flag.slash")
+                }
+                Button {
+                    state.request(.removeFavorite, for: targets)
+                } label: {
+                    Label("Remove Favorite", systemImage: "heart.slash")
+                }
+                Divider()
+                Button(role: .destructive) {
+                    state.request(.clearAll, for: targets)
+                } label: {
+                    Label("Clear All (Edits & Tags)...", systemImage: "eraser.fill")
+                }
+            } label: {
+                Label("Clear", systemImage: "eraser")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(PCTheme.textPrimary)
+            }
+            .menuStyle(.borderlessButton)
+            .fixedSize()
+
+            Button {
+                let arr = state.photos.filter { targets.contains($0.id) }
+                if arr.count >= 2 {
+                    state.selectPhoto(arr[0], openIn: .edit)
+                    state.compareCandidateID = arr[1].id
+                    if !state.isCompareMode {
+                        state.toggleCompareMode()
+                    }
+                }
+            } label: {
+                Label("Compare", systemImage: "rectangle.split.2x1")
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundColor(PCTheme.textPrimary)
+            }
+            .buttonStyle(.plain)
+            .pointingHand()
+
+            Button {
+                state.showExportSheet = true
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundColor(PCTheme.accentBlue)
+            }
+            .buttonStyle(.plain)
+            .pointingHand()
+
+            PCHairline(vertical: true).frame(height: 16)
+
+            Button("Deselect") {
+                state.deselectAllPhotos()
+            }
+            .font(.system(size: 11))
+            .foregroundColor(PCTheme.textSecondary)
+            .buttonStyle(.plain)
+            .pointingHand()
+            .help("Deselect All (⌘D)")
+        }
+        .lineLimit(1)
+        .fixedSize(horizontal: true, vertical: false)
     }
 
     private var emptyStateView: some View {
@@ -234,7 +272,7 @@ struct CatalogView: View {
                     } label: {
                         Label("Import Photos", systemImage: "photo.badge.plus")
                             .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundColor(.black)
+                            .foregroundColor(PCTheme.accentForeground)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 7)
                             .background(PCTheme.accentWarm)
@@ -284,13 +322,15 @@ struct CatalogView: View {
         let targets: Set<Int64> = state.selectedPhotoIDs.contains(photo.id) ? state.selectedPhotoIDs : [photo.id]
 
         Button("Open in Edit") { state.selectPhoto(photo, openIn: .edit) }
+        Button("Create Virtual Copy") { state.createVirtualCopy(for: photo.id) }
+        Button("Save XMP Sidecar") { state.saveXMPSidecar(for: photo) }
+        Button("Load XMP Sidecar") { state.loadXMPSidecar(for: photo) }
         Divider()
-        Button("Copy Adjustments") {
-            state.selectPhoto(photo)
-            state.copyAdjustments()
+        Button("Copy Style (⌘C)") {
+            state.copyAdjustments(fromPhotoID: photo.id)
         }
-        Button("Paste Adjustments") {
-            state.pasteAdjustments(toSelectedInCatalog: true)
+        Button("Paste Style (⌘V)") {
+            state.pasteAdjustments(toSelectedInCatalog: true, explicitTargets: targets)
         }
         .disabled(state.clipboardParams == nil)
 
@@ -329,53 +369,53 @@ struct CatalogView: View {
         }
         Menu(targets.count > 1 ? "Clear (\(targets.count) Photos)" : "Clear") {
             Button {
-                state.clearEdits(for: targets)
+                state.request(.clearEdits, for: targets)
             } label: {
                 Label("Clear Edits", systemImage: "slider.horizontal.3")
             }
             Button {
-                state.clearLocation(for: targets)
+                state.request(.clearLocation, for: targets)
             } label: {
                 Label("Clear Location", systemImage: "location.slash")
             }
             Button {
-                state.clearAITags(for: targets)
+                state.request(.clearAITags, for: targets)
             } label: {
                 Label("Clear AI Tags", systemImage: "wand.and.stars.inverse")
             }
             Button {
-                state.setRating(0, for: targets)
+                state.request(.clearRating, for: targets)
             } label: {
                 Label("Clear Rating", systemImage: "star.slash")
             }
             Button {
-                state.setFlag(0, for: targets)
+                state.request(.clearFlag, for: targets)
             } label: {
                 Label("Clear Flag", systemImage: "flag.slash")
             }
             Button {
-                state.setFavorite(false, for: targets)
+                state.request(.removeFavorite, for: targets)
             } label: {
                 Label("Remove Favorite", systemImage: "heart.slash")
             }
             Divider()
             Button(role: .destructive) {
-                state.clearAllAttributes(for: targets)
+                state.request(.clearAll, for: targets)
             } label: {
-                Label("Clear All (Edits & Tags)", systemImage: "eraser.fill")
+                Label("Clear All (Edits & Tags)...", systemImage: "eraser.fill")
             }
         }
         Divider()
         Button("Reveal in Finder") {
             NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: photo.path)])
         }
-        Button("Remove from Catalog", role: .destructive) {
-            state.removePhotos(targets)
+        Button("Remove from Catalog...", role: .destructive) {
+            state.request(.remove, for: targets)
         }
     }
 }
 
-private struct CatalogSidebarView: View {
+struct CatalogSidebarView: View {
     @EnvironmentObject var state: AppState
     @Binding var showNewAlbumPopover: Bool
     @Binding var newAlbumName: String
@@ -426,16 +466,28 @@ private struct CatalogSidebarView: View {
 
             ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                // Library smart views
+                // Library smart views (hide zero-count rows to keep sidebar calm)
                 VStack(alignment: .leading, spacing: 2) {
                     sectionHeader("LIBRARY")
                     sidebarRow(icon: "photo.on.rectangle", title: "All Photos", count: state.counts.all, view: .all)
-                    sidebarRow(icon: "clock", title: "Recently Added", count: state.counts.recent, view: .recent)
-                    sidebarRow(icon: "heart", title: "Favorites", count: state.counts.favorites, view: .favorites)
-                    sidebarRow(icon: "camera.filters", title: "RAW Photos", count: state.counts.raw, view: .raw)
-                    sidebarRow(icon: "slider.horizontal.3", title: "Edited", count: state.counts.edited, view: .edited)
-                    sidebarRow(icon: "flag.fill", title: "Picks", count: state.counts.picks, view: .picks)
-                    sidebarRow(icon: "xmark.circle", title: "Rejected", count: state.counts.rejected, view: .rejected)
+                    if state.counts.recent > 0 || state.activeView == .recent {
+                        sidebarRow(icon: "clock", title: "Recently Added", count: state.counts.recent, view: .recent)
+                    }
+                    if state.counts.favorites > 0 || state.activeView == .favorites {
+                        sidebarRow(icon: "heart", title: "Favorites", count: state.counts.favorites, view: .favorites)
+                    }
+                    if state.counts.raw > 0 || state.activeView == .raw {
+                        sidebarRow(icon: "camera.filters", title: "RAW Photos", count: state.counts.raw, view: .raw)
+                    }
+                    if state.counts.edited > 0 || state.activeView == .edited {
+                        sidebarRow(icon: "slider.horizontal.3", title: "Edited", count: state.counts.edited, view: .edited)
+                    }
+                    if state.counts.picks > 0 || state.activeView == .picks {
+                        sidebarRow(icon: "flag.fill", title: "Picks", count: state.counts.picks, view: .picks)
+                    }
+                    if state.counts.rejected > 0 || state.activeView == .rejected {
+                        sidebarRow(icon: "xmark.circle", title: "Rejected", count: state.counts.rejected, view: .rejected)
+                    }
                 }
 
                 // Folders
@@ -774,70 +826,109 @@ private struct CatalogPhotoGridView: View {
     @Binding var lastClickTime: TimeInterval
     let contextMenuBuilder: (PhotoItem) -> AnyView
 
+    private var isDuplicatesView: Bool {
+        if case .aiQuality(let key, _) = state.activeView { return key == "Duplicates" }
+        return false
+    }
+
+    @ViewBuilder
+    private func photoCard(_ photo: PhotoItem, size: CGFloat) -> some View {
+        CatalogPhotoCard(
+            photo: photo,
+            isSelected: state.selectedPhotoIDs.contains(photo.id),
+            isActive: state.activePhotoID == photo.id,
+            cardSize: size,
+            originalAspect: state.catalogOriginalAspect,
+            thumbRevision: state.thumbnailRevision,
+            showSelectionCheck: state.selectedPhotoIDs.count > 1,
+            showBurstBadge: isDuplicatesView,
+            onToggleSelect: { state.togglePhotoSelection(photo) },
+            onToggleFav: { state.toggleFavorite(for: photo.id) },
+            onTogglePick: { state.setFlag(photo.flag == 1 ? 0 : 1, for: [photo.id]) },
+            onToggleReject: { state.setFlag(photo.flag == -1 ? 0 : -1, for: [photo.id]) }
+        )
+        .equatable()
+        .id(photo.id)
+        .contentShape(Rectangle())
+        .pointingHand()
+        .onTapGesture {
+            let mods = NSEvent.modifierFlags
+            let extend = mods.contains(.command)
+            let range = mods.contains(.shift)
+            let now = ProcessInfo.processInfo.systemUptime
+            let clickCount = NSApp?.currentEvent?.clickCount ?? 1
+            let isDoubleClick = !extend && !range
+                && lastClickPhotoID == photo.id
+                && (clickCount >= 2 || (now - lastClickTime) <= NSEvent.doubleClickInterval)
+            if isDoubleClick {
+                lastClickPhotoID = nil
+                lastClickTime = 0
+                state.selectPhoto(photo, openIn: .edit)
+            } else {
+                lastClickPhotoID = photo.id
+                lastClickTime = now
+                state.selectPhoto(
+                    photo,
+                    extendSelection: extend,
+                    rangeSelection: range,
+                    orderedList: state.photos
+                )
+            }
+        }
+        .contextMenu {
+            contextMenuBuilder(photo)
+        }
+    }
+
     var body: some View {
-        ScrollView {
-            let size = gridLayout.cardSize
-            let columns = [GridItem(.adaptive(minimum: size, maximum: size + 60), spacing: 14)]
-            LazyVGrid(columns: columns, spacing: 14) {
-                ForEach(state.photos) { photo in
-                    CatalogPhotoCard(
-                        photo: photo,
-                        isSelected: state.selectedPhotoIDs.contains(photo.id),
-                        isActive: state.activePhotoID == photo.id,
-                        cardSize: size,
-                        originalAspect: state.catalogOriginalAspect,
-                        thumbRevision: state.thumbnailRevision,
-                        showSelectionCheck: state.selectedPhotoIDs.count > 1,
-                        showBurstBadge: {
-                            if case .aiQuality(let key, _) = state.activeView { return key == "Duplicates" }
-                            return false
-                        }(),
-                        onToggleSelect: { state.togglePhotoSelection(photo) },
-                        onToggleFav: { state.toggleFavorite(for: photo.id) },
-                        onTogglePick: { state.setFlag(photo.flag == 1 ? 0 : 1, for: [photo.id]) },
-                        onToggleReject: { state.setFlag(photo.flag == -1 ? 0 : -1, for: [photo.id]) }
-                    )
-                    .equatable()
-                    .contentShape(Rectangle())
-                    .pointingHand()
-                    .onTapGesture {
-                        let mods = NSEvent.modifierFlags
-                        let extend = mods.contains(.command)
-                        let range = mods.contains(.shift)
-                        let now = ProcessInfo.processInfo.systemUptime
-                        let clickCount = NSApp?.currentEvent?.clickCount ?? 1
-                        let isDoubleClick = !extend && !range
-                            && lastClickPhotoID == photo.id
-                            && (clickCount >= 2 || (now - lastClickTime) <= NSEvent.doubleClickInterval)
-                        if isDoubleClick {
-                            lastClickPhotoID = nil
-                            lastClickTime = 0
-                            state.selectPhoto(photo, openIn: .edit)
-                        } else {
-                            lastClickPhotoID = photo.id
-                            lastClickTime = now
-                            state.selectPhoto(
-                                photo,
-                                extendSelection: extend,
-                                rangeSelection: range,
-                                orderedList: state.photos
-                            )
+        ScrollViewReader { proxy in
+            ScrollView {
+                let size = gridLayout.cardSize
+                let columns = [GridItem(.adaptive(minimum: size, maximum: size + 60), spacing: 14)]
+                Group {
+                    if state.sortField == .dateTaken && !isDuplicatesView {
+                        LazyVStack(alignment: .leading, spacing: 20) {
+                            ForEach(state.catalogDateSections) { section in
+                                VStack(alignment: .leading, spacing: 10) {
+                                    HStack(spacing: 8) {
+                                        Text(section.title)
+                                            .font(.system(size: 12.5, weight: .semibold))
+                                            .foregroundColor(PCTheme.textPrimary)
+                                        Text("\(section.photos.count)")
+                                            .font(.system(size: 10.5, design: .monospaced))
+                                            .foregroundColor(PCTheme.textMuted)
+                                        PCHairline()
+                                    }
+                                    LazyVGrid(columns: columns, spacing: 12) {
+                                        ForEach(section.photos) { photo in
+                                            photoCard(photo, size: size)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    } else {
+                        LazyVGrid(columns: columns, spacing: 12) {
+                            ForEach(state.photos) { photo in
+                                photoCard(photo, size: size)
+                            }
                         }
                     }
-                    .contextMenu {
-                        contextMenuBuilder(photo)
-                    }
+                }
+                .padding(16)
+                .padding(.bottom, state.selectedPhotoIDs.count > 1 ? 56 : 0)
+            }
+            .onAppear {
+                if let id = state.activePhotoID {
+                    proxy.scrollTo(id, anchor: .center)
                 }
             }
-            .padding(16)
-            .padding(.bottom, state.selectedPhotoIDs.count > 1 ? 56 : 0)
         }
     }
 }
 
 private struct CatalogFilterBar: View {
     @EnvironmentObject var state: AppState
-    @State private var showFilterPopover = false
 
     private var activeFilterCount: Int {
         var c = 0
@@ -860,21 +951,6 @@ private struct CatalogFilterBar: View {
 
     var body: some View {
         HStack(spacing: 8) {
-            Text(state.activeView.title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundColor(PCTheme.textPrimary)
-                .lineLimit(1)
-
-            Text("\(state.photos.count)")
-                .font(.system(size: 11, design: .monospaced))
-                .monospacedDigit()
-                .foregroundColor(PCTheme.textMuted)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 2)
-                .frame(minWidth: 26)
-                .background(PCTheme.cardBg)
-                .clipShape(Capsule())
-
             let allSelected = !state.photos.isEmpty && state.selectedPhotoIDs.count >= state.photos.count
             PCIconButton(
                 icon: allSelected ? "checkmark.square.fill" : "checkmark.square",
@@ -895,18 +971,18 @@ private struct CatalogFilterBar: View {
 
             // Consolidated Filter popover (Search, RAW, Edited, Rating, Flag)
             Button {
-                showFilterPopover.toggle()
+                state.showFilterPopover.toggle()
             } label: {
                 HStack(spacing: 5) {
                     Image(systemName: activeFilterCount > 0 ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease.circle")
                         .font(.system(size: 11.5))
-                    Text("Filter")
+                    Text("Search & Filter")
                         .font(.system(size: 11, weight: .medium))
                     if activeFilterCount > 0 {
                         Text("\(activeFilterCount)")
                             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                             .monospacedDigit()
-                            .foregroundColor(.black)
+                            .foregroundColor(PCTheme.accentForeground)
                             .padding(.horizontal, 5)
                             .padding(.vertical, 1)
                             .background(PCTheme.accentWarm)
@@ -926,8 +1002,9 @@ private struct CatalogFilterBar: View {
             .buttonStyle(.plain)
             .pointingHand()
             .fixedSize()
-            .help("Filter & Search Photos")
-            .popover(isPresented: $showFilterPopover, arrowEdge: .bottom) {
+            .help("Search and filter (⌘F)")
+            .accessibilityLabel(activeFilterCount > 0 ? "Search and filter, \(activeFilterCount) active" : "Search and filter")
+            .popover(isPresented: $state.showFilterPopover, arrowEdge: .bottom) {
                 filterPopoverContent
             }
 
@@ -941,7 +1018,7 @@ private struct CatalogFilterBar: View {
             }
 
             // Sort menu
-            let isDefaultSort = (state.sortField == .added && state.sortDesc)
+            let isDefaultSort = (state.sortField == .dateTaken && state.sortDesc)
             Menu {
                 ForEach(SortField.allCases) { f in
                     Button {
@@ -949,7 +1026,7 @@ private struct CatalogFilterBar: View {
                             state.sortDesc.toggle()
                         } else {
                             state.sortField = f
-                            state.sortDesc = (f == .added || f == .rating || f == .size)
+                            state.sortDesc = (f == .dateTaken || f == .added || f == .rating || f == .size)
                         }
                         Task { await state.refreshCatalog() }
                     } label: {
@@ -970,16 +1047,23 @@ private struct CatalogFilterBar: View {
                     )
                 }
             } label: {
-                Image(systemName: "arrow.up.arrow.down")
-                    .font(.system(size: 11.5))
-                    .foregroundColor(isDefaultSort ? PCTheme.textSecondary : PCTheme.accentWarm)
-                    .frame(width: 26, height: 26)
-                    .background(isDefaultSort ? PCTheme.cardBg : PCTheme.accentWarmSoft)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(isDefaultSort ? PCTheme.borderSubtle : PCTheme.accentWarm.opacity(0.35), lineWidth: 1)
-                    )
+                HStack(spacing: 4) {
+                    Image(systemName: "arrow.up.arrow.down")
+                        .font(.system(size: 10.5))
+                    Text(state.sortField.title)
+                        .font(.system(size: 11, weight: .medium))
+                    Image(systemName: state.sortDesc ? "arrow.down" : "arrow.up")
+                        .font(.system(size: 8.5, weight: .semibold))
+                }
+                .foregroundColor(isDefaultSort ? PCTheme.textSecondary : PCTheme.accentWarm)
+                .padding(.horizontal, 8)
+                .frame(height: 26)
+                .background(isDefaultSort ? PCTheme.cardBg : PCTheme.accentWarmSoft)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 6)
+                        .strokeBorder(isDefaultSort ? PCTheme.borderSubtle : PCTheme.accentWarm.opacity(0.35), lineWidth: 1)
+                )
             }
             .menuStyle(.borderlessButton)
             .menuIndicator(.hidden)
@@ -1002,8 +1086,8 @@ private struct CatalogFilterBar: View {
             // Isolated step-snapped card size slider (smooth resize without full-window redraws)
             CatalogCardSizeSlider(gridLayout: state.catalogGrid)
         }
-        .padding(.horizontal, 14)
-        .frame(height: 38)
+        .padding(.horizontal, 12)
+        .frame(height: 34)
         .background(PCTheme.panelBg.opacity(0.65))
     }
 
@@ -1035,7 +1119,7 @@ private struct CatalogFilterBar: View {
                     .onSubmit { state.resignTextFocus() }
                     .onExitCommand { state.resignTextFocus() }
                     .onChange(of: state.searchText) { _, _ in
-                        Task { await state.refreshCatalog() }
+                        state.searchTextChanged()
                     }
                 if !state.searchText.isEmpty {
                     Button {
@@ -1062,7 +1146,7 @@ private struct CatalogFilterBar: View {
                 } label: {
                     Text("RAW Only")
                         .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(state.rawOnly ? .black : PCTheme.textSecondary)
+                        .foregroundColor(state.rawOnly ? PCTheme.accentForeground : PCTheme.textSecondary)
                         .frame(maxWidth: .infinity)
                         .frame(height: 26)
                         .background(state.rawOnly ? PCTheme.accentWarm : PCTheme.cardBg)
@@ -1103,7 +1187,7 @@ private struct CatalogFilterBar: View {
                         } label: {
                             Text(r == 0 ? "Any" : "\(r)★")
                                 .font(.system(size: 10.5, weight: active ? .bold : .medium))
-                                .foregroundColor(active ? .black : PCTheme.textSecondary)
+                                .foregroundColor(active ? PCTheme.accentForeground : PCTheme.textSecondary)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 24)
                                 .background(active ? PCTheme.accentWarm : PCTheme.cardBg)
@@ -1130,7 +1214,7 @@ private struct CatalogFilterBar: View {
                         } label: {
                             Text(title)
                                 .font(.system(size: 10.5, weight: active ? .bold : .medium))
-                                .foregroundColor(active ? .black : PCTheme.textSecondary)
+                                .foregroundColor(active ? PCTheme.accentForeground : PCTheme.textSecondary)
                                 .frame(maxWidth: .infinity)
                                 .frame(height: 24)
                                 .background(active ? PCTheme.accentWarm : PCTheme.cardBg)
@@ -1187,6 +1271,35 @@ struct CatalogPhotoCard: View, Equatable {
     @State private var thumb: NSImage?
     @State private var isHovering = false
 
+    init(
+        photo: PhotoItem,
+        isSelected: Bool,
+        isActive: Bool,
+        cardSize: CGFloat,
+        originalAspect: Bool = true,
+        thumbRevision: Int = 0,
+        showSelectionCheck: Bool = false,
+        showBurstBadge: Bool = false,
+        onToggleSelect: (() -> Void)? = nil,
+        onToggleFav: (() -> Void)? = nil,
+        onTogglePick: (() -> Void)? = nil,
+        onToggleReject: (() -> Void)? = nil
+    ) {
+        self.photo = photo
+        self.isSelected = isSelected
+        self.isActive = isActive
+        self.cardSize = cardSize
+        self.originalAspect = originalAspect
+        self.thumbRevision = thumbRevision
+        self.showSelectionCheck = showSelectionCheck
+        self.showBurstBadge = showBurstBadge
+        self.onToggleSelect = onToggleSelect
+        self.onToggleFav = onToggleFav
+        self.onTogglePick = onTogglePick
+        self.onToggleReject = onToggleReject
+        _thumb = State(initialValue: ThumbnailCache.shared.cached(for: photo))
+    }
+
     private var frameHeight: CGFloat {
         originalAspect ? cardSize : cardSize * 0.74
     }
@@ -1201,20 +1314,17 @@ struct CatalogPhotoCard: View, Equatable {
     var body: some View {
         VStack(alignment: .leading, spacing: 5) {
             ZStack {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(PCTheme.stageBg)
+                RoundedRectangle(cornerRadius: 6)
+                    .fill(PCTheme.cardBg.opacity(0.45))
 
                 if let img = thumb {
                     if originalAspect {
                         Image(nsImage: img)
                             .resizable()
                             .scaledToFit()
-                            .clipShape(RoundedRectangle(cornerRadius: 4.5))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 4.5)
-                                    .stroke(Color.white.opacity(0.10), lineWidth: 0.5)
-                            )
-                            .padding(8)
+                            .clipShape(RoundedRectangle(cornerRadius: 4))
+                            .shadow(color: .black.opacity(0.32), radius: 3, y: 1)
+                            .padding(5)
                     } else {
                         Image(nsImage: img)
                             .resizable()
@@ -1228,26 +1338,9 @@ struct CatalogPhotoCard: View, Equatable {
                         .foregroundColor(PCTheme.textMuted)
                 }
 
-                // Badges overlay
+                // Minimal quiet badges overlay
                 VStack {
                     HStack {
-                        if photo.isRaw {
-                            Text(photo.formatName)
-                                .font(.system(size: 9, weight: .bold))
-                                .foregroundColor(.black)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 2)
-                                .background(PCTheme.accentWarm)
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
-                        } else {
-                            Text(photo.formatName)
-                                .font(.system(size: 8.5, weight: .semibold))
-                                .foregroundColor(.white.opacity(0.9))
-                                .padding(.horizontal, 4)
-                                .padding(.vertical, 1.5)
-                                .background(Color.black.opacity(0.55))
-                                .clipShape(RoundedRectangle(cornerRadius: 3))
-                        }
                         Spacer()
                         if isHovering || (isSelected && showSelectionCheck) {
                             if let onToggleSelect {
@@ -1263,25 +1356,26 @@ struct CatalogPhotoCard: View, Equatable {
                             }
                         } else if photo.flag == 1 {
                             Image(systemName: "flag.fill")
-                                .font(.system(size: 10))
-                                .foregroundColor(PCTheme.pickGreen)
+                                .font(.system(size: 9.5))
+                                .foregroundColor(PCTheme.pickGreen.opacity(0.9))
                                 .shadow(color: .black.opacity(0.6), radius: 2)
                         } else if photo.flag == -1 {
                             Image(systemName: "xmark.circle.fill")
-                                .font(.system(size: 11))
-                                .foregroundColor(PCTheme.rejectRed)
+                                .font(.system(size: 10))
+                                .foregroundColor(PCTheme.rejectRed.opacity(0.85))
                                 .shadow(color: .black.opacity(0.6), radius: 2)
                         }
                     }
                     Spacer()
                     HStack(spacing: 4) {
-                        if photo.isEdited {
-                            Image(systemName: "slider.horizontal.3")
-                                .font(.system(size: 9.5, weight: .bold))
-                                .foregroundColor(.white)
-                                .padding(3.5)
-                                .background(PCTheme.accentBlue.opacity(0.88))
-                                .clipShape(Circle())
+                        if !photo.copyName.isEmpty {
+                            Text(photo.copyName)
+                                .font(.system(size: 8, weight: .bold))
+                                .foregroundColor(PCTheme.accentForeground)
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(PCTheme.accentWarm.opacity(0.9))
+                                .clipShape(Capsule())
                         }
                         if showBurstBadge && photo.aiIsBurstBest {
                             Text("BEST")
@@ -1339,8 +1433,8 @@ struct CatalogPhotoCard: View, Equatable {
                             .transition(.opacity)
                         } else if photo.isFavorite {
                             Image(systemName: "heart.fill")
-                                .font(.system(size: 10.5))
-                                .foregroundColor(.pink)
+                                .font(.system(size: 9.5))
+                                .foregroundColor(.pink.opacity(0.9))
                                 .shadow(color: .black.opacity(0.7), radius: 2)
                         }
                     }
@@ -1348,11 +1442,13 @@ struct CatalogPhotoCard: View, Equatable {
                 .padding(6)
             }
             .frame(width: cardSize, height: frameHeight)
-            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(
-                RoundedRectangle(cornerRadius: 8)
-                    .stroke(isActive ? PCTheme.accentWarm : (isSelected ? PCTheme.accentBlue : (isHovering ? Color.white.opacity(0.28) : PCTheme.borderSubtle)),
-                            lineWidth: isActive || isSelected ? 2 : 1)
+                RoundedRectangle(cornerRadius: 6)
+                    .strokeBorder(
+                        isActive ? PCTheme.accentWarm : (isSelected ? PCTheme.accentBlue : (isHovering ? Color.white.opacity(0.22) : Color.clear)),
+                        lineWidth: isActive || isSelected ? 2 : 1
+                    )
             )
             .opacity(photo.flag == -1 ? 0.45 : 1.0)
             .onHover { hovering in
@@ -1361,21 +1457,20 @@ struct CatalogPhotoCard: View, Equatable {
 
             HStack(spacing: 4) {
                 Text(photo.filename)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundColor(PCTheme.textPrimary)
+                    .font(.system(size: 10.5, weight: isActive ? .semibold : .regular))
+                    .foregroundColor(isActive ? PCTheme.textPrimary : PCTheme.textSecondary)
                     .lineLimit(1)
-                if isPortrait {
-                    Image(systemName: "rectangle.portrait")
-                        .font(.system(size: 8.5))
-                        .foregroundColor(PCTheme.textMuted)
-                        .help("Portrait")
+                if photo.isEdited {
+                    Circle()
+                        .fill(PCTheme.accentWarm.opacity(0.8))
+                        .frame(width: 5, height: 5)
                 }
                 Spacer(minLength: 2)
                 if photo.rating > 0 {
                     HStack(spacing: 1) {
                         ForEach(1...photo.rating, id: \.self) { _ in
                             Image(systemName: "star.fill")
-                                .font(.system(size: 7.5))
+                                .font(.system(size: 7))
                                 .foregroundColor(PCTheme.accentWarm)
                         }
                     }
@@ -1383,19 +1478,12 @@ struct CatalogPhotoCard: View, Equatable {
             }
             .frame(width: cardSize)
         }
-        .task(id: "\(photo.thumbPath)#\(thumbRevision)") {
-            let path = photo.thumbPath
-            guard !path.isEmpty else { return }
-            if let cached = ThumbnailCache.shared.image(forPath: path) {
-                thumb = cached
+        .task(id: "\(photo.thumbPath)#\(thumbRevision)#\(photo.isEdited)") {
+            if let hit = ThumbnailCache.shared.cached(for: photo) {
+                if thumb !== hit { thumb = hit }
                 return
             }
-            if let ns = await Task.detached(priority: .utility, operation: {
-                NSImage(contentsOfFile: path)
-            }).value {
-                ThumbnailCache.shared.store(ns, forPath: path)
-                thumb = ns
-            }
+            if let ns = await ThumbnailCache.shared.load(for: photo) { thumb = ns }
         }
     }
 }
@@ -1432,68 +1520,68 @@ private struct InspectorPreviewCard: View {
                 }
             }
             .frame(maxWidth: .infinity)
-            .frame(height: 176)
+            .aspectRatio(1.75, contentMode: .fit)
+            .frame(minHeight: 130, maxHeight: 240)
 
-            HStack {
-                Text(isPortrait ? "Portrait" : "Landscape")
-                    .font(.system(size: 9.5, weight: .semibold))
-                    .foregroundColor(PCTheme.accentWarm)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(PCTheme.accentWarmSoft)
-                    .clipShape(Capsule())
-                Spacer()
-                if photo.width > 0 && photo.height > 0 {
+            if photo.width > 0 && photo.height > 0 {
+                HStack {
+                    Text(photo.filename)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundColor(PCTheme.textPrimary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
                     Text("\(photo.width) × \(photo.height)")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 9.5, design: .monospaced))
                         .foregroundColor(PCTheme.textMuted)
                 }
             }
         }
-        .task(id: "\(photo.thumbPath)#\(thumbRevision)") {
-            let path = photo.thumbPath
-            guard !path.isEmpty else { return }
-            if let cached = ThumbnailCache.shared.image(forPath: path) {
-                thumb = cached
+        .task(id: "\(photo.thumbPath)#\(thumbRevision)#\(photo.isEdited)") {
+            if let hit = ThumbnailCache.shared.cached(for: photo) {
+                if thumb !== hit { thumb = hit }
                 return
             }
-            if let ns = await Task.detached(priority: .utility, operation: {
-                NSImage(contentsOfFile: path)
-            }).value {
-                ThumbnailCache.shared.store(ns, forPath: path)
-                thumb = ns
-            }
+            if let ns = await ThumbnailCache.shared.load(for: photo) { thumb = ns }
         }
     }
 }
 
-private struct CatalogInspectorView: View {
+struct CatalogInspectorView: View {
     @EnvironmentObject var state: AppState
+    @State private var showLocation = false
+    @State private var showDetails = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 11) {
                 if let photo = state.activePhoto {
-                    InspectorPreviewCard(photo: photo, thumbRevision: state.thumbnailRevision)
+                    LiveHistogramView(displayStore: state.displayStore)
+                        .frame(maxWidth: .infinity)
+                        .aspectRatio(4.0, contentMode: .fit)
+                        .frame(minHeight: 60, maxHeight: 96)
 
-                    HistogramView(histogram: state.histogram)
-                        .frame(height: 94)
+                    InspectorPreviewCard(photo: photo, thumbRevision: state.thumbnailRevision)
 
                     Button {
                         state.selectPhoto(photo, openIn: .edit)
                     } label: {
-                        Label("Edit", systemImage: "slider.horizontal.3")
-                            .font(.system(size: 11.5, weight: .semibold))
-                            .foregroundColor(.black)
+                        Label(
+                            state.selectedPhotoIDs.count > 1 ? "Edit (\(state.selectedPhotoIDs.count) Selected)" : "Edit",
+                            systemImage: "slider.horizontal.3"
+                        )
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundColor(PCTheme.accentForeground)
                             .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
+                            .padding(.vertical, 7)
                             .background(PCTheme.accentWarm)
-                            .clipShape(RoundedRectangle(cornerRadius: 6))
+                            .clipShape(RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(.plain)
                     .pointingHand()
+                    .shortcutHint("↩", alignment: .trailing, x: -8, y: 0)
 
-                    // Rating & Flag strip
+                    // Compact Rating & Flag strip
                     HStack {
                         HStack(spacing: 3) {
                             ForEach(1...5, id: \.self) { star in
@@ -1522,141 +1610,130 @@ private struct CatalogInspectorView: View {
                         .buttonStyle(.plain)
                         .pointingHand()
                     }
-                    .padding(10)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 7)
                     .background(PCTheme.cardBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .clipShape(RoundedRectangle(cornerRadius: 7))
 
-                    // Exposure Pills strip (Focal · Aperture · Shutter · ISO)
+                    // Single-line EXIF summary
                     if photo.iso > 0 || photo.aperture > 0 || photo.exposureTime > 0 {
-                        HStack(spacing: 5) {
-                            exposureChip(photo.formattedFocal)
-                            exposureChip(photo.formattedAperture)
-                            exposureChip(photo.formattedShutter)
-                            exposureChip(photo.iso > 0 ? "ISO \(photo.iso)" : "—")
-                        }
+                        Text("\(photo.formattedFocal) · \(photo.formattedAperture) · \(photo.formattedShutter) · ISO \(photo.iso)")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundColor(PCTheme.textSecondary)
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 5)
+                            .background(PCTheme.cardBg.opacity(0.6))
+                            .clipShape(RoundedRectangle(cornerRadius: 6))
                     }
 
-                    // Dominant Oklab 5-Color Palette Swatches (click to copy HEX)
-                    if !state.paletteSwatches.isEmpty {
-                        VStack(alignment: .leading, spacing: 7) {
-                            Text("COLOR PALETTE")
-                                .font(.system(size: 10, weight: .bold))
-                                .tracking(0.8)
+                    // Collapsible Location section
+                    DisclosureGroup(isExpanded: $showLocation) {
+                        PhotoMiniMapCard(photo: photo)
+                            .padding(.top, 6)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "mappin.and.ellipse")
+                                .font(.system(size: 10.5))
                                 .foregroundColor(PCTheme.textMuted)
-                            HStack(spacing: 6) {
-                                ForEach(state.paletteSwatches) { sw in
-                                    Button {
-                                        state.copyHexToClipboard(sw.hexString)
-                                    } label: {
-                                        VStack(spacing: 3) {
-                                            RoundedRectangle(cornerRadius: 6)
-                                                .fill(sw.color)
-                                                .frame(height: 26)
-                                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(Color.white.opacity(0.16), lineWidth: 1))
-                                            Text(sw.hexString)
-                                                .font(.system(size: 7.5, weight: .medium, design: .monospaced))
-                                                .foregroundColor(PCTheme.textMuted)
-                                        }
-                                    }
-                                    .buttonStyle(.plain)
-                                    .pointingHand()
-                                    .help("Copy \(sw.hexString)")
-                                }
+                            Text("Location")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(PCTheme.textSecondary)
+                            if !photo.locationLabel.isEmpty {
+                                Spacer()
+                                Text(photo.locationLabel)
+                                    .font(.system(size: 10.5))
+                                    .foregroundColor(PCTheme.textMuted)
+                                    .lineLimit(1)
                             }
                         }
-                        .padding(11)
-                        .background(PCTheme.cardBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .contentShape(Rectangle())
                     }
+                    .tint(PCTheme.textMuted)
 
-                    // Location Mini-Map (EXIF GPS or GeoCLIP AI)
-                    PhotoMiniMapCard(photo: photo)
-
-                    // AI Auto-Catalog metadata & clickable tags
-                    if photo.aiAnalyzed {
-                        VStack(alignment: .leading, spacing: 7) {
-                            HStack(spacing: 5) {
-                                Text("AI CATALOG")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .tracking(0.8)
-                                    .foregroundColor(PCTheme.textMuted)
-                                Spacer()
-                                if !photo.aiQualityBucket.isEmpty {
-                                    Text(photo.aiQualityBucket)
-                                        .font(.system(size: 9, weight: .bold))
-                                        .foregroundColor(photo.aiQualityBucket == "Best" ? .black : .white)
-                                        .padding(.horizontal, 6)
-                                        .padding(.vertical, 2)
-                                        .background(
-                                            photo.aiQualityBucket == "Best" ? PCTheme.pickGreen :
-                                            (photo.aiQualityBucket == "Blurry" || photo.aiQualityBucket == "Blinked") ? PCTheme.rejectRed :
-                                            PCTheme.elevatedBg
-                                        )
-                                        .clipShape(Capsule())
-                                }
-                            }
-                            if !photo.aiCategory.isEmpty { infoRow("Category", photo.aiCategory) }
-                            if !photo.aiLighting.isEmpty { infoRow("Lighting", photo.aiLighting) }
-                            infoRow("Sharpness", "\(Int((photo.aiSharpness * 100).rounded()))%")
-                            infoRow("Score", "\(Int((photo.aiAesthetic * 100).rounded()))%")
-                            if photo.aiFaceCount > 0 {
-                                infoRow("Faces", photo.aiEyesClosed ? "\(photo.aiFaceCount) (eyes closed)" : "\(photo.aiFaceCount)")
-                            }
-                            if !photo.aiTagList.isEmpty {
-                                LazyVGrid(
-                                    columns: [GridItem(.adaptive(minimum: 56, maximum: 120), spacing: 4)],
-                                    alignment: .leading,
-                                    spacing: 4
-                                ) {
-                                    ForEach(photo.aiTagList, id: \.self) { tag in
+                    // Collapsible Details section (Palette, AI Tags, File Info)
+                    DisclosureGroup(isExpanded: $showDetails) {
+                        VStack(alignment: .leading, spacing: 10) {
+                            if !state.paletteSwatches.isEmpty {
+                                HStack(spacing: 5) {
+                                    ForEach(state.paletteSwatches) { sw in
                                         Button {
-                                            state.searchText = tag
-                                            Task { await state.refreshCatalog() }
+                                            state.copyHexToClipboard(sw.hexString)
                                         } label: {
-                                            Text(tag)
-                                                .font(.system(size: 9.5, weight: .medium))
-                                                .foregroundColor(PCTheme.accentWarm)
-                                                .lineLimit(1)
-                                                .padding(.horizontal, 6)
-                                                .padding(.vertical, 2.5)
-                                                .frame(maxWidth: .infinity)
-                                                .background(PCTheme.accentWarmSoft)
-                                                .clipShape(Capsule())
+                                            RoundedRectangle(cornerRadius: 5)
+                                                .fill(sw.color)
+                                                .frame(height: 22)
+                                                .overlay(RoundedRectangle(cornerRadius: 5).stroke(Color.white.opacity(0.14), lineWidth: 1))
                                         }
                                         .buttonStyle(.plain)
                                         .pointingHand()
-                                        .help("Filter by \"\(tag)\"")
+                                        .help("Copy \(sw.hexString)")
                                     }
                                 }
-                                .padding(.top, 2)
+                            }
+
+                            if photo.aiAnalyzed {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    if !photo.aiCategory.isEmpty { infoRow("Category", photo.aiCategory) }
+                                    if !photo.aiLighting.isEmpty { infoRow("Lighting", photo.aiLighting) }
+                                    infoRow("Sharpness", "\(Int((photo.aiSharpness * 100).rounded()))%")
+                                    infoRow("Score", "\(Int((photo.aiAesthetic * 100).rounded()))%")
+                                    if photo.aiFaceCount > 0 {
+                                        infoRow("Faces", photo.aiEyesClosed ? "\(photo.aiFaceCount) (closed)" : "\(photo.aiFaceCount)")
+                                    }
+                                    if !photo.aiTagList.isEmpty {
+                                        LazyVGrid(
+                                            columns: [GridItem(.adaptive(minimum: 56, maximum: 120), spacing: 4)],
+                                            alignment: .leading,
+                                            spacing: 4
+                                        ) {
+                                            ForEach(photo.aiTagList, id: \.self) { tag in
+                                                Button {
+                                                    state.searchText = tag
+                                                    Task { await state.refreshCatalog() }
+                                                } label: {
+                                                    Text(tag)
+                                                        .font(.system(size: 9.5, weight: .medium))
+                                                        .foregroundColor(PCTheme.accentWarm)
+                                                        .lineLimit(1)
+                                                        .padding(.horizontal, 6)
+                                                        .padding(.vertical, 2)
+                                                        .frame(maxWidth: .infinity)
+                                                        .background(PCTheme.accentWarmSoft)
+                                                        .clipShape(Capsule())
+                                                }
+                                                .buttonStyle(.plain)
+                                                .pointingHand()
+                                                .help("Filter by \"\(tag)\"")
+                                            }
+                                        }
+                                        .padding(.top, 2)
+                                    }
+                                }
+                            }
+
+                            VStack(alignment: .leading, spacing: 5) {
+                                infoRow("Format", "\(photo.formatName)\(photo.isRaw ? " (RAW)" : "")")
+                                infoRow("Size", photo.formattedFileSize)
+                                if !photo.dateTaken.isEmpty { infoRow("Date", photo.dateTaken) }
+                                if !photo.cameraModel.isEmpty {
+                                    infoRow("Camera", "\(photo.cameraMake) \(photo.cameraModel)".trimmingCharacters(in: .whitespaces))
+                                }
+                                if !photo.lensModel.isEmpty { infoRow("Lens", photo.lensModel) }
                             }
                         }
-                        .padding(11)
-                        .background(PCTheme.cardBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 8))
-                    }
-
-                    // Metadata card
-                    VStack(alignment: .leading, spacing: 7) {
-                        Text("PHOTO INFO")
-                            .font(.system(size: 10, weight: .bold))
-                            .tracking(0.8)
-                            .foregroundColor(PCTheme.textMuted)
-
-                        infoRow("File", photo.filename)
-                        infoRow("Format", "\(photo.formatName)\(photo.isRaw ? " (RAW)" : "")")
-                        infoRow("Dimensions", photo.width > 0 ? "\(photo.width) × \(photo.height)" : "—")
-                        infoRow("Size", photo.formattedFileSize)
-                        if !photo.dateTaken.isEmpty { infoRow("Date", photo.dateTaken) }
-                        if !photo.cameraModel.isEmpty {
-                            PCHairline()
-                            infoRow("Camera", "\(photo.cameraMake) \(photo.cameraModel)".trimmingCharacters(in: .whitespaces))
+                        .padding(.top, 6)
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "info.circle")
+                                .font(.system(size: 10.5))
+                                .foregroundColor(PCTheme.textMuted)
+                            Text("Details")
+                                .font(.system(size: 11.5, weight: .medium))
+                                .foregroundColor(PCTheme.textSecondary)
                         }
-                        if !photo.lensModel.isEmpty { infoRow("Lens", photo.lensModel) }
+                        .contentShape(Rectangle())
                     }
-                    .padding(11)
-                    .background(PCTheme.cardBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
+                    .tint(PCTheme.textMuted)
                 } else {
                     Text("No selection")
                         .font(.system(size: 12))
@@ -1667,17 +1744,6 @@ private struct CatalogInspectorView: View {
             .padding(12)
         }
         .background(PCTheme.panelBg)
-    }
-
-    private func exposureChip(_ text: String) -> some View {
-        Text(text)
-            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
-            .foregroundColor(PCTheme.textPrimary)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 5)
-            .background(PCTheme.cardBg)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(PCTheme.borderSubtle, lineWidth: 1))
     }
 
     private func infoRow(_ key: String, _ val: String) -> some View {

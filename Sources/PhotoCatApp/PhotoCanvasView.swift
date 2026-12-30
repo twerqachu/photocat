@@ -6,6 +6,8 @@ import SwiftUI
 /// Zero-overhead GPU-backed CALayer view for smooth 60fps CGImage updates during slider drags.
 struct CALayerImageView: NSViewRepresentable {
     let image: CGImage?
+    var nearestMagnification: Bool = false
+    var hdrEnabled: Bool = false
 
     func makeNSView(context: Context) -> NSView {
         let view = NSView()
@@ -13,16 +15,23 @@ struct CALayerImageView: NSViewRepresentable {
         view.layer?.contentsGravity = .resizeAspect
         view.layer?.backgroundColor = NSColor.clear.cgColor
         view.layer?.minificationFilter = .trilinear
-        view.layer?.magnificationFilter = .linear
+        view.layer?.magnificationFilter = nearestMagnification ? .nearest : .linear
         view.layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+        view.layer?.wantsExtendedDynamicRangeContent = hdrEnabled
         return view
     }
 
     func updateNSView(_ nsView: NSView, context: Context) {
-        guard (nsView.layer?.contents as AnyObject?) !== (image as AnyObject?) else { return }
+        let targetFilter: CALayerContentsFilter = nearestMagnification ? .nearest : .linear
+        let contentsChanged = (nsView.layer?.contents as AnyObject?) !== (image as AnyObject?)
+        let filterChanged = nsView.layer?.magnificationFilter != targetFilter
+        let hdrChanged = nsView.layer?.wantsExtendedDynamicRangeContent != hdrEnabled
+        guard contentsChanged || filterChanged || hdrChanged else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
-        nsView.layer?.contents = image
+        if contentsChanged { nsView.layer?.contents = image }
+        if filterChanged { nsView.layer?.magnificationFilter = targetFilter }
+        if hdrChanged { nsView.layer?.wantsExtendedDynamicRangeContent = hdrEnabled }
         CATransaction.commit()
     }
 }
@@ -30,6 +39,7 @@ struct CALayerImageView: NSViewRepresentable {
 struct PhotoCanvasView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var viewport: CanvasViewport
+    @ObservedObject var displayStore: RenderDisplayStore
     @State private var dragStartOffset: CGSize?
     @State private var isHoveringCanvas = false
     @State private var swipeOffset: CGFloat = 0
@@ -38,6 +48,7 @@ struct PhotoCanvasView: View {
 
     private func zoomToNextFace(canvasSize: CGSize, fitSize: CGSize) {
         guard let faces = state.portraitReport?.faces, !faces.isEmpty else { return }
+        PCHaptics.alignment()
         if viewport.scale > 1.2 && activeFaceIndex >= faces.count {
             activeFaceIndex = 0
             viewport.resetZoom()
@@ -56,12 +67,32 @@ struct PhotoCanvasView: View {
             state.isPlacingVignetteCenter ||
             state.isPlacingSunCenter ||
             state.isDodgeBurnActive ||
-            state.isPickingWB
+            state.isPickingWB ||
+            state.isPaintingMask ||
+            state.isPickingLensFocus ||
+            state.isErasingObjects ||
+            state.isPickingPointColor ||
+            state.activeSpeedEdit != nil
         )
     }
 
     private var activeToolBanner: (icon: String, text: String, onDone: () -> Void)? {
         guard state.mode == .edit else { return nil }
+        if let se = state.activeSpeedEdit {
+            return ("slider.horizontal.3", "\(se.keyLabel) · \(se.rawValue)  \(se.formattedValue(from: state.editParams))", { state.activeSpeedEdit = nil })
+        }
+        if state.isPickingPointColor {
+            return ("eyedropper", "Point Color", { state.isPickingPointColor = false })
+        }
+        if state.isPickingLensFocus {
+            return ("scope", "Lens Focus Point", { state.isPickingLensFocus = false })
+        }
+        if state.isErasingObjects {
+            return ("eraser", "GenErase Brush", { state.isErasingObjects = false })
+        }
+        if state.isPaintingMask {
+            return ("paintbrush", state.maskBrushErase ? "Mask Erase" : "Mask Paint", { state.isPaintingMask = false })
+        }
         if state.isPickingWB {
             return ("eyedropper", "White Balance", { state.isPickingWB = false })
         }
@@ -84,14 +115,15 @@ struct PhotoCanvasView: View {
     var body: some View {
         GeometryReader { geo in
             let displayCG: CGImage? = {
-                if state.holdCompareOriginal { return state.originalImage ?? state.renderedImage }
-                return state.hoverPreviewImage ?? state.renderedImage
+                if displayStore.holdCompareOriginal { return displayStore.originalImage ?? displayStore.renderedImage }
+                return displayStore.hoverPreviewImage ?? displayStore.renderedImage
             }()
             let imgAspect: CGFloat = {
                 guard let cg = displayCG else { return 1.5 }
                 return CGFloat(cg.width) / max(1, CGFloat(cg.height))
             }()
             let fitSize = computeFitSize(container: geo.size, aspect: imgAspect)
+            let effectiveOffset = viewport.scale > 1.001 ? viewport.offset : CGSize(width: swipeOffset, height: 0)
             let navList = state.filmstripPhotos.isEmpty ? state.photos : state.filmstripPhotos
             let activeIdx = state.activePhotoID.flatMap { id in navList.firstIndex(where: { $0.id == id }) }
             let canPrev = (activeIdx ?? 0) > 0
@@ -102,16 +134,19 @@ struct PhotoCanvasView: View {
 
                 if let displayCG {
                     // 1. Base rendered proxy image (GPU CALayer scaled by viewport)
-                    CALayerImageView(image: displayCG)
+                    CALayerImageView(image: displayCG, nearestMagnification: viewport.scale > 2.5, hdrEnabled: state.hdrDisplayEnabled)
                         .frame(width: fitSize.width, height: fitSize.height)
-                        .shadow(color: viewport.scale <= 1.02 ? .black.opacity(0.55) : .clear,
-                                radius: viewport.scale <= 1.02 ? 18 : 0,
-                                y: 6)
+                        .background(
+                            Rectangle()
+                                .fill(PCTheme.stageBg)
+                                .shadow(color: .black.opacity(0.55), radius: 18, y: 6)
+                                .opacity(viewport.scale <= 1.05 ? 1 : 0)
+                        )
                         .scaleEffect(viewport.scale, anchor: .center)
-                        .offset(viewport.scale > 1.001 ? viewport.offset : CGSize(width: swipeOffset, height: 0))
+                        .offset(effectiveOffset)
 
                     // 2. Native Retina screen-space HD ROI overlay (OUTSIDE .scaleEffect to eliminate raster blur!)
-                    if !state.holdCompareOriginal && !state.showBeforeAfterSplit && !state.isCropToolExpanded && state.hoverPreviewImage == nil {
+                    if !displayStore.holdCompareOriginal && !state.showBeforeAfterSplit && !state.isCropToolExpanded && displayStore.hoverPreviewImage == nil {
                         ZoomTileCanvasBridge(
                             tileStore: state.zoomTiles,
                             viewport: viewport,
@@ -122,7 +157,7 @@ struct PhotoCanvasView: View {
                             applyCrop: !state.isCropToolExpanded,
                             showClipping: state.showClippingOverlay,
                             showFocusMask: state.showFocusMask,
-                            hasImage: state.renderedImage != nil
+                            hasImage: displayStore.renderedImage != nil
                         )
                         .frame(width: geo.size.width, height: geo.size.height)
                         .allowsHitTesting(false)
@@ -131,10 +166,10 @@ struct PhotoCanvasView: View {
                     // 3. Interactive overlays & gestures layer (aligned 1:1 with base proxy transform)
                     ZStack {
                         // Per-pixel Metal filter wash overlay when a preset/AI look is applied
-                        if let wash = state.activeFilterWash,
+                        if let wash = displayStore.activeFilterWash,
                            !state.showBeforeAfterSplit,
-                           !state.holdCompareOriginal,
-                           state.hoverPreviewImage == nil {
+                           !displayStore.holdCompareOriginal,
+                           displayStore.hoverPreviewImage == nil {
                             FilterWashOverlayView(transition: wash) { finishedID in
                                 state.clearFilterWash(matching: finishedID)
                             }
@@ -142,15 +177,10 @@ struct PhotoCanvasView: View {
                             .allowsHitTesting(false)
                         }
 
-                        // Portrait retouch suggestion callouts & clickable blemish rings
-                        if state.mode != .catalog && !state.showBeforeAfterSplit && !state.holdCompareOriginal && !hasInteractiveOverlay {
-                            PortraitAnnotationsOverlay(frameSize: fitSize)
-                        }
-
-                        // Before / After split curtain overlay
-                        if state.showBeforeAfterSplit && !state.holdCompareOriginal, let orig = state.originalImage {
+                        // Before / After split curtain mask (stays in zoomed space for exact pixel alignment)
+                        if state.showBeforeAfterSplit && !displayStore.holdCompareOriginal, let orig = displayStore.originalImage {
                             let splitX = fitSize.width * state.splitPosition
-                            CALayerImageView(image: orig)
+                            CALayerImageView(image: orig, nearestMagnification: viewport.scale > 2.5)
                                 .frame(width: fitSize.width, height: fitSize.height)
                                 .mask(
                                     HStack(spacing: 0) {
@@ -158,68 +188,18 @@ struct PhotoCanvasView: View {
                                         Spacer(minLength: 0)
                                     }
                                 )
-
-                            // Divider line + draggable handle
-                            ZStack {
-                                Rectangle()
-                                    .fill(Color.white.opacity(0.9))
-                                    .frame(width: 1.5, height: fitSize.height)
-                                Circle()
-                                    .fill(PCTheme.panelBg.opacity(0.92))
-                                    .frame(width: 30, height: 30)
-                                    .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
-                                    .overlay(
-                                        HStack(spacing: 2) {
-                                            Image(systemName: "chevron.left")
-                                            Image(systemName: "chevron.right")
-                                        }
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .foregroundColor(.white)
-                                    )
-                            }
-                            .position(x: splitX, y: fitSize.height / 2)
-                            .gesture(
-                                DragGesture(minimumDistance: 0)
-                                    .onChanged { g in
-                                        state.splitPosition = min(max(g.location.x / max(1, fitSize.width), 0.02), 0.98)
-                                    }
-                            )
-
-                            // Labels
-                            VStack {
-                                HStack {
-                                    Text("BEFORE")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .tracking(0.8)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(Color.black.opacity(0.65))
-                                        .clipShape(Capsule())
-                                    Spacer()
-                                    Text("AFTER")
-                                        .font(.system(size: 9.5, weight: .bold))
-                                        .tracking(0.8)
-                                        .padding(.horizontal, 7)
-                                        .padding(.vertical, 3)
-                                        .background(PCTheme.accentWarm.opacity(0.9))
-                                        .foregroundColor(.black)
-                                        .clipShape(Capsule())
-                                }
-                                .padding(10)
-                                Spacer()
-                            }
-                            .frame(width: fitSize.width, height: fitSize.height)
                         }
 
                         // Interactive Crop overlay when Crop tool is expanded in Edit mode
                         if state.mode == .edit && state.isCropToolExpanded {
-                            CropOverlayView(frameSize: fitSize)
+                            CropOverlayView(frameSize: fitSize, zoomScale: viewport.scale)
                         }
 
                         // Interactive Vignette Subject center crosshair
                         if state.mode == .edit && state.isPlacingVignetteCenter {
                             CenterCrosshairOverlay(
                                 frameSize: fitSize,
+                                zoomScale: viewport.scale,
                                 nx: Binding(
                                     get: { Double(state.editParams.vignette_center_x) },
                                     set: { val in state.updateParams { $0.vignette_center_x = Float(val) } }
@@ -238,6 +218,7 @@ struct PhotoCanvasView: View {
                         if state.mode == .edit && state.isPlacingSunCenter {
                             CenterCrosshairOverlay(
                                 frameSize: fitSize,
+                                zoomScale: viewport.scale,
                                 nx: Binding(
                                     get: { Double(state.editParams.sun_center_x) },
                                     set: { val in state.updateParams { $0.sun_center_x = Float(val) } }
@@ -254,57 +235,58 @@ struct PhotoCanvasView: View {
 
                         // Interactive Dodge & Burn brush painting overlay
                         if state.mode == .edit && state.isDodgeBurnActive {
-                            DodgeBurnOverlay(frameSize: fitSize)
+                            DodgeBurnOverlay(frameSize: fitSize, zoomScale: viewport.scale)
                         }
 
                         // Interactive White Balance Eyedropper overlay
                         if state.mode == .edit && state.isPickingWB {
-                            WBEyedropperOverlay(frameSize: fitSize)
+                            WBEyedropperOverlay(frameSize: fitSize, zoomScale: viewport.scale)
                         }
 
-                        // Clipping badge indicator (click to dismiss)
-                        if state.showClippingOverlay && (state.histogram.shadowClipPct > 0.2 || state.histogram.highlightClipPct > 0.2) {
-                            VStack {
-                                HStack(spacing: 8) {
-                                    if state.histogram.shadowClipPct > 0.2 {
-                                        Text(String(format: "Shadows %.1f%%", state.histogram.shadowClipPct))
-                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                            .foregroundColor(.white)
-                                            .padding(.horizontal, 8).padding(.vertical, 3.5)
-                                            .background(Color.blue.opacity(0.84))
-                                            .clipShape(Capsule())
-                                    }
-                                    if state.histogram.highlightClipPct > 0.2 {
-                                        Text(String(format: "Highlights %.1f%%", state.histogram.highlightClipPct))
-                                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                            .foregroundColor(.white)
-                                            .padding(.horizontal, 8).padding(.vertical, 3.5)
-                                            .background(Color.red.opacity(0.84))
-                                            .clipShape(Capsule())
-                                    }
-                                }
-                                .padding(10)
-                                .onTapGesture {
-                                    state.showClippingOverlay = false
-                                }
-                                .help("Click to hide clipping indicator (J)")
-                                Spacer()
+                        // Red rubylith overlay for active local mask
+                        if state.mode == .edit && state.showMaskOverlay, let ov = state.maskOverlayImage {
+                            CALayerImageView(image: ov, nearestMagnification: false)
+                                .frame(width: fitSize.width, height: fitSize.height)
+                                .allowsHitTesting(false)
+                        }
+
+                        // Interactive Mask Brush overlay
+                        if state.mode == .edit && state.isPaintingMask, let midx = state.activeMaskIndex {
+                            MaskBrushOverlay(frameSize: fitSize, maskIndex: midx)
+                        }
+
+                        // Interactive GenErase Brush overlay
+                        if state.mode == .edit && state.isErasingObjects {
+                            GenEraseBrushOverlay(frameSize: fitSize)
+                        }
+
+                        // Interactive Lens Blur focus-point tap overlay
+                        if state.mode == .edit && state.isPickingLensFocus {
+                            NormalizedTapOverlay(color: PCTheme.accentWarm) { nx, ny in
+                                state.updateParams({ p in
+                                    p.enabled_tools |= UInt32(PC_TOOL_LENS_BLUR)
+                                    p.lens_blur_focus_x = nx
+                                    p.lens_blur_focus_y = ny
+                                    p.lens_blur_focus_depth = -1
+                                    if p.lens_blur_amount < 1 { p.lens_blur_amount = 45 }
+                                }, commit: true)
+                                state.isPickingLensFocus = false
                             }
                             .frame(width: fitSize.width, height: fitSize.height)
                         }
 
-                        if state.holdCompareOriginal {
-                            VStack {
-                                Text("ORIGINAL")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .tracking(1)
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 10)
-                                    .padding(.vertical, 4)
-                                    .background(Color.black.opacity(0.72))
-                                    .clipShape(Capsule())
-                                    .padding(10)
-                                Spacer()
+                        // Interactive Point Color eyedropper tap overlay
+                        if state.mode == .edit && state.isPickingPointColor {
+                            NormalizedTapOverlay(color: .white) { nx, ny in
+                                state.pickPointColor(nx: nx, ny: ny)
+                            }
+                            .frame(width: fitSize.width, height: fitSize.height)
+                        }
+
+                        // Speed Edit drag surface (Capture One style: hold key + drag horizontally)
+                        if state.mode == .edit && state.activeSpeedEdit != nil {
+                            SpeedEditDragOverlay { delta in
+                                state.applySpeedEditDelta(delta)
                             }
                             .frame(width: fitSize.width, height: fitSize.height)
                         }
@@ -312,7 +294,7 @@ struct PhotoCanvasView: View {
                     .frame(width: fitSize.width, height: fitSize.height)
                     .contentShape(Rectangle())
                     .scaleEffect(viewport.scale, anchor: .center)
-                    .offset(viewport.scale > 1.001 ? viewport.offset : CGSize(width: swipeOffset, height: 0))
+                    .offset(effectiveOffset)
                     .gesture(
                         DragGesture(coordinateSpace: .named("PhotoCanvasSpace"))
                             .onChanged { g in
@@ -351,6 +333,7 @@ struct PhotoCanvasView: View {
                     )
                     .onTapGesture(count: 2) {
                         guard !hasInteractiveOverlay else { return }
+                        PCHaptics.alignment()
                         if viewport.scale > 1.05 {
                             viewport.resetZoom()
                         } else {
@@ -373,14 +356,143 @@ struct PhotoCanvasView: View {
                         Text("No photo selected")
                             .font(.system(size: 13))
                             .foregroundColor(PCTheme.textSecondary)
-                        Button("Go to Catalog") { state.mode = .catalog }
+                        Button("Back to Grid") { state.mode = .catalog }
                             .buttonStyle(.borderedProminent)
                     }
                 }
 
+                // Screen-space Before / After split handle & labels (crisp 1:1 Retina at any zoom)
+                if displayCG != nil && state.showBeforeAfterSplit && !displayStore.holdCompareOriginal && displayStore.originalImage != nil {
+                    let scaledW = fitSize.width * viewport.scale
+                    let scaledH = fitSize.height * viewport.scale
+                    let imgLeft = (geo.size.width - scaledW) * 0.5 + effectiveOffset.width
+                    let imgTop = (geo.size.height - scaledH) * 0.5 + effectiveOffset.height
+                    let splitScreenX = imgLeft + scaledW * state.splitPosition
+                    let lineTop = max(0, imgTop)
+                    let lineBottom = min(geo.size.height, imgTop + scaledH)
+                    let lineHeight = max(0, lineBottom - lineTop)
+                    let lineMidY = lineTop + lineHeight * 0.5
+
+                    ZStack {
+                        Rectangle()
+                            .fill(Color.white.opacity(0.9))
+                            .frame(width: 1.5, height: lineHeight)
+                        Circle()
+                            .fill(PCTheme.panelBg.opacity(0.92))
+                            .frame(width: 30, height: 30)
+                            .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+                            .overlay(
+                                HStack(spacing: 2) {
+                                    Image(systemName: "chevron.left")
+                                    Image(systemName: "chevron.right")
+                                }
+                                .font(.system(size: 8.5, weight: .bold))
+                                .foregroundColor(.white)
+                            )
+                    }
+                    .position(x: splitScreenX, y: lineMidY)
+                    .gesture(
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("PhotoCanvasSpace"))
+                            .onChanged { g in
+                                let prev = state.splitPosition
+                                var next = min(max((g.location.x - imgLeft) / max(1, scaledW), 0.02), 0.98)
+                                if abs(next - 0.5) < 0.008 {
+                                    next = 0.5
+                                }
+                                if (next == 0.5 && prev != 0.5) || ((prev - 0.5) * (next - 0.5) < 0) {
+                                    PCHaptics.detent()
+                                }
+                                state.splitPosition = next
+                            }
+                    )
+
+                    VStack {
+                        HStack {
+                            Text("BEFORE")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .tracking(0.8)
+                                .foregroundColor(.white)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(Color.black.opacity(0.65))
+                                .clipShape(Capsule())
+                            Spacer()
+                            Text("AFTER")
+                                .font(.system(size: 9.5, weight: .bold))
+                                .tracking(0.8)
+                                .padding(.horizontal, 7)
+                                .padding(.vertical, 3)
+                                .background(PCTheme.accentWarm.opacity(0.9))
+                                .foregroundColor(PCTheme.accentForeground)
+                                .clipShape(Capsule())
+                        }
+                        .padding(.top, 14)
+                        .padding(.horizontal, 14)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                // Screen-space Clipping & ORIGINAL badges (never scaled/blurred by zoom)
+                if displayCG != nil && state.showClippingOverlay && (displayStore.histogram.shadowClipPct > 0.2 || displayStore.histogram.highlightClipPct > 0.2) {
+                    VStack {
+                        HStack(spacing: 8) {
+                            if displayStore.histogram.shadowClipPct > 0.2 {
+                                Text(String(format: "Shadows %.1f%%", displayStore.histogram.shadowClipPct))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8).padding(.vertical, 3.5)
+                                    .background(Color.blue.opacity(0.84))
+                                    .clipShape(Capsule())
+                            }
+                            if displayStore.histogram.highlightClipPct > 0.2 {
+                                Text(String(format: "Highlights %.1f%%", displayStore.histogram.highlightClipPct))
+                                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                    .foregroundColor(.white)
+                                    .padding(.horizontal, 8).padding(.vertical, 3.5)
+                                    .background(Color.red.opacity(0.84))
+                                    .clipShape(Capsule())
+                            }
+                        }
+                        .padding(.top, activeToolBanner != nil ? 48 : 14)
+                        .onTapGesture {
+                            state.showClippingOverlay = false
+                        }
+                        .help("Click to hide clipping indicator (J)")
+                        Spacer()
+                    }
+                }
+
+                if displayCG != nil && displayStore.holdCompareOriginal {
+                    VStack {
+                        Text("ORIGINAL")
+                            .font(.system(size: 10, weight: .bold))
+                            .tracking(1)
+                            .foregroundColor(.white)
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 4)
+                            .background(Color.black.opacity(0.72))
+                            .clipShape(Capsule())
+                            .padding(.top, activeToolBanner != nil ? 48 : 14)
+                        Spacer()
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                // Screen-space Portrait retouch suggestion callouts & clickable blemish rings (crisp 1:1 Retina at any zoom)
+                if displayCG != nil && state.mode != .catalog && !state.showBeforeAfterSplit && !displayStore.holdCompareOriginal && !hasInteractiveOverlay {
+                    PortraitAnnotationsOverlay(
+                        canvasSize: geo.size,
+                        fitSize: fitSize,
+                        scale: viewport.scale,
+                        offset: effectiveOffset
+                    )
+                    .frame(width: geo.size.width, height: geo.size.height)
+                }
+
                 // Transparent native AppKit multitouch monitor (pinch, smart-zoom, scroll pan, horizontal swipe)
                 CanvasMultitouchBridge(
-                    isEnabled: true,
+                    isEnabled: state.mode != .catalog && !state.isCompareMode,
                     hasImage: displayCG != nil,
                     isZoomed: viewport.scale > 1.01,
                     canSwipePhotos: !hasInteractiveOverlay && !state.photos.isEmpty,
@@ -388,9 +500,14 @@ struct PhotoCanvasView: View {
                     canNavigatePrev: canPrev,
                     canNavigateNext: canNext,
                     onZoomBy: { factor, anchor, fromPinch in
+                        let prevScale = viewport.scale
                         viewport.setZoom(viewport.scale * factor, anchor: anchor, canvasSize: geo.size, fitSize: fitSize, fromPinch: fromPinch)
+                        if fromPinch && prevScale > 1.04 && viewport.scale <= 1.01 {
+                            PCHaptics.detent()
+                        }
                     },
                     onSmartZoom: { anchor in
+                        PCHaptics.alignment()
                         withAnimation(.easeInOut(duration: 0.18)) {
                             if viewport.scale > 1.05 {
                                 viewport.resetZoom()
@@ -479,24 +596,36 @@ struct PhotoCanvasView: View {
                     .transition(.scale(scale: 0.92).combined(with: .opacity))
                 }
 
-                // Compact bottom-center triage HUD for fast keyboard/mouse culling
+                // Compact bottom-center filter + triage HUDs for fast culling
                 if displayCG != nil && viewport.scale <= 1.01 && !hasInteractiveOverlay, let photo = state.activePhoto {
                     VStack {
                         Spacer()
-                        CanvasTriageHUD(
-                            photo: photo,
-                            index: activeIdx ?? 0,
-                            total: navList.count,
-                            autoAdvance: $state.autoAdvanceCulling,
-                            onPick: { state.setFlag(photo.flag == 1 ? 0 : 1) },
-                            onReject: { state.setFlag(photo.flag == -1 ? 0 : -1) },
-                            onToggleFav: { state.toggleFavorite() },
-                            onRate: { r in state.setRating(photo.rating == r ? 0 : r) },
-                            onCompare: { state.toggleCompareMode() }
-                        )
+                        HStack(spacing: 8) {
+                            if state.showFilmstrip {
+                                FilmstripFilterHUD(selection: $state.filmstripFilter)
+                            }
+                            CanvasTriageHUD(
+                                photo: photo,
+                                index: activeIdx ?? 0,
+                                total: navList.count,
+                                autoAdvance: $state.autoAdvanceCulling,
+                                onPick: { state.setFlag(photo.flag == 1 ? 0 : 1) },
+                                onReject: { state.setFlag(photo.flag == -1 ? 0 : -1) },
+                                onToggleFav: { state.toggleFavorite() },
+                                onRate: { r in state.setRating(photo.rating == r ? 0 : r) },
+                                onCompare: { state.toggleCompareMode() }
+                            )
+                        }
                         .padding(.bottom, 12)
                         .opacity(isHoveringCanvas ? 1.0 : 0.72)
                         .animation(.easeInOut(duration: 0.18), value: isHoveringCanvas)
+                    }
+                    .transition(.opacity)
+                } else if displayCG == nil && state.showFilmstrip && state.filmstripFilter != .all {
+                    VStack {
+                        Spacer()
+                        FilmstripFilterHUD(selection: $state.filmstripFilter)
+                            .padding(.bottom, 12)
                     }
                     .transition(.opacity)
                 }
@@ -513,7 +642,7 @@ struct PhotoCanvasView: View {
                                 .foregroundColor(.white)
                             Button("Done", action: banner.onDone)
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(.black)
+                                .foregroundColor(PCTheme.accentForeground)
                                 .padding(.horizontal, 9)
                                 .padding(.vertical, 3)
                                 .background(PCTheme.accentWarm)
@@ -531,45 +660,6 @@ struct PhotoCanvasView: View {
                         Spacer()
                     }
                     .transition(.move(edge: .top).combined(with: .opacity))
-                } else if isHoveringCanvas, let photo = state.activePhoto {
-                    // Subtle Top-Left Photo Metadata Pill on canvas hover
-                    VStack {
-                        HStack {
-                            HStack(spacing: 7) {
-                                Text(photo.filename)
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundColor(.white.opacity(0.92))
-                                    .lineLimit(1)
-                                if photo.isRaw {
-                                    Text(photo.formatName)
-                                        .font(.system(size: 8.5, weight: .bold))
-                                        .foregroundColor(.black)
-                                        .padding(.horizontal, 4.5)
-                                        .padding(.vertical, 1.5)
-                                        .background(PCTheme.accentWarm)
-                                        .clipShape(RoundedRectangle(cornerRadius: 3))
-                                }
-                                if photo.iso > 0 || photo.aperture > 0 || photo.exposureTime > 0 {
-                                    Text("·")
-                                        .foregroundColor(.white.opacity(0.35))
-                                    Text("\(photo.formattedFocal) · \(photo.formattedAperture) · \(photo.formattedShutter) · ISO \(photo.iso)")
-                                        .font(.system(size: 10.5, design: .monospaced))
-                                        .foregroundColor(.white.opacity(0.68))
-                                }
-                            }
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
-                            .background(PCTheme.panelBg.opacity(0.84))
-                            .clipShape(Capsule())
-                            .overlay(Capsule().stroke(Color.white.opacity(0.12), lineWidth: 1))
-                            .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
-                            Spacer()
-                        }
-                        .padding(14)
-                        Spacer()
-                    }
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
                 }
 
                 // Top-Right Face Zoom & Portrait Suggestions HUD Pill (shown whenever any face is detected)
@@ -606,12 +696,15 @@ struct PhotoCanvasView: View {
                                     ? { zoomToNextFace(canvasSize: geo.size, fitSize: fitSize) }
                                     : nil,
                                 onZoomOut: {
+                                    PCHaptics.level()
                                     viewport.setZoom(viewport.scale / 1.25, canvasSize: geo.size, fitSize: fitSize)
                                 },
                                 onZoomIn: {
+                                    PCHaptics.level()
                                     viewport.setZoom(viewport.scale * 1.25, canvasSize: geo.size, fitSize: fitSize)
                                 },
                                 onFit: {
+                                    PCHaptics.alignment()
                                     activeFaceIndex = 0
                                     viewport.resetZoom()
                                 }
@@ -679,7 +772,7 @@ struct PhotoCanvasView: View {
             cancelSwipe()
             return
         }
-        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+        PCHaptics.alignment()
         state.navigatePhoto(delta: delta)
         swipeDirectionHint = 0
         swipeOffset = delta > 0 ? 36 : -36
@@ -710,10 +803,12 @@ struct PhotoCanvasView: View {
 private struct CropOverlayView: View {
     @EnvironmentObject var state: AppState
     let frameSize: CGSize
+    var zoomScale: CGFloat = 1.0
 
     @State private var dragStartRect: CGRect?
 
     var body: some View {
+        let inv = 1.0 / max(1.0, zoomScale)
         let cx = CGFloat(state.editParams.crop_x) * frameSize.width
         let cy = CGFloat(state.editParams.crop_y) * frameSize.height
         let cw = max(24, CGFloat(state.editParams.crop_w) * frameSize.width)
@@ -730,12 +825,12 @@ private struct CropOverlayView: View {
 
             // Crop frame + rule of thirds grid
             Rectangle()
-                .stroke(Color.white, lineWidth: 1.5)
+                .stroke(Color.white, lineWidth: 1.5 * inv)
                 .frame(width: cw, height: ch)
                 .overlay(
                     ZStack {
-                        HStack { Spacer(); Rectangle().fill(Color.white.opacity(0.35)).frame(width: 1); Spacer(); Rectangle().fill(Color.white.opacity(0.35)).frame(width: 1); Spacer() }
-                        VStack { Spacer(); Rectangle().fill(Color.white.opacity(0.35)).frame(height: 1); Spacer(); Rectangle().fill(Color.white.opacity(0.35)).frame(height: 1); Spacer() }
+                        HStack { Spacer(); Rectangle().fill(Color.white.opacity(0.35)).frame(width: max(0.5, 1.0 * inv)); Spacer(); Rectangle().fill(Color.white.opacity(0.35)).frame(width: max(0.5, 1.0 * inv)); Spacer() }
+                        VStack { Spacer(); Rectangle().fill(Color.white.opacity(0.35)).frame(height: max(0.5, 1.0 * inv)); Spacer(); Rectangle().fill(Color.white.opacity(0.35)).frame(height: max(0.5, 1.0 * inv)); Spacer() }
                     }
                 )
                 .position(x: cropRect.midX, y: cropRect.midY)
@@ -763,19 +858,20 @@ private struct CropOverlayView: View {
                 )
 
             // 4 corner handles
-            cornerHandle(x: cropRect.minX, y: cropRect.minY, left: true, top: true)
-            cornerHandle(x: cropRect.maxX, y: cropRect.minY, left: false, top: true)
-            cornerHandle(x: cropRect.minX, y: cropRect.maxY, left: true, top: false)
-            cornerHandle(x: cropRect.maxX, y: cropRect.maxY, left: false, top: false)
+            cornerHandle(x: cropRect.minX, y: cropRect.minY, left: true, top: true, inv: inv)
+            cornerHandle(x: cropRect.maxX, y: cropRect.minY, left: false, top: true, inv: inv)
+            cornerHandle(x: cropRect.minX, y: cropRect.maxY, left: true, top: false, inv: inv)
+            cornerHandle(x: cropRect.maxX, y: cropRect.maxY, left: false, top: false, inv: inv)
         }
         .frame(width: frameSize.width, height: frameSize.height)
     }
 
-    private func cornerHandle(x: CGFloat, y: CGFloat, left: Bool, top: Bool) -> some View {
+    private func cornerHandle(x: CGFloat, y: CGFloat, left: Bool, top: Bool, inv: CGFloat) -> some View {
         Circle()
             .fill(PCTheme.accentWarm)
             .frame(width: 14, height: 14)
             .overlay(Circle().stroke(Color.white, lineWidth: 1.5))
+            .scaleEffect(inv)
             .position(x: x, y: y)
             .gesture(
                 DragGesture()
@@ -810,6 +906,7 @@ private struct CropOverlayView: View {
 
 private struct CenterCrosshairOverlay: View {
     let frameSize: CGSize
+    var zoomScale: CGFloat = 1.0
     @Binding var nx: Double
     @Binding var ny: Double
     let color: Color
@@ -817,6 +914,7 @@ private struct CenterCrosshairOverlay: View {
     let onCommit: () -> Void
 
     var body: some View {
+        let inv = 1.0 / max(1.0, zoomScale)
         let px = CGFloat(nx) * frameSize.width
         let py = CGFloat(ny) * frameSize.height
 
@@ -844,6 +942,7 @@ private struct CenterCrosshairOverlay: View {
                     .foregroundColor(color)
                     .shadow(color: .black.opacity(0.8), radius: 2)
             }
+            .scaleEffect(inv)
             .position(x: px, y: py)
             .allowsHitTesting(false)
         }
@@ -854,9 +953,11 @@ private struct CenterCrosshairOverlay: View {
 private struct DodgeBurnOverlay: View {
     @EnvironmentObject var state: AppState
     let frameSize: CGSize
+    var zoomScale: CGFloat = 1.0
     @State private var cursorPos: CGPoint?
 
     var body: some View {
+        let inv = 1.0 / max(1.0, zoomScale)
         let brushPx = max(14, CGFloat(state.dodgeBurnBrushSize / 260.0) * min(frameSize.width, frameSize.height) * 2.0)
 
         ZStack {
@@ -885,7 +986,7 @@ private struct DodgeBurnOverlay: View {
                 Circle()
                     .stroke(
                         state.dodgeBurnMode == 0 ? Color.white : (state.dodgeBurnMode == 1 ? PCTheme.accentWarm : PCTheme.rejectRed),
-                        lineWidth: 1.5
+                        lineWidth: 1.5 * inv
                     )
                     .frame(width: brushPx, height: brushPx)
                     .position(pos)
@@ -899,9 +1000,11 @@ private struct DodgeBurnOverlay: View {
 private struct WBEyedropperOverlay: View {
     @EnvironmentObject var state: AppState
     let frameSize: CGSize
+    var zoomScale: CGFloat = 1.0
     @State private var cursorPos: CGPoint?
 
     var body: some View {
+        let inv = 1.0 / max(1.0, zoomScale)
         ZStack {
             Color.clear
                 .contentShape(Rectangle())
@@ -930,6 +1033,7 @@ private struct WBEyedropperOverlay: View {
                         .stroke(Color.white.opacity(0.9), lineWidth: 1)
                         .frame(width: 8, height: 8)
                 }
+                .scaleEffect(inv)
                 .position(pos)
                 .allowsHitTesting(false)
             }
@@ -1028,12 +1132,6 @@ struct CanvasMultitouchBridge: NSViewRepresentable {
     }
 
     final class Coordinator {
-        enum SwipeAxis {
-            case undecided
-            case horizontal
-            case vertical
-        }
-
         weak var view: PassiveBridgeView?
         var isEnabled = true
         var hasImage = false
@@ -1051,13 +1149,6 @@ struct CanvasMultitouchBridge: NSViewRepresentable {
         var onSwipeCancel: (() -> Void)?
 
         private var monitor: Any?
-        private var swipeAxis: SwipeAxis = .undecided
-        private var swipeAccumX: CGFloat = 0
-        private var swipeAccumY: CGFloat = 0
-        private var swipeGestureActive = false
-        private var swipeCommittedThisGesture = false
-        private var ignoreSwipeMomentum = false
-        private var lastDiscreteSwipeTime: TimeInterval = 0
 
         func update(from bridge: CanvasMultitouchBridge) {
             isEnabled = bridge.isEnabled
@@ -1077,26 +1168,16 @@ struct CanvasMultitouchBridge: NSViewRepresentable {
         }
 
         private func resetSwipeIfNeeded() {
-            if swipeAccumX != 0 {
-                onSwipeCancel?()
-            }
-            swipeAxis = .undecided
-            swipeAccumX = 0
-            swipeAccumY = 0
-            swipeGestureActive = false
-            swipeCommittedThisGesture = false
-            ignoreSwipeMomentum = false
+            onSwipeCancel?()
         }
 
         @MainActor
         func handlePayload(_ payload: CanvasMultitouchPayload, localPoint: CGPoint, boundsHeight: CGFloat) -> Bool {
+            guard isEnabled else { return false }
             let swiftPt = CGPoint(x: localPoint.x, y: boundsHeight - localPoint.y)
-            let phase = NSEvent.Phase(rawValue: payload.phaseRaw)
-            let momentumPhase = NSEvent.Phase(rawValue: payload.momentumRaw)
             let scrollDX = payload.scrollDX
             let scrollDY = payload.scrollDY
             let precise = payload.hasPreciseScrollingDeltas
-            let timestamp = payload.timestamp
 
             switch payload.type {
             case .magnify:
@@ -1146,129 +1227,8 @@ struct CanvasMultitouchBridge: NSViewRepresentable {
                     return true
                 }
 
-                guard canSwipePhotos || canSwipePresets else { return false }
-
-                // Never trigger photo/filter switches during inertial momentum phase.
-                if !momentumPhase.isEmpty {
-                    let shouldConsume = ignoreSwipeMomentum
-                    if momentumPhase.contains(.ended) || momentumPhase.contains(.cancelled) {
-                        ignoreSwipeMomentum = false
-                    }
-                    return shouldConsume
-                }
-
-                if precise {
-                    if phase.contains(.mayBegin) {
-                        swipeAxis = .undecided
-                        swipeAccumX = 0
-                        swipeAccumY = 0
-                        swipeCommittedThisGesture = false
-                        ignoreSwipeMomentum = false
-                        swipeGestureActive = true
-                        return false
-                    }
-                    if phase.contains(.began) || phase.contains(.changed) {
-                        if phase.contains(.began) || !swipeGestureActive {
-                            swipeAxis = .undecided
-                            swipeAccumX = 0
-                            swipeAccumY = 0
-                            swipeCommittedThisGesture = false
-                            ignoreSwipeMomentum = false
-                            swipeGestureActive = true
-                        }
-                        if swipeCommittedThisGesture {
-                            return true
-                        }
-                        swipeAccumX += scrollDX
-                        swipeAccumY += scrollDY
-                        if swipeAxis == .undecided && (abs(swipeAccumX) + abs(swipeAccumY) >= 4.0) {
-                            if abs(swipeAccumX) >= abs(swipeAccumY) * 1.1 && canSwipePhotos {
-                                swipeAxis = .horizontal
-                            } else if abs(swipeAccumY) >= abs(swipeAccumX) * 1.1 && canSwipePresets {
-                                swipeAxis = .vertical
-                            }
-                        }
-                        if swipeAxis == .horizontal {
-                            onSwipePreview?(swipeAccumX)
-                            if abs(swipeAccumX) >= 56.0 {
-                                let delta = swipeAccumX < 0 ? 1 : -1
-                                if delta > 0 ? canNavigateNext : canNavigatePrev {
-                                    swipeCommittedThisGesture = true
-                                    ignoreSwipeMomentum = true
-                                    onSwipeNavigate?(delta)
-                                }
-                            }
-                            return true
-                        }
-                        if swipeAxis == .vertical {
-                            if abs(swipeAccumY) >= 48.0 {
-                                swipeCommittedThisGesture = true
-                                ignoreSwipeMomentum = true
-                                onVerticalSwipeNavigate?(swipeAccumY < 0 ? 1 : -1)
-                            }
-                            return true
-                        }
-                        return false
-                    }
-                    if phase.contains(.ended) || phase.contains(.cancelled) {
-                        let wasHorizontal = (swipeAxis == .horizontal)
-                        let wasVertical = (swipeAxis == .vertical)
-                        let committedBeforeEnd = swipeCommittedThisGesture
-                        let shouldCommitH = phase.contains(.ended) && wasHorizontal && !committedBeforeEnd && abs(swipeAccumX) >= 24.0
-                        let shouldCommitV = phase.contains(.ended) && wasVertical && !committedBeforeEnd && abs(swipeAccumY) >= 22.0
-                        let finalX = swipeAccumX
-                        let finalY = swipeAccumY
-                        ignoreSwipeMomentum = wasHorizontal || wasVertical || committedBeforeEnd
-                        swipeAxis = .undecided
-                        swipeGestureActive = false
-                        swipeCommittedThisGesture = false
-                        swipeAccumX = 0
-                        swipeAccumY = 0
-                        if shouldCommitH {
-                            let delta = finalX < 0 ? 1 : -1
-                            if delta > 0 ? canNavigateNext : canNavigatePrev {
-                                onSwipeNavigate?(delta)
-                            } else {
-                                onSwipeCancel?()
-                            }
-                        } else if shouldCommitV {
-                            onVerticalSwipeNavigate?(finalY < 0 ? 1 : -1)
-                        } else if wasHorizontal && !committedBeforeEnd {
-                            onSwipeCancel?()
-                        }
-                        return wasHorizontal || wasVertical || committedBeforeEnd
-                    }
-                    if phase.contains(.stationary) {
-                        return swipeAxis == .horizontal || swipeAxis == .vertical
-                    }
-                    if phase.isEmpty && timestamp - lastDiscreteSwipeTime >= 0.26 {
-                        if canSwipePhotos && abs(scrollDX) > abs(scrollDY) * 1.2 && abs(scrollDX) >= 8.0 {
-                            lastDiscreteSwipeTime = timestamp
-                            onSwipeNavigate?(scrollDX < 0 ? 1 : -1)
-                            return true
-                        }
-                        if canSwipePresets && abs(scrollDY) > abs(scrollDX) * 1.2 && abs(scrollDY) >= 8.0 {
-                            lastDiscreteSwipeTime = timestamp
-                            onVerticalSwipeNavigate?(scrollDY < 0 ? 1 : -1)
-                            return true
-                        }
-                    }
-                    return false
-                }
-
-                // Discrete mouse scroll wheel
-                if phase.isEmpty && timestamp - lastDiscreteSwipeTime >= 0.26 {
-                    if canSwipePhotos && abs(scrollDX) > abs(scrollDY) * 1.2 && abs(scrollDX) > 0.1 {
-                        lastDiscreteSwipeTime = timestamp
-                        onSwipeNavigate?(scrollDX < 0 ? 1 : -1)
-                        return true
-                    }
-                    if canSwipePresets && abs(scrollDY) > abs(scrollDX) * 1.2 && abs(scrollDY) > 0.1 {
-                        lastDiscreteSwipeTime = timestamp
-                        onVerticalSwipeNavigate?(scrollDY < 0 ? 1 : -1)
-                        return true
-                    }
-                }
+                // Never switch photos or filters from macOS touch-scroll / wheel events over the image.
+                resetSwipeIfNeeded()
                 return false
 
             default:
@@ -1284,7 +1244,8 @@ struct CanvasMultitouchBridge: NSViewRepresentable {
                 let consumed: Bool = MainActor.assumeIsolated {
                     guard let self, self.isEnabled, let eventWin = payload.windowID, let view = self.view,
                           !view.isHiddenOrHasHiddenAncestor,
-                          let win = view.window, ObjectIdentifier(win) == eventWin else {
+                          let win = view.window, ObjectIdentifier(win) == eventWin,
+                          win.attachedSheet == nil, win.isKeyWindow else {
                         return false
                     }
                     let pt = view.convert(payload.locationInWindow, from: nil)
@@ -1392,7 +1353,7 @@ private struct CanvasTriageHUD: View {
                         .font(.system(size: 8.5, weight: .bold))
                 }
                 .font(.system(size: 10, weight: .semibold))
-                .foregroundColor(autoAdvance ? .black : PCTheme.textSecondary)
+                .foregroundColor(autoAdvance ? PCTheme.accentForeground : PCTheme.textSecondary)
                 .padding(.horizontal, 7)
                 .padding(.vertical, 3.5)
                 .background(RoundedRectangle(cornerRadius: 5).fill(autoAdvance ? PCTheme.accentWarm : Color.white.opacity(0.06)))
@@ -1453,19 +1414,13 @@ private struct ZoomTileCanvasBridge: View {
     }
 
     var body: some View {
-        Group {
-            if viewport.scale > 1.25 && !tileStore.isSuppressed && tileStore.activeROI != nil {
-                ZoomTileLayerView(
-                    activeROI: tileStore.activeROI,
-                    fitSize: fitSize,
-                    canvasSize: canvasSize,
-                    scale: viewport.scale,
-                    offset: viewport.offset
-                )
-            } else {
-                Color.clear
-            }
-        }
+        ZoomTileLayerView(
+            activeROI: tileStore.isSuppressed ? nil : tileStore.activeROI,
+            fitSize: fitSize,
+            canvasSize: canvasSize,
+            scale: viewport.scale,
+            offset: viewport.offset
+        )
         .onAppear { trigger() }
         .onChange(of: viewport.transform) { _, _ in trigger() }
         .onChange(of: hasImage) { _, _ in trigger() }
@@ -1636,5 +1591,121 @@ private struct NavigatorMiniMapView: View {
                     ))
                 }
         )
+    }
+}
+
+// MARK: - Pro Tools Interactive Canvas Overlays
+
+private struct NormalizedTapOverlay: View {
+    let color: Color
+    let onTap: (Float, Float) -> Void
+
+    var body: some View {
+        GeometryReader { geo in
+            Color.clear
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onEnded { g in
+                            let nx = Float(max(0, min(1, g.location.x / max(1, geo.size.width))))
+                            let ny = Float(max(0, min(1, g.location.y / max(1, geo.size.height))))
+                            onTap(nx, ny)
+                        }
+                )
+        }
+        .overlay(RoundedRectangle(cornerRadius: 2).strokeBorder(color.opacity(0.45), lineWidth: 1))
+    }
+}
+
+private struct SpeedEditDragOverlay: View {
+    let onDelta: (CGFloat) -> Void
+    @State private var lastX: CGFloat?
+
+    var body: some View {
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { g in
+                        let prev = lastX ?? g.startLocation.x
+                        let dx = g.location.x - prev
+                        lastX = g.location.x
+                        if abs(dx) > 0.01 {
+                            onDelta(dx)
+                        }
+                    }
+                    .onEnded { _ in
+                        lastX = nil
+                    }
+            )
+    }
+}
+
+private struct MaskBrushOverlay: View {
+    @EnvironmentObject var state: AppState
+    let frameSize: CGSize
+    let maskIndex: Int
+    @State private var lastStamp: CGPoint?
+
+    var body: some View {
+        let minDim = max(1, min(frameSize.width, frameSize.height))
+        let radiusNorm = Float(max(0.01, min(0.35, state.maskBrushSize / Double(minDim) * 1.4)))
+
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { g in
+                        let pt = g.location
+                        if let last = lastStamp, hypot(pt.x - last.x, pt.y - last.y) < max(4, state.maskBrushSize * 0.25) {
+                            return
+                        }
+                        lastStamp = pt
+                        let nx = Float(max(0, min(1, pt.x / max(1, frameSize.width))))
+                        let ny = Float(max(0, min(1, pt.y / max(1, frameSize.height))))
+                        state.updateParams({ p in
+                            p.addMaskStroke(maskIndex: maskIndex, x: nx, y: ny, radius: radiusNorm, feather: 0.45, erase: state.maskBrushErase)
+                        }, commit: false)
+                    }
+                    .onEnded { _ in
+                        lastStamp = nil
+                        state.commitUndoSnapshot()
+                        if state.showMaskOverlay { state.refreshMaskOverlay() }
+                    }
+            )
+    }
+}
+
+private struct GenEraseBrushOverlay: View {
+    @EnvironmentObject var state: AppState
+    let frameSize: CGSize
+    @State private var lastStamp: CGPoint?
+
+    var body: some View {
+        let minDim = max(1, min(frameSize.width, frameSize.height))
+        let radiusNorm = Float(max(0.01, min(0.25, state.eraseBrushSize / Double(minDim) * 1.4)))
+
+        Color.clear
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 0)
+                    .onChanged { g in
+                        let pt = g.location
+                        if let last = lastStamp, hypot(pt.x - last.x, pt.y - last.y) < max(4, state.eraseBrushSize * 0.28) {
+                            return
+                        }
+                        lastStamp = pt
+                        let nx = Float(max(0, min(1, pt.x / max(1, frameSize.width))))
+                        let ny = Float(max(0, min(1, pt.y / max(1, frameSize.height))))
+                        state.updateParams({ p in
+                            p.addEraseStroke(x: nx, y: ny, radius: radiusNorm)
+                        }, commit: false)
+                    }
+                    .onEnded { _ in
+                        lastStamp = nil
+                        state.commitUndoSnapshot()
+                        state.scheduleRender(interactive: false)
+                    }
+            )
     }
 }

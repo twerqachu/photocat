@@ -1,9 +1,12 @@
 import AppKit
 import CPhotoCatCore
+import Metal
+import MetalKit
 import QuartzCore
 import SwiftUI
 
 struct RenderedZoomROI: @unchecked Sendable {
+    let id: UInt64
     let rect: CGRect // normalized 0..1 top-left origin in displayed (cropped) proxy space
     let image: CGImage
     let scale: CGFloat
@@ -22,6 +25,7 @@ final class ZoomTileStore: ObservableObject {
     private var zoomSource: ManagedZoomSource?
 
     private var editRevision: UInt64 = 0
+    private var nextROIID: UInt64 = 0
     private var cachedEditRevision: UInt64 = 0
     private var cachedGeomKey: String = ""
     private var cachedShowClipping: Bool = false
@@ -191,6 +195,10 @@ final class ZoomTileStore: ObservableObject {
         showClipping: Bool,
         showFocusMask: Bool
     ) {
+        let prevScale = lastScale
+        let prevCanvasSize = lastCanvasSize
+        let prevFitSize = lastFitSize
+
         lastScale = scale
         lastOffset = offset
         lastCanvasSize = canvasSize
@@ -230,8 +238,10 @@ final class ZoomTileStore: ObservableObject {
 
         let gKey = geometryKey(for: params, applyCrop: applyCrop)
         let reqEditRev = editRevision
+        let scaleChangedDown = scale < prevScale - 0.01
 
-        // 0ms cache hit when panning inside 20% cushion with < 25% scale change
+        // 0ms cache hit when panning inside 20% cushion with < 15% scale change,
+        // or while zooming out if the existing higher-res ROI still covers the viewport
         if let roi = activeROI,
            cachedEditRevision == reqEditRev,
            cachedGeomKey == gKey,
@@ -244,7 +254,8 @@ final class ZoomTileStore: ObservableObject {
                 roi.rect.maxX >= visRect.maxX - eps &&
                 roi.rect.maxY >= visRect.maxY - eps
             let scaleDelta = abs(scale - roi.scale) / max(roi.scale, 1e-4)
-            if covers && scaleDelta < 0.15 {
+            let reusableOnZoomOut = scaleChangedDown && roi.scale >= scale && roi.scale <= scale * 2.2
+            if covers && (scaleDelta < 0.15 || reusableOnZoomOut) {
                 if isLoading { isLoading = false }
                 if !isFullDetailReady { isFullDetailReady = true }
                 return
@@ -264,10 +275,9 @@ final class ZoomTileStore: ObservableObject {
         let canvasLong = max(canvasSize.width, canvasSize.height)
         let outMaxDim = max(1024, min(2800, Int((canvasLong * backing * 1.25).rounded())))
 
-        let scaleChangedDown = scale < lastScale - 0.01
-        let sizeOnlyChanged = abs(scale - lastScale) < 0.001
-            && (canvasSize != lastCanvasSize || fitSize != lastFitSize)
-        let debounceMs: Int = (scaleChangedDown || sizeOnlyChanged) ? 110 : 35
+        let sizeOnlyChanged = abs(scale - prevScale) < 0.001
+            && (canvasSize != prevCanvasSize || fitSize != prevFitSize)
+        let debounceMs: Int = (scaleChangedDown || sizeOnlyChanged) ? 140 : 95
 
         debounceTask?.cancel()
         debounceTask = Task { [weak self] in
@@ -318,7 +328,8 @@ final class ZoomTileStore: ObservableObject {
             guard !Task.isCancelled, self.photoID == pid, self.editRevision == reqEditRev else { return }
 
             if let cg {
-                self.activeROI = RenderedZoomROI(rect: paddedVis, image: cg, scale: scale)
+                self.nextROIID &+= 1
+                self.activeROI = RenderedZoomROI(id: self.nextROIID, rect: paddedVis, image: cg, scale: scale)
                 self.cachedEditRevision = reqEditRev
                 self.cachedGeomKey = gKey
                 self.cachedShowClipping = clipSnap
@@ -330,9 +341,13 @@ final class ZoomTileStore: ObservableObject {
     }
 }
 
-// MARK: - Zero-Overhead GPU CALayer Single-ROI Overlay
+// MARK: - Zero-Overhead GPU CALayer + Metal Pixel-Resolve Single-ROI Overlay
 
 final class ZoomTileHostView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+final class ZoomResolveMTKView: MTKView {
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 }
 
@@ -377,12 +392,17 @@ struct ZoomTileLayerView: NSViewRepresentable {
         guard let root = nsView.layer, fitSize.width > 1, fitSize.height > 1,
               canvasSize.width > 1, canvasSize.height > 1 else { return }
         let coord = context.coordinator
+        let flipped = root.isGeometryFlipped
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
 
         guard let roi = activeROI else {
+            coord.cancelAnimation()
             coord.roiLayer?.isHidden = true
+            coord.presentedROIID = 0
+            coord.presentedROIRect = nil
+            coord.presentedROIScale = 1.0
             CATransaction.commit()
             return
         }
@@ -394,35 +414,233 @@ struct ZoomTileLayerView: NSViewRepresentable {
             let nl = CALayer()
             nl.contentsGravity = .resize
             nl.minificationFilter = .trilinear
-            nl.magnificationFilter = .linear
+            nl.magnificationFilter = .nearest
             nl.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            nl.zPosition = 0
             root.addSublayer(nl)
             coord.roiLayer = nl
             layer = nl
         }
 
-        layer.isHidden = false
-        layer.frame = Self.layerFrame(
+        let newFrame = Self.layerFrame(
             for: roi.rect,
             fitSize: fitSize,
             canvasSize: canvasSize,
             scale: scale,
             offset: offset,
-            isGeometryFlipped: root.isGeometryFlipped
+            isGeometryFlipped: flipped
         )
-        if (layer.contents as AnyObject?) !== (roi.image as AnyObject?) {
-            layer.contents = roi.image
+        coord.latestFrame = newFrame
+
+        if roi.id == coord.presentedROIID {
+            // Settled: static CALayer tracks pan/zoom at 0% GPU shader cost
+            layer.isHidden = false
+            layer.magnificationFilter = .nearest
+            layer.frame = newFrame
+            if (layer.contents as AnyObject?) !== (roi.image as AnyObject?) {
+                layer.contents = roi.image
+            }
+            coord.hideResolveView()
+        } else if roi.id == coord.animatingROIID {
+            let moved =
+                abs(newFrame.width - coord.resolveStartFrame.width) > 1.0 ||
+                abs(newFrame.height - coord.resolveStartFrame.height) > 1.0 ||
+                abs(newFrame.origin.x - coord.resolveStartFrame.origin.x) > 1.0 ||
+                abs(newFrame.origin.y - coord.resolveStartFrame.origin.y) > 1.0
+            if moved {
+                // Never resize MTKView mid-pinch/pan; promote directly to CALayer to eliminate drawable flicker
+                coord.commitROIToLayer(roi, frame: newFrame)
+            } else if let prevRect = coord.presentedROIRect, coord.presentedROIID != 0 {
+                layer.isHidden = false
+                layer.frame = Self.layerFrame(
+                    for: prevRect,
+                    fitSize: fitSize,
+                    canvasSize: canvasSize,
+                    scale: scale,
+                    offset: offset,
+                    isGeometryFlipped: flipped
+                )
+            } else {
+                layer.isHidden = true
+            }
+        } else {
+            // Only play the Metal crystalline resolve shader on settled zoom-in
+            let isZoomingOut = (coord.presentedROIID != 0 && roi.scale < coord.presentedROIScale - 0.01)
+            let scaleMoved = abs(scale - roi.scale) / max(roi.scale, 1e-4) > 0.04
+            if isZoomingOut || scaleMoved {
+                coord.commitROIToLayer(roi, frame: newFrame)
+            } else if coord.startResolve(roi: roi, frame: newFrame, in: nsView) {
+                if let prevRect = coord.presentedROIRect, coord.presentedROIID != 0 {
+                    layer.isHidden = false
+                    layer.frame = Self.layerFrame(
+                        for: prevRect,
+                        fitSize: fitSize,
+                        canvasSize: canvasSize,
+                        scale: scale,
+                        offset: offset,
+                        isGeometryFlipped: flipped
+                    )
+                } else {
+                    layer.isHidden = true
+                }
+            } else {
+                coord.commitROIToLayer(roi, frame: newFrame)
+            }
         }
 
         CATransaction.commit()
     }
 
     static func dismantleNSView(_ nsView: ZoomTileHostView, coordinator: Coordinator) {
+        coordinator.cancelAnimation()
+        coordinator.resolveView?.removeFromSuperview()
+        coordinator.resolveView = nil
         coordinator.roiLayer?.removeFromSuperlayer()
         coordinator.roiLayer = nil
     }
 
-    final class Coordinator {
+    final class Coordinator: NSObject, MTKViewDelegate {
         var roiLayer: CALayer?
+        var resolveView: ZoomResolveMTKView?
+        var presentedROIID: UInt64 = 0
+        var presentedROIRect: CGRect?
+        var presentedROIScale: CGFloat = 1.0
+        var animatingROIID: UInt64 = 0
+        var latestFrame: CGRect = .zero
+        var resolveStartFrame: CGRect = .zero
+
+        private var pendingROI: RenderedZoomROI?
+        private var roiTexture: MTLTexture?
+        private var seed: Float = 0
+        private var aspect: Float = 1.5
+        private var invTexW: Float = 1.0 / 1024.0
+        private var invTexH: Float = 1.0 / 1024.0
+        private var startTime: CFTimeInterval = 0
+        private let duration: CFTimeInterval = 0.24
+
+        private func ensureResolveView(in host: NSView) -> ZoomResolveMTKView? {
+            if let existing = resolveView { return existing }
+            guard let device = FilterWashMetalEngine.shared.device else { return nil }
+            let view = ZoomResolveMTKView(frame: .zero, device: device)
+            view.colorPixelFormat = .bgra8Unorm
+            view.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
+            view.framebufferOnly = true
+            view.preferredFramesPerSecond = 120
+            view.enableSetNeedsDisplay = false
+            view.clearColor = MTLClearColorMake(0, 0, 0, 0)
+            view.wantsLayer = true
+            view.layer?.isOpaque = false
+            view.layer?.backgroundColor = NSColor.clear.cgColor
+            view.layer?.zPosition = 10
+            view.isPaused = true
+            view.isHidden = true
+            view.delegate = self
+            host.addSubview(view)
+            resolveView = view
+            return view
+        }
+
+        func commitROIToLayer(_ roi: RenderedZoomROI, frame: CGRect) {
+            roiLayer?.magnificationFilter = .nearest
+            roiLayer?.frame = frame
+            roiLayer?.contents = roi.image
+            roiLayer?.isHidden = false
+            presentedROIID = roi.id
+            presentedROIRect = roi.rect
+            presentedROIScale = roi.scale
+            hideResolveView()
+        }
+
+        func startResolve(roi: RenderedZoomROI, frame: CGRect, in host: NSView) -> Bool {
+            guard frame.width >= 2, frame.height >= 2, frame.width <= 4096, frame.height <= 4096 else {
+                return false
+            }
+            let engine = FilterWashMetalEngine.shared
+            guard engine.isZoomResolveAvailable,
+                  let tex = engine.makeTexture(from: roi.image),
+                  let view = ensureResolveView(in: host) else {
+                return false
+            }
+
+            pendingROI = roi
+            animatingROIID = roi.id
+            roiTexture = tex
+            seed = Float(roi.id % 1024) * 0.173 + 0.31
+            aspect = Float(roi.image.width) / Float(max(1, roi.image.height))
+            invTexW = 1.0 / Float(max(1, roi.image.width))
+            invTexH = 1.0 / Float(max(1, roi.image.height))
+            resolveStartFrame = frame
+            latestFrame = frame
+            startTime = CACurrentMediaTime()
+
+            view.isPaused = true
+            view.frame = frame
+            // Draw transparent frame 0 into the newly sized drawable before unhiding to avoid stale flashes
+            view.draw()
+            view.isHidden = false
+            view.isPaused = false
+            return true
+        }
+
+        func hideResolveView() {
+            if let v = resolveView {
+                v.isPaused = true
+                v.isHidden = true
+            }
+            roiTexture = nil
+            pendingROI = nil
+            animatingROIID = 0
+        }
+
+        func cancelAnimation() {
+            hideResolveView()
+        }
+
+        func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
+
+        func draw(in view: MTKView) {
+            guard animatingROIID != 0,
+                  let roiTexture,
+                  let pipeline = FilterWashMetalEngine.shared.zoomResolvePipelineState,
+                  let sampler = FilterWashMetalEngine.shared.nearestSamplerState,
+                  let queue = FilterWashMetalEngine.shared.commandQueue,
+                  let rpd = view.currentRenderPassDescriptor,
+                  let drawable = view.currentDrawable,
+                  let cmdBuf = queue.makeCommandBuffer(),
+                  let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: rpd) else {
+                return
+            }
+
+            let elapsed = CACurrentMediaTime() - startTime
+            let progress = min(max(Float(elapsed / duration), 0.0), 1.0)
+            var uniforms = ZoomResolveUniforms(
+                progress: progress,
+                seed: seed,
+                aspect: aspect,
+                invTexW: invTexW,
+                invTexH: invTexH
+            )
+
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentTexture(roiTexture, index: 0)
+            encoder.setFragmentSamplerState(sampler, index: 0)
+            encoder.setFragmentBytes(&uniforms, length: MemoryLayout<ZoomResolveUniforms>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
+            encoder.endEncoding()
+
+            cmdBuf.present(drawable)
+            cmdBuf.commit()
+
+            if elapsed >= duration {
+                if let finishedROI = pendingROI {
+                    CATransaction.begin()
+                    CATransaction.setDisableActions(true)
+                    commitROIToLayer(finishedROI, frame: latestFrame)
+                    CATransaction.commit()
+                } else {
+                    hideResolveView()
+                }
+            }
+        }
     }
 }

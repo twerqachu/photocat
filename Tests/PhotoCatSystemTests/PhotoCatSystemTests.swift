@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CPhotoCatCore
 import Foundation
@@ -423,7 +424,7 @@ final class PhotoCatSystemTests: XCTestCase {
         let overY = max(0, (fit.height * CanvasViewport.maxScale - canvas.height) / 2.0)
         let expectedMaxX = overX > 0 ? overX + min(24.0, overX * 0.25) : 0
         let expectedMaxY = overY > 0 ? overY + min(24.0, overY * 0.25) : 0
-        state.panBy(dx: 10000, dy: -10000, canvasSize: canvas, fitSize: fit)
+        state.panBy(dx: 100000, dy: -100000, canvasSize: canvas, fitSize: fit)
         XCTAssertEqual(state.zoomOffset.width, expectedMaxX, accuracy: 0.5)
         XCTAssertEqual(state.zoomOffset.height, -expectedMaxY, accuracy: 0.5)
 
@@ -868,36 +869,32 @@ final class PhotoCatSystemTests: XCTestCase {
         coord.onVerticalSwipeNavigate = { verticalDeltas.append($0) }
         coord.onPanBy = { dx, dy in panEvents.append((dx, dy)) }
 
-        func scrollPayload(dx: CGFloat, dy: CGFloat = 0, phase: NSEvent.Phase = [], momentum: NSEvent.Phase = []) -> CanvasMultitouchPayload {
+        func scrollPayload(dx: CGFloat, dy: CGFloat = 0, phase: NSEvent.Phase = [], momentum: NSEvent.Phase = [], precise: Bool = true, zoomMod: Bool = false) -> CanvasMultitouchPayload {
             CanvasMultitouchPayload(
                 type: .scrollWheel,
                 windowID: nil,
                 locationInWindow: CGPoint(x: 200, y: 200),
                 scrollDX: dx,
                 scrollDY: dy,
-                hasPreciseScrollingDeltas: true,
+                hasPreciseScrollingDeltas: precise,
                 phaseRaw: phase.rawValue,
                 momentumRaw: momentum.rawValue,
-                timestamp: 1.0
+                timestamp: 1.0,
+                zoomMod: zoomMod
             )
         }
 
-        // 1. Two-finger horizontal swipe left + trailing inertial momentum -> exactly one +1
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: -20, phase: .began), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: -45, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, phase: .ended), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: -60, momentum: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        _ = coord.handlePayload(scrollPayload(dx: 0, momentum: .ended), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600)
-        XCTAssertEqual(navDeltas, [1], "Swipe left should navigate forward exactly once (momentum ignored)")
+        // 1. Touch-scroll / wheel events over fit image must NEVER switch photos or filters
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: -20, phase: .began), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: -80, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: 0, phase: .ended), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: 0, dy: -80, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: -40, precise: false), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: 0, dy: -40, precise: false), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertTrue(navDeltas.isEmpty, "Scroll events must never switch photos")
+        XCTAssertTrue(verticalDeltas.isEmpty, "Scroll events must never switch filters")
 
-        // 2. Two-finger quick flick right -> exactly one -1
-        navDeltas.removeAll()
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 15, phase: .began), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 15, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, phase: .ended), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertEqual(navDeltas, [-1], "Quick flick right should navigate backward on .ended")
-
-        // 3. Three-finger native .swipe events (deltaX == 1 left/next, -1 right/prev)
+        // 2. Three-finger native .swipe events (deltaX == 1 left/next, -1 right/prev)
         navDeltas.removeAll()
         var swipeLeft = CanvasMultitouchPayload(type: .swipe, windowID: nil, locationInWindow: .zero)
         swipeLeft.swipeDeltaX = 1
@@ -907,7 +904,7 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertTrue(coord.handlePayload(swipeRight, localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
         XCTAssertEqual(navDeltas, [1, -1])
 
-        // 4. Zoomed pan should invoke onPanBy and NOT swipe photos
+        // 3. Zoomed pan should invoke onPanBy and NOT swipe photos
         navDeltas.removeAll()
         coord.isZoomed = true
         XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 12, dy: -8, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
@@ -915,6 +912,15 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertEqual(panEvents.count, 1)
         XCTAssertEqual(panEvents[0].0, 12, accuracy: 0.01)
         XCTAssertEqual(panEvents[0].1, -8, accuracy: 0.01)
+
+        // 4. Modifier + scroll wheel zooms image
+        var modZoomFactors: [CGFloat] = []
+        coord.onZoomBy = { factor, _, isPinch in
+            if !isPinch { modZoomFactors.append(factor) }
+        }
+        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, dy: 20, zoomMod: true), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertEqual(modZoomFactors.count, 1)
+        XCTAssertGreaterThan(modZoomFactors[0], 1.0)
 
         // 5. Symmetric exponential pinch-zoom: +0.3 followed by -0.3 must return to exact 1.0
         var pinchScale: CGFloat = 1.0
@@ -932,26 +938,8 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertEqual(pinchScale, 1.0, accuracy: 0.0001)
         XCTAssertEqual(pinchFlags, [true, true])
 
-        // 6. Vertical two-finger swipe up + trailing momentum -> exactly one +1 filter step
+        // 6. Three-finger native vertical .swipe events (deltaY == 1 up/next, -1 down/prev)
         coord.isZoomed = false
-        navDeltas.removeAll()
-        verticalDeltas.removeAll()
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, dy: -20, phase: .began), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, dy: -45, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, dy: 0, phase: .ended), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, dy: -60, momentum: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        _ = coord.handlePayload(scrollPayload(dx: 0, dy: 0, momentum: .ended), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600)
-        XCTAssertTrue(navDeltas.isEmpty)
-        XCTAssertEqual(verticalDeltas, [1], "Vertical swipe up should step next filter once (momentum ignored)")
-
-        // 7. Vertical quick flick down -> exactly one -1 filter step
-        verticalDeltas.removeAll()
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, dy: 15, phase: .began), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, dy: 15, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertTrue(coord.handlePayload(scrollPayload(dx: 0, dy: 0, phase: .ended), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
-        XCTAssertEqual(verticalDeltas, [-1], "Vertical flick down should step previous filter on .ended")
-
-        // 8. Three-finger native vertical .swipe events (deltaY == 1 up/next, -1 down/prev)
         verticalDeltas.removeAll()
         var swipeUp = CanvasMultitouchPayload(type: .swipe, windowID: nil, locationInWindow: .zero)
         swipeUp.swipeDeltaY = 1
@@ -960,6 +948,17 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertTrue(coord.handlePayload(swipeUp, localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
         XCTAssertTrue(coord.handlePayload(swipeDown, localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
         XCTAssertEqual(verticalDeltas, [1, -1])
+
+        // 9. Disabled coordinator (e.g. hidden Edit canvas behind Catalog) must NEVER swallow scroll events
+        coord.isEnabled = false
+        coord.isZoomed = true
+        coord.canSwipePresets = true
+        coord.canSwipePhotos = true
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: 0, dy: -40, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: -40, dy: 0, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        coord.isZoomed = false
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: 0, dy: -60, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
+        XCTAssertFalse(coord.handlePayload(scrollPayload(dx: -60, dy: 0, phase: .changed), localPoint: CGPoint(x: 200, y: 200), boundsHeight: 600))
     }
 
     // MARK: - 11. Portrait RAW Orientation & Upright Sky Verification
@@ -1233,6 +1232,7 @@ final class PhotoCatSystemTests: XCTestCase {
 
         let baseCG = try XCTUnwrap(state.renderedImage)
         XCTAssertNotNil(engine.makeTexture(from: baseCG))
+        XCTAssertTrue(engine.isZoomResolveAvailable)
 
         // Interactive slider drags must NOT arm a filter wash transition
         state.updateParams({ $0.exposure = 0.2 }, commit: false)
@@ -1367,6 +1367,170 @@ final class PhotoCatSystemTests: XCTestCase {
         let expectedY: CGFloat = -1400.0
         XCTAssertEqual(zoomed8x.origin.x, expectedX, accuracy: 0.01)
         XCTAssertEqual(zoomed8x.origin.y, expectedY, accuracy: 0.01)
+
+        // Verify screen-space PortraitAnnotationsOverlay mapping matches ZoomTileLayerView origin
+        let p1x = PortraitAnnotationsOverlay.imageToScreen(
+            nx: 0.1, ny: 0.15, canvasSize: sampleCanvas, fitSize: sampleFit, scale: 1.0, offset: .zero
+        )
+        XCTAssertEqual(p1x.x, flipped1x.origin.x, accuracy: 0.01)
+        XCTAssertEqual(p1x.y, flipped1x.origin.y, accuracy: 0.01)
+
+        let p4x = PortraitAnnotationsOverlay.imageToScreen(
+            nx: 0.25, ny: 0.5, canvasSize: sampleCanvas, fitSize: sampleFit, scale: 4.0, offset: CGSize(width: -30, height: 40)
+        )
+        let tile4x = ZoomTileLayerView.layerFrame(
+            for: CGRect(x: 0.25, y: 0.5, width: 0.1, height: 0.1),
+            fitSize: sampleFit, canvasSize: sampleCanvas, scale: 4.0, offset: CGSize(width: -30, height: 40), isGeometryFlipped: true
+        )
+        XCTAssertEqual(p4x.x, tile4x.origin.x, accuracy: 0.01)
+        XCTAssertEqual(p4x.y, tile4x.origin.y, accuracy: 0.01)
+
+        let p8x = PortraitAnnotationsOverlay.imageToScreen(
+            nx: 0.1, ny: 0.15, canvasSize: sampleCanvas, fitSize: sampleFit, scale: 8.0, offset: CGSize(width: 50, height: -20)
+        )
+        XCTAssertEqual(p8x.x, expectedX, accuracy: 0.01)
+        XCTAssertEqual(p8x.y, expectedY, accuracy: 0.01)
+
+        // Verify dynamic pill width is tight and monotonic for short vs long titles
+        let shortW = PortraitAnnotationsOverlay.pillWidth(for: "Brighten eyes")
+        let longW = PortraitAnnotationsOverlay.pillWidth(for: "Remove 14 blemishes")
+        XCTAssertGreaterThanOrEqual(shortW, 88)
+        XCTAssertLessThanOrEqual(longW, 190)
+        XCTAssertGreaterThan(longW, shortW)
+    }
+
+    // MARK: - 16b. Default portrait retouch model
+
+    @MainActor
+    func testAutomaticStyleMatchesSceneAndUsesOpenModels() async throws {
+        let (state, cat, _, _) = makeIsolatedAppState(subpath: "portrait_default")
+        // Models are found only after the engine has started
+        _ = AIEngine.initializeIfNeeded()
+        try XCTSkipUnless(RSFNetStyle.adaintPPR10kA.isAvailable, "AdaInt model file is not installed")
+
+        state.hasRSFNet = AIEngine.hasRSFNet  // set by the app bootstrap, which tests skip
+        XCTAssertEqual(RSFNetStyle.automatic(forPeople: true), .adaintPPR10kA)
+        XCTAssertEqual(RSFNetStyle.automatic(forPeople: false), .adaintFivek)
+        XCTAssertFalse(RSFNetStyle.primaryCases.contains { $0.isResearchOnly })
+        XCTAssertEqual(RSFNetStyle.primaryCases.first, .adaintPPR10kA)
+
+        // Reordering must not drop or duplicate a style
+        let shown = RSFNetStyle.primaryCases + RSFNetStyle.comparisonCases
+        XCTAssertEqual(shown.count, Set(shown).count)
+        XCTAssertEqual(Set(shown), Set(RSFNetStyle.availableCases))
+
+        func candidates(_ category: String) -> [RSFNetStyle] {
+            AIMagicEngine.candidateStyles(for: AICatalogPhotoAnalysis(
+                photoID: 1, folderPath: "", dateTaken: "", category: category, tags: [],
+                lighting: "Balanced", faceCount: 1, eyesClosed: false, sharpness: 0.5,
+                aesthetic: 0.5, qualityBucket: "", burstGroup: 0, isBurstBest: false, featurePrint: nil
+            ))
+        }
+        XCTAssertEqual(candidates("Portrait").first, .adaintPPR10kA)
+        XCTAssertEqual(candidates("People").first, .adaintPPR10kA)
+        XCTAssertFalse(candidates("Landscape").contains(.adaintPPR10kA))
+        for category in ["Portrait", "People", "Landscape", "Snow & Winter", "Night", "Other"] {
+            XCTAssertFalse(candidates(category).contains { $0.isResearchOnly }, category)
+        }
+
+        // AI Auto Enhance on a photo without faces picks the scenery look
+        let url = tempDir.appendingPathComponent("portrait_default.jpg")
+        try writeSyntheticImage(to: url, width: 320, height: 240, brightness: 0.45, gradient: true)
+        _ = await importURLs([url], into: cat)
+        await state.refreshCatalog()
+        let photo = try XCTUnwrap(state.photos.first)
+        state.selectPhoto(photo, openIn: .edit)
+        let opened = await waitUntil(timeout: 10.0) { state.renderedImage != nil }
+        XCTAssertTrue(opened)
+        state.applyAIAuto()
+        let applied = await waitUntil(timeout: 10.0) { state.editParams.rsfnet_style != 0 }
+        XCTAssertTrue(applied)
+        XCTAssertEqual(state.editParams.rsfnet_style, RSFNetStyle.adaintFivek.rawValue)
+        XCTAssertEqual(state.editParams.rsfnet_amount, 100)
+    }
+
+    // MARK: - 16c. Bulk changes that Undo can't restore
+
+    @MainActor
+    func testBulkClearAsksFirstAndSavesBackup() async throws {
+        let (state, cat, _, _) = makeIsolatedAppState(subpath: "bulk_clear")
+        var urls: [URL] = []
+        for i in 0..<2 {
+            let url = tempDir.appendingPathComponent("bulk_\(i).jpg")
+            try writeSyntheticImage(to: url, width: 320, height: 240, brightness: 0.3 + Float(i) * 0.2, gradient: true)
+            urls.append(url)
+        }
+        _ = await importURLs(urls, into: cat)
+        await state.refreshCatalog()
+        let ids = Set(state.photos.map(\.id))
+        XCTAssertEqual(ids.count, 2)
+        var p = pc_edit_params_t.makeDefault()
+        p.exposure = 0.7
+        for id in ids {
+            cat.saveEdits(photoID: id, params: p, presetID: 0, presetAmount: 1)
+            cat.setRating(photoID: id, rating: 4)
+        }
+        cat.waitForPendingWrites()
+
+        for kind: AppState.BulkAction.Kind in [.clearRating, .clearFlag, .clearLocation, .clearAITags, .removeFavorite, .clearEdits, .remove] {
+            state.request(kind, for: ids)
+            XCTAssertNotNil(state.pendingBulkAction, "\(kind) on several photos must ask first")
+            state.pendingBulkAction = nil
+        }
+        state.request(.clearAll, for: ids)
+        let action = try XCTUnwrap(state.pendingBulkAction)
+        for id in ids {
+            let (kept, _, _) = await cat.loadEdits(photoID: id)
+            XCTAssertEqual(kept.exposure, 0.7, accuracy: 0.001, "Nothing may change before the user confirms")
+        }
+
+        await state.perform(action)
+        let cleared = await waitUntil(timeout: 5.0) { !state.photos.isEmpty && state.photos.allSatisfy { $0.rating == 0 && !$0.isEdited } }
+        XCTAssertTrue(cleared)
+
+        // The copy opens as a catalog of its own and still has the edits and ratings
+        let copies = try FileManager.default.contentsOfDirectory(at: cat.backupDirURL, includingPropertiesForKeys: nil)
+        XCTAssertEqual(copies.count, 1)
+        let restored = CatalogBridge(dbURL: try XCTUnwrap(copies.first), thumbDirURL: tempDir.appendingPathComponent("restored_thumbs"))
+        XCTAssertTrue(restored.isOpen)
+        for id in ids {
+            let (old, _, _) = await restored.loadEdits(photoID: id)
+            XCTAssertEqual(old.exposure, 0.7, accuracy: 0.001)
+        }
+        let again = await cat.backup(onlyIfNoneToday: true)
+        XCTAssertNil(again, "The daily copy must not repeat on the same day")
+    }
+
+    @MainActor
+    func testPresetSuggestionsFollowDetectedPeople() async throws {
+        let (state, cat, _, _) = makeIsolatedAppState(subpath: "people_presets")
+        let url = tempDir.appendingPathComponent("people.jpg")
+        try writeSyntheticImage(to: url, width: 320, height: 240, brightness: 0.5, gradient: true)
+        _ = await importURLs([url], into: cat)
+        await state.refreshPresets()
+        await state.refreshCatalog()
+        state.selectPhoto(try XCTUnwrap(state.photos.first), openIn: .edit)
+        let ready = await waitUntil(timeout: 10.0) { state.renderedImage != nil && state.sceneAnalysis != nil }
+        XCTAssertTrue(ready)
+        state.photos[0].aiCategory = "Portrait"
+        state.photos[0].aiFaceCount = 1
+        state.recomputeRecommendations()
+        let first = state.presets.first { $0.id == state.recommendedPresetIDs.first }
+        XCTAssertEqual(first?.category, "Portrait")
+        XCTAssertEqual(state.scenePills.first, "People")
+        XCTAssertFalse(state.scenePills.contains("Landscape"))
+    }
+
+    @MainActor
+    func testUnsureLocationGuessesStayBelowTheFloor() throws {
+        func guess(_ confidence: Float) -> GeoPrediction {
+            GeoPrediction(lat: 29.4, lon: 79.4, confidence: confidence, spreadKm: 900,
+                          topkCoords: [(29.4, 79.4), (41.4, -122.2)], topkProbs: [confidence, confidence / 2])
+        }
+        let unsure = try XCTUnwrap(AppState.computeGeoConsensus([guess(0.001), guess(0.002), guess(0.001)]))
+        XCTAssertLessThan(unsure.confidence, AppState.minGeoConfidence, "Many weak guesses must not add up to a confident one")
+        let sure = try XCTUnwrap(AppState.computeGeoConsensus([guess(0.3), guess(0.4)]))
+        XCTAssertGreaterThan(sure.confidence, AppState.minGeoConfidence)
     }
 
     // MARK: - 17. Local VLM AI Director Parsing & C11 Self-Critique
@@ -1513,7 +1677,8 @@ final class PhotoCatSystemTests: XCTestCase {
         criteria.detectBurstsAndDuplicates = true
 
         state.runAIAutoCatalog(criteria: criteria)
-        let done = await waitUntil(timeout: 15.0) { !state.isOrganizingAI && state.aiSummary.analyzed == 2 }
+        // The first model load alone takes 12 s when other test processes load models too
+        let done = await waitUntil(timeout: 60.0) { !state.isOrganizingAI && state.aiSummary.analyzed == 2 }
         XCTAssertTrue(done, "Expected AI auto-cataloging to tag both photos")
         XCTAssertFalse(state.aiCategories.isEmpty)
         XCTAssertTrue(state.albums.contains(where: { $0.name.hasPrefix("AI · ") }), "Expected auto-created AI album")
@@ -1530,5 +1695,1012 @@ final class PhotoCatSystemTests: XCTestCase {
         state.clearAITags(for: Set(state.photos.map(\.id)))
         let cleared = await waitUntil(timeout: 3.0) { state.aiSummary.analyzed == 0 }
         XCTAssertTrue(cleared)
+    }
+
+    // MARK: - 20. AI Magic Batch Auto-Enhance, Keep/Remove Culling & Full Revert
+
+    @MainActor
+    func testAIMagicBatchEnhanceCullAndRevert() async throws {
+        let (state, cat, _, _) = makeIsolatedAppState(subpath: "ai_magic")
+        let sharpURL = tempDir.appendingPathComponent("magic_sharp.jpg")
+        let flatURL = tempDir.appendingPathComponent("magic_flat.jpg")
+        try writeSyntheticImage(to: sharpURL, width: 320, height: 240, brightness: 0.50, gradient: true)
+        try writeSyntheticImage(to: flatURL, width: 320, height: 240, brightness: 0.03, gradient: false)
+        _ = await importURLs([sharpURL, flatURL], into: cat)
+        await state.refreshCatalog()
+        XCTAssertEqual(state.photos.count, 2)
+
+        var opts = AIMagicOptions()
+        opts.scope = .all
+        opts.enhancePhotos = true
+        opts.overwriteExistingEdits = true
+        opts.recommendCull = true
+        opts.autoApplyFlagsAndRatings = true
+        opts.deepAestheticCandidateRanking = false
+
+        state.runAIMagicBatch(options: opts)
+        let done = await waitUntil(timeout: 25.0) { !state.isRunningAIMagic && state.lastAIMagicReport != nil }
+        XCTAssertTrue(done, "Expected AI Magic batch to complete")
+
+        let report = try XCTUnwrap(state.lastAIMagicReport)
+        XCTAssertEqual(report.results.count, 2)
+        XCTAssertEqual(report.enhancedCount, 2)
+
+        // Flat extremely dark frame must be flagged for removal
+        let flatRes = try XCTUnwrap(report.results.first(where: { $0.filename == "magic_flat.jpg" }))
+        XCTAssertEqual(flatRes.verdict, .remove)
+        XCTAssertEqual(flatRes.suggestedFlag, Int(PC_FLAG_REJECTED))
+
+        // Persistence check
+        await state.refreshCatalog()
+        let persistedFlat = try XCTUnwrap(state.photos.first(where: { $0.filename == "magic_flat.jpg" }))
+        XCTAssertEqual(persistedFlat.flag, Int(PC_FLAG_REJECTED))
+        XCTAssertTrue(persistedFlat.isEdited)
+
+        // Revert All rolls back flags, ratings, and edits
+        state.revertLastAIMagic()
+        let reverted = await waitUntil(timeout: 5.0) { state.lastAIMagicReport == nil }
+        XCTAssertTrue(reverted)
+        await state.refreshCatalog()
+        let rolledBackFlat = try XCTUnwrap(state.photos.first(where: { $0.filename == "magic_flat.jpg" }))
+        XCTAssertEqual(rolledBackFlat.flag, 0)
+        XCTAssertEqual(rolledBackFlat.rating, 0)
+    }
+
+    // MARK: - 19. Unified Workspace Sidebar Auto-Hide & Esc Return
+
+    @MainActor
+    func testUnifiedWorkspaceSidebarAutoHideAndEscReturn() async throws {
+        let (state, cat, _, _) = makeIsolatedAppState(subpath: "unified_workspace")
+        let imgURL = tempDir.appendingPathComponent("unified_test.jpg")
+        try writeSyntheticImage(to: imgURL, width: 256, height: 192, brightness: 0.5, gradient: true)
+        _ = await importURLs([imgURL], into: cat)
+        await state.refreshCatalog()
+        let photo = try XCTUnwrap(state.photos.first)
+
+        XCTAssertEqual(state.mode, .catalog)
+        XCTAssertTrue(state.showSidebar)
+
+        // Opening a photo smoothly hides the left sidebar
+        state.selectPhoto(photo, openIn: .edit)
+        XCTAssertEqual(state.mode, .edit)
+        XCTAssertFalse(state.showSidebar)
+
+        // Pressing Esc returns to grid and restores previous sidebar visibility
+        XCTAssertTrue(state.handleEscapeKey())
+        XCTAssertEqual(state.mode, .catalog)
+        XCTAssertTrue(state.showSidebar)
+
+        // Selecting a sidebar library view from photo mode switches back to grid
+        state.selectPhoto(photo, openIn: .edit)
+        XCTAssertEqual(state.mode, .edit)
+        state.selectView(.all)
+        XCTAssertEqual(state.mode, .catalog)
+        XCTAssertTrue(state.showSidebar)
+    }
+
+    // MARK: - Data safety
+
+    @MainActor
+    private func importedState(_ name: String, count: Int) async throws -> (AppState, CatalogBridge, [URL]) {
+        let (state, cat, _, _) = makeIsolatedAppState(subpath: name)
+        var urls: [URL] = []
+        for i in 0..<count {
+            let u = tempDir.appendingPathComponent("\(name)_\(i).jpg")
+            try writeSyntheticImage(to: u, width: 320, height: 240, brightness: 0.3 + 0.1 * Float(i), gradient: true)
+            urls.append(u)
+        }
+        _ = await importURLs(urls, into: cat)
+        await state.refreshCatalog()
+        XCTAssertEqual(state.photos.count, count)
+        return (state, cat, urls)
+    }
+
+    @MainActor
+    func testExportNeverOverwritesFiles() async throws {
+        let (state, _, _) = try await importedState("overwrite", count: 1)
+        let photo = try XCTUnwrap(state.photos.first)
+        let original = try Data(contentsOf: URL(fileURLWithPath: photo.path))
+        var s = ExportSettings()
+        s.suffix = ""
+        s.destinationFolder = tempDir
+        s.openInFinder = false
+        for _ in 0..<2 {
+            state.performExport(settings: s, scope: .active)
+            let done = await waitUntil(timeout: 10) { !state.isExporting }
+            XCTAssertTrue(done)
+        }
+        XCTAssertEqual(try Data(contentsOf: URL(fileURLWithPath: photo.path)), original)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("overwrite_0-2.jpg").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tempDir.appendingPathComponent("overwrite_0-3.jpg").path))
+    }
+
+    @MainActor
+    func testEditStaysWithItsPhotoWhenFilterHidesIt() async throws {
+        let (state, cat, _) = try await importedState("filter", count: 2)
+        let a = state.photos[0], b = state.photos[1]
+        state.selectPhoto(a, openIn: .edit)
+        let loaded = await waitUntil(timeout: 10) { !state.isLoadingPhoto && state.renderedImage != nil }
+        XCTAssertTrue(loaded)
+        state.updateParams({ $0.exposure = 1.25 }, commit: true)
+        state.searchText = b.filename
+        await state.refreshCatalog()
+        XCTAssertEqual(state.activePhotoID, b.id)
+        let switched = await waitUntil(timeout: 10) { !state.isLoadingPhoto && state.editParams.exposure == 0 }
+        XCTAssertTrue(switched, "The new active photo must show its own edits")
+        state.updateParams({ $0.contrast = 10 }, commit: true)
+        state.flushPendingEdits()
+        let (pa, _, _) = await cat.loadEdits(photoID: a.id)
+        let (pb, _, _) = await cat.loadEdits(photoID: b.id)
+        XCTAssertEqual(pa.exposure, 1.25, accuracy: 0.001)
+        XCTAssertEqual(pb.exposure, 0, accuracy: 0.001)
+        XCTAssertEqual(pb.contrast, 10, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testLastEditIsWrittenOnQuit() async throws {
+        let (state, cat, _) = try await importedState("quit", count: 1)
+        let p = state.photos[0]
+        state.selectPhoto(p, openIn: .edit)
+        _ = await waitUntil(timeout: 10) { !state.isLoadingPhoto && state.renderedImage != nil }
+        state.updateParams({ $0.exposure = 0.75 }, commit: false)
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+        let (saved, _, _) = await cat.loadEdits(photoID: p.id)
+        XCTAssertEqual(saved.exposure, 0.75, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testBatchPresetKeepsCrops() async throws {
+        let (state, cat, _) = try await importedState("batch", count: 3)
+        await state.refreshPresets()
+        let preset = try XCTUnwrap(state.presets.first)
+        for (i, ph) in state.photos.enumerated() {
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_CROP)
+            p.crop_x = 0.1; p.crop_w = 0.5 + 0.1 * Float(i); p.rotate_steps = 1
+            cat.saveEdits(photoID: ph.id, params: p, presetID: 0, presetAmount: 1)
+        }
+        state.selectPhoto(state.photos[0], openIn: .edit)
+        _ = await waitUntil(timeout: 10) { !state.isLoadingPhoto && state.editParams.rotate_steps == 1 }
+        state.applyPresetToPhotos(preset, photoIDs: Set(state.photos.map(\.id)))
+        let ids = state.photos.map(\.id)
+        let done = await waitUntil(timeout: 5) { state.photos.allSatisfy { $0.activePresetID == preset.id } }
+        XCTAssertTrue(done)
+        for (i, id) in ids.enumerated() {
+            let (p, pid, _) = await cat.loadEdits(photoID: id)
+            XCTAssertEqual(pid, preset.id)
+            XCTAssertEqual(p.crop_w, 0.5 + 0.1 * Float(i), accuracy: 0.001)
+            XCTAssertEqual(p.rotate_steps, 1)
+            XCTAssertNotEqual(p.enabled_tools & UInt32(PC_TOOL_CROP), 0)
+        }
+    }
+
+    @MainActor
+    func testSecondImportWaitsForTheFirst() async throws {
+        let (state, _, _, _) = makeIsolatedAppState(subpath: "queue")
+        var dirs: [URL] = []
+        for d in 0..<2 {
+            let dir = tempDir.appendingPathComponent("queue_src\(d)")
+            for i in 0..<12 { try writeSyntheticImage(to: dir.appendingPathComponent("q\(d)_\(i).jpg"), gradient: true) }
+            dirs.append(dir)
+        }
+        state.enqueueImport(urls: [dirs[0]])
+        state.enqueueImport(urls: [dirs[1]])
+        let done = await waitUntil(timeout: 20) { !state.isImporting }
+        XCTAssertTrue(done)
+        XCTAssertEqual(state.photos.count, 24)
+    }
+
+    @MainActor
+    func testPresetFileImportKeepsItsOwnSettings() async throws {
+        let (state, _, _) = try await importedState("pcpreset", count: 1)
+        var rec = pc_preset_record_t()
+        writeCString("From File", to: &rec.name)
+        writeCString("Custom", to: &rec.category)
+        rec.params = .makeDefault()
+        rec.params.contrast = 33
+        let url = tempDir.appendingPathComponent("x.pcpreset")
+        XCTAssertEqual(url.path.withCString { pc_preset_export_file(&rec, $0) }, PC_OK)
+        state.updateParams({ $0.contrast = -20 }, commit: true)
+        await state.importPreset(from: url)
+        let preset = try XCTUnwrap(state.presets.first { $0.name == "From File" })
+        XCTAssertEqual(preset.params.contrast, 33, accuracy: 0.001)
+        XCTAssertEqual(state.editParams.contrast, -20, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testAIMagicDefaultsAreSafeAndRevertSurvivesRestart() async throws {
+        let d = AIMagicOptions()
+        XCTAssertFalse(d.overwriteExistingEdits)
+        XCTAssertFalse(d.autoApplyFlagsAndRatings)
+
+        let (state, cat, _) = try await importedState("magic_undo", count: 2)
+        let mine = state.photos[0].id, other = state.photos[1].id
+        var p = pc_edit_params_t.makeDefault()
+        p.exposure = 0.4
+        cat.saveEdits(photoID: mine, params: p, presetID: 7, presetAmount: 0.6)
+        await state.refreshCatalog()
+        var o = AIMagicOptions()
+        o.overwriteExistingEdits = true
+        o.autoApplyFlagsAndRatings = true
+        state.runAIMagicBatch(options: o)
+        let ran = await waitUntil(timeout: 25) { !state.isRunningAIMagic && state.lastAIMagicReport != nil }
+        XCTAssertTrue(ran)
+
+        let again = AppState(catalog: CatalogBridge(dbURL: cat.dbURL, thumbDirURL: cat.thumbDirURL), autoBootstrap: false)
+        XCTAssertEqual(again.aiMagicUndo?.entries.count, 2)
+        // A later manual edit must survive the revert
+        var manual = pc_edit_params_t.makeDefault()
+        manual.exposure = -1
+        again.catalog.saveEdits(photoID: other, params: manual, presetID: 0, presetAmount: 1)
+        again.revertLastAIMagic()
+        let reverted = await waitUntil(timeout: 5) { again.aiMagicUndo == nil }
+        XCTAssertTrue(reverted)
+        let (a, pid, amt) = await again.catalog.loadEdits(photoID: mine)
+        XCTAssertEqual(a.exposure, 0.4, accuracy: 0.001)
+        XCTAssertEqual(pid, 7)
+        XCTAssertEqual(amt, 0.6, accuracy: 0.001)
+        let (b, _, _) = await again.catalog.loadEdits(photoID: other)
+        XCTAssertEqual(b.exposure, -1, accuracy: 0.001)
+    }
+
+    func testSharpnessSeparatesFocusFromBlur() throws {
+        // A crisp subject on a smooth background, and the same frame out of focus
+        func frame(soft: Bool) throws -> ManagedImage {
+            let url = tempDir.appendingPathComponent("focus_\(soft).png")
+            var ptr: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(pc_image_create(1400, 934, &ptr), PC_OK)
+            let img = ptr!
+            defer { pc_image_free(img) }
+            for y in 0..<934 {
+                for x in 0..<1400 {
+                    var v: Float = 0.6 + 0.1 * Float(x) / 1400
+                    if (500..<900).contains(x), (300..<700).contains(y) {
+                        let s = sin(Float(x) * 0.35) * sin(Float(y) * 0.35)
+                        let fade = sin(Float(x - 500) / 400 * .pi) * sin(Float(y - 300) / 400 * .pi)
+                        v = soft ? v + fade * 0.3 * sin(Float(x) * 0.05) * sin(Float(y) * 0.05) : (s > 0 ? 0.8 : 0.2)
+                    }
+                    let i = (y * 1400 + x) * 4
+                    for k in 0..<3 { img.pointee.pixels[i + k] = v }
+                    img.pointee.pixels[i + 3] = 1
+                }
+            }
+            var o = pc_export_options_t(format: Int32(PC_EXPORT_PNG), quality: 90, bit_depth: 8, resize_mode: 0, resize_value: 0, color_space: 0)
+            XCTAssertEqual(pc_image_export(img, url.path, &o), PC_OK)
+            return try XCTUnwrap(ManagedImage.load(path: url.path, maxDim: 0, halfSizeRaw: false))
+        }
+        XCTAssertGreaterThan(AICatalogEngine.sharpness(of: try frame(soft: false), faceBBoxBottomLeft: nil), 0.6)
+        XCTAssertLessThan(AICatalogEngine.sharpness(of: try frame(soft: true), faceBBoxBottomLeft: nil), 0.2)
+    }
+
+    // MARK: - Catalog behaviour
+
+    @MainActor
+    func testRecentShowsNewestImportsInAnySort() async throws {
+        let (state, cat, _, thumbs) = makeIsolatedAppState(subpath: "recent")
+        let src = tempDir.appendingPathComponent("r.jpg")
+        try writeSyntheticImage(to: src)
+        let prepared = try XCTUnwrap(CatalogBridge.prepareImport(path: src.path, thumbDir: thumbs.path))
+        for i in 0..<50 {
+            _ = await cat.upsertPrepared(path: "/x/\(String(format: "%02d", i)).jpg", exif: prepared.0, thumbPath: prepared.1)
+        }
+        state.activeView = .recent
+        state.sortField = .name
+        state.sortDesc = false
+        await state.refreshCatalog()
+        XCTAssertEqual(state.photos.map(\.filename), (10..<50).map { String(format: "%02d.jpg", $0) })
+    }
+
+    @MainActor
+    func testCatalogDefaultsToDateTakenWithDeterministicBurstOrder() async throws {
+        let (state, cat, _, thumbs) = makeIsolatedAppState(subpath: "date_sort")
+        XCTAssertEqual(state.sortField, .dateTaken)
+        XCTAssertTrue(state.sortDesc)
+
+        let src = tempDir.appendingPathComponent("d.jpg")
+        try writeSyntheticImage(to: src)
+        let prepared = try XCTUnwrap(CatalogBridge.prepareImport(path: src.path, thumbDir: thumbs.path))
+
+        let rows: [(String, String)] = [
+            ("U_000.jpg", ""),
+            ("B_002.jpg", "2026-12-22 08:52:16"),
+            ("A_001.jpg", "2026-12-22 08:52:16"),
+            ("C_003.jpg", "2026-12-24 14:00:00")
+        ]
+        for (name, dateTaken) in rows {
+            var ex = prepared.0
+            writeCString(dateTaken, to: &ex.date_taken)
+            _ = await cat.upsertPrepared(path: "/x/\(name)", exif: ex, thumbPath: prepared.1)
+        }
+
+        await state.refreshCatalog()
+        XCTAssertEqual(state.photos.map(\.filename), ["C_003.jpg", "B_002.jpg", "A_001.jpg", "U_000.jpg"])
+
+        state.sortDesc = false
+        await state.refreshCatalog()
+        XCTAssertEqual(state.photos.map(\.filename), ["A_001.jpg", "B_002.jpg", "C_003.jpg", "U_000.jpg"])
+    }
+
+    @MainActor
+    func testCmdCopyPasteStyleAndMultiSelectEffectApplication() async throws {
+        let (state, cat, _) = try await importedState("cmd_style_sync", count: 3)
+        await state.refreshPresets()
+        let preset = try XCTUnwrap(state.presets.first)
+        let p0 = state.photos[0]
+        let p1 = state.photos[1]
+        let p2 = state.photos[2]
+
+        // Distinct per-photo crops must stay untouched by style copy/paste & multi-select edits
+        var crop0 = pc_edit_params_t.makeDefault(); crop0.crop_x = 0.05; crop0.crop_w = 0.85
+        var crop1 = pc_edit_params_t.makeDefault(); crop1.crop_x = 0.12; crop1.crop_w = 0.72
+        var crop2 = pc_edit_params_t.makeDefault(); crop2.crop_x = 0.20; crop2.crop_w = 0.65
+        cat.saveEdits(photoID: p0.id, params: crop0, presetID: 0, presetAmount: 1.0)
+        cat.saveEdits(photoID: p1.id, params: crop1, presetID: 0, presetAmount: 1.0)
+        cat.saveEdits(photoID: p2.id, params: crop2, presetID: 0, presetAmount: 1.0)
+
+        state.selectPhoto(p0, openIn: .edit)
+        let loadedP0 = await waitUntil(timeout: 5.0) { state.activePhotoID == p0.id }
+        XCTAssertTrue(loadedP0)
+        state.updateParams({
+            $0.exposure = 1.25
+            $0.contrast = 22
+        }, commit: true)
+        state.activePresetID = preset.id
+        state.presetAmount = 0.8
+
+        // 1. Text field focus guard: selected text uses NSTextView copy, editable field uses paste
+        let selectedTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        selectedTV.string = "hello"
+        selectedTV.setSelectedRange(NSRange(location: 0, length: 5))
+        selectedTV.isEditable = true
+        XCTAssertTrue(state.handleCopyShortcut(firstResponder: selectedTV))
+        XCTAssertNil(state.clipboardParams)
+
+        // 2. ⌘C copies active style + preset metadata when no text is selected
+        XCTAssertTrue(state.handleCopyShortcut(firstResponder: nil))
+        XCTAssertEqual(state.clipboardParams?.exposure ?? 0, 1.25, accuracy: 0.001)
+
+        let editableTV = NSTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        editableTV.isEditable = true
+        state.selectedPhotoIDs = [p0.id, p1.id, p2.id]
+        XCTAssertTrue(state.handlePasteShortcut(firstResponder: editableTV))
+        let (_, _, _) = await cat.loadEdits(photoID: p1.id)
+        let unchangedP1 = await cat.loadEdits(photoID: p1.id).0
+        XCTAssertEqual(unchangedP1.exposure, 0, accuracy: 0.001)
+
+        func waitUntilAsync(timeout: TimeInterval = 5.0, _ cond: () async -> Bool) async -> Bool {
+            let deadline = Date().addingTimeInterval(timeout)
+            while Date() < deadline {
+                if await cond() { return true }
+                try? await Task.sleep(nanoseconds: 25_000_000)
+            }
+            return await cond()
+        }
+
+        // 3. ⌘V pastes style to all 3 selected photos while preserving each photo's crop
+        XCTAssertTrue(state.handlePasteShortcut(firstResponder: nil))
+        let pastedAll = await waitUntilAsync {
+            let e1 = await cat.loadEdits(photoID: p1.id)
+            let e2 = await cat.loadEdits(photoID: p2.id)
+            return abs(e1.0.exposure - 1.25) < 0.01 && abs(e2.0.exposure - 1.25) < 0.01
+                && e1.1 == preset.id && e2.1 == preset.id
+        }
+        XCTAssertTrue(pastedAll)
+        let afterPaste1 = await cat.loadEdits(photoID: p1.id).0
+        let afterPaste2 = await cat.loadEdits(photoID: p2.id).0
+        XCTAssertEqual(afterPaste1.crop_x, 0.12, accuracy: 0.001)
+        XCTAssertEqual(afterPaste2.crop_w, 0.65, accuracy: 0.001)
+
+        // 4. Opening an already-selected photo in Edit preserves multi-selection
+        state.selectedPhotoIDs = [p0.id, p1.id, p2.id]
+        state.selectPhoto(p0, openIn: .edit)
+        XCTAssertEqual(state.selectedPhotoIDs, Set([p0.id, p1.id, p2.id]))
+
+        // 5. Applying a preset applies it to all 3 selected photos
+        let preset2 = state.presets.count > 1 ? state.presets[1] : preset
+        state.applyPreset(preset2, amount: 1.0)
+        let presetAll = await waitUntilAsync {
+            let e1 = await cat.loadEdits(photoID: p1.id)
+            let e2 = await cat.loadEdits(photoID: p2.id)
+            return e1.1 == preset2.id && e2.1 == preset2.id && abs(e1.2 - 1.0) < 0.01
+        }
+        XCTAssertTrue(presetAll)
+
+        // 6. Committing a slider edit propagates only changed groups while preserving crops
+        state.updateParams({ $0.temperature = 28 }, commit: true)
+        let sliderAll = await waitUntilAsync {
+            let e1 = await cat.loadEdits(photoID: p1.id).0
+            let e2 = await cat.loadEdits(photoID: p2.id).0
+            return abs(e1.temperature - 28) < 0.1 && abs(e2.temperature - 28) < 0.1
+        }
+        XCTAssertTrue(sliderAll)
+        let final1 = await cat.loadEdits(photoID: p1.id).0
+        let final2 = await cat.loadEdits(photoID: p2.id).0
+        XCTAssertEqual(final1.crop_x, 0.12, accuracy: 0.001)
+        XCTAssertEqual(final2.crop_w, 0.65, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testUnopenableCatalogIsReported() throws {
+        let blocker = tempDir.appendingPathComponent("not_a_folder")
+        try Data().write(to: blocker)
+        let cat = CatalogBridge(dbURL: blocker.appendingPathComponent("c.sqlite3"), thumbDirURL: tempDir.appendingPathComponent("t"))
+        XCTAssertFalse(cat.isOpen)
+        XCTAssertNotNil(AppState(catalog: cat, autoBootstrap: false).catalogError)
+    }
+
+    @MainActor
+    func testThumbnailsFollowEditsAndSourceChanges() async throws {
+        let (state, cat, urls) = try await importedState("thumbs", count: 1)
+        let photo = state.photos[0]
+        func brightness(_ path: String) -> Float {
+            ManagedImage.load(path: path, maxDim: 0, halfSizeRaw: false)?.analyzeScene().meanLuma ?? -1
+        }
+        let base = brightness(photo.thumbPath)
+        var p = pc_edit_params_t.makeDefault()
+        p.exposure = 1.5
+        cat.saveEdits(photoID: photo.id, params: p, presetID: 0, presetAmount: 1)
+        await state.refreshCatalog()
+        let edited = try XCTUnwrap(state.photos[0].editedThumbPath)
+        let made = await waitUntil(timeout: 10) { FileManager.default.fileExists(atPath: edited) }
+        XCTAssertTrue(made)
+        XCTAssertGreaterThan(brightness(edited), base + 0.05)
+        XCTAssertEqual(brightness(photo.thumbPath), base, accuracy: 0.001)
+
+        // Resetting the edits goes back to the original thumbnail
+        await cat.clearEdits(photoIDs: [photo.id])
+        await state.refreshCatalog()
+        XCTAssertNil(state.photos[0].editedThumbPath)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: edited))
+
+        // Re-importing a changed file renews the thumbnail
+        try writeSyntheticImage(to: urls[0], width: 320, height: 240, brightness: 0.95)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(60)], ofItemAtPath: urls[0].path)
+        _ = await importURLs(urls, into: cat)
+        XCTAssertGreaterThan(brightness(photo.thumbPath), base + 0.1)
+    }
+
+    @MainActor
+    func testUnifiedKeyboardShortcutsLayoutAndCommandHold() async throws {
+        let (state, _, _) = try await importedState("shortcuts", count: 3)
+        XCTAssertEqual(state.photos.count, 3)
+
+        let p0 = state.photos[0]
+        let p1 = state.photos[1]
+        state.selectPhoto(p0)
+        state.mode = .edit
+        state.autoAdvanceCulling = false
+
+        // Bare shortcuts with Russian Cyrillic characters
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x07, modifiers: [], characters: "ч", firstResponder: nil)) // X = Reject
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.flag, -1)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x23, modifiers: [], characters: "з", firstResponder: nil)) // P = Pick
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.flag, 1)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x20, modifiers: [], characters: "г", firstResponder: nil)) // U = Clear Flag
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.flag, 0)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x03, modifiers: [], characters: "а", firstResponder: nil)) // F = Favorite
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.isFavorite, true)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x15, modifiers: [], characters: "4", firstResponder: nil)) // 4 stars
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.rating, 4)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x57, modifiers: [], characters: "5", firstResponder: nil)) // Numpad 5 stars
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.rating, 5)
+
+        let initialCompare = state.isCompareMode
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x08, modifiers: [], characters: "с", firstResponder: nil)) // C = Compare
+        XCTAssertNotEqual(state.isCompareMode, initialCompare)
+        state.isCompareMode = false
+
+        let initialClipping = state.showClippingOverlay
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x26, modifiers: [], characters: "о", firstResponder: nil)) // J = Clipping
+        XCTAssertNotEqual(state.showClippingOverlay, initialClipping)
+
+        let initialSplit = state.showBeforeAfterSplit
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x2A, modifiers: [], characters: "\\", firstResponder: nil)) // \ = Split
+        XCTAssertNotEqual(state.showBeforeAfterSplit, initialSplit)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x00, modifiers: [.shift], characters: "Ф", firstResponder: nil)) // ⇧A = Auto-Advance
+        XCTAssertTrue(state.autoAdvanceCulling)
+        state.autoAdvanceCulling = false
+
+        let initialFocusMask = state.showFocusMask
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x03, modifiers: [.option], characters: "ƒ", firstResponder: nil)) // ⌥F = Focus Mask
+        XCTAssertNotEqual(state.showFocusMask, initialFocusMask)
+
+        let initialWB = state.isPickingWB
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x0D, modifiers: [.option], characters: "∑", firstResponder: nil)) // ⌥W = WB Eyedropper
+        XCTAssertNotEqual(state.isPickingWB, initialWB)
+        state.isPickingWB = false
+
+        // Navigation, Esc to grid, Return / Numpad Enter to Edit
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x7C, modifiers: [], characters: nil, firstResponder: nil)) // Right arrow
+        XCTAssertEqual(state.activePhotoID, p1.id)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x7B, modifiers: [], characters: nil, firstResponder: nil)) // Left arrow
+        XCTAssertEqual(state.activePhotoID, p0.id)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x35, modifiers: [], characters: nil, firstResponder: nil)) // Esc -> catalog
+        XCTAssertEqual(state.mode, .catalog)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x24, modifiers: [], characters: "\r", firstResponder: nil)) // Return -> edit
+        XCTAssertEqual(state.mode, .edit)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x35, modifiers: [], characters: nil, firstResponder: nil)) // Esc -> catalog
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x4C, modifiers: [], characters: "\r", firstResponder: nil)) // Numpad Enter -> edit
+        XCTAssertEqual(state.mode, .edit)
+
+        // Command-held fallbacks for displayed bare badges (including Cyrillic chars)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x07, modifiers: [.command], characters: "ч", firstResponder: nil)) // ⌘X = Reject
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.flag, -1)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x23, modifiers: [.command], characters: "з", firstResponder: nil)) // ⌘P = Pick
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.flag, 1)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x20, modifiers: [.command], characters: "г", firstResponder: nil)) // ⌘U = Clear Flag
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.flag, 0)
+
+        let clipBeforeCmdJ = state.showClippingOverlay
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x26, modifiers: [.command], characters: "о", firstResponder: nil)) // ⌘J
+        XCTAssertNotEqual(state.showClippingOverlay, clipBeforeCmdJ)
+
+        let splitBeforeCmdSlash = state.showBeforeAfterSplit
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x2A, modifiers: [.command], characters: "\\", firstResponder: nil)) // ⌘\
+        XCTAssertNotEqual(state.showBeforeAfterSplit, splitBeforeCmdSlash)
+
+        state.mode = .catalog
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x24, modifiers: [.command], characters: "\r", firstResponder: nil)) // ⌘↩
+        XCTAssertEqual(state.mode, .edit)
+
+        // Command / Shift+Command / Option+Command with Cyrillic chars
+        state.updateParams({ $0.exposure = 1.1 }, commit: true)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x08, modifiers: [.command], characters: "с", firstResponder: nil)) // ⌘C
+        XCTAssertEqual(state.clipboardParams?.exposure ?? 0, 1.1, accuracy: 0.001)
+
+        state.updateParams({ $0.exposure = 0.0 }, commit: true)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x09, modifiers: [.command], characters: "м", firstResponder: nil)) // ⌘V
+        XCTAssertEqual(state.editParams.exposure, 1.1, accuracy: 0.001)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x0F, modifiers: [.command, .shift], characters: "К", firstResponder: nil)) // ⇧⌘R
+        XCTAssertEqual(state.editParams.exposure, 0.0, accuracy: 0.001)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x0E, modifiers: [.command], characters: "у", firstResponder: nil)) // ⌘E
+        XCTAssertTrue(state.showExportSheet)
+        state.showExportSheet = false
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x03, modifiers: [.command], characters: "а", firstResponder: nil)) // ⌘F
+        XCTAssertEqual(state.mode, .catalog)
+        XCTAssertTrue(state.showFilterPopover)
+        state.showFilterPopover = false
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x13, modifiers: [.command], characters: "2", firstResponder: nil)) // ⌘2
+        XCTAssertEqual(state.mode, .edit)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x12, modifiers: [.command], characters: "1", firstResponder: nil)) // ⌘1
+        XCTAssertEqual(state.mode, .catalog)
+
+        let baseZoom = state.zoomScale
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x18, modifiers: [.command], characters: "=", firstResponder: nil)) // ⌘=
+        XCTAssertGreaterThan(state.zoomScale, baseZoom)
+        let zoomedOnce = state.zoomScale
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x18, modifiers: [.command, .shift], characters: "+", firstResponder: nil)) // ⇧⌘=
+        XCTAssertGreaterThan(state.zoomScale, zoomedOnce)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x1B, modifiers: [.command], characters: "-", firstResponder: nil)) // ⌘-
+        XCTAssertEqual(state.zoomScale, zoomedOnce, accuracy: 0.01)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x1D, modifiers: [.command], characters: "0", firstResponder: nil)) // ⌘0
+        XCTAssertEqual(state.zoomScale, 1.0, accuracy: 0.01)
+
+        let sidebarBefore = state.showSidebar
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x01, modifiers: [.command, .option], characters: "ы", firstResponder: nil)) // ⌥⌘S
+        XCTAssertNotEqual(state.showSidebar, sidebarBefore)
+
+        let inspectorBefore = state.showInspector
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x22, modifiers: [.command, .option], characters: "ш", firstResponder: nil)) // ⌥⌘I
+        XCTAssertNotEqual(state.showInspector, inspectorBefore)
+
+        let filmstripBefore = state.showFilmstrip
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x03, modifiers: [.command, .shift], characters: "А", firstResponder: nil)) // ⇧⌘F
+        XCTAssertNotEqual(state.showFilmstrip, filmstripBefore)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x2E, modifiers: [.command, .shift], characters: "Ь", firstResponder: nil)) // ⇧⌘M
+        XCTAssertTrue(state.showAIMagicSheet)
+        // Modal overlay blocks shortcuts
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x07, modifiers: [], characters: "x", firstResponder: nil))
+        state.showAIMagicSheet = false
+
+        // ⌘A selects all, X rejects all 3, 4 rates all 3, ⌘D deselects all
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x00, modifiers: [.command], characters: "ф", firstResponder: nil)) // ⌘A
+        XCTAssertEqual(state.selectedPhotoIDs.count, 3)
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x07, modifiers: [], characters: "ч", firstResponder: nil)) // X rejects all
+        XCTAssertTrue(state.photos.allSatisfy { $0.flag == -1 })
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x15, modifiers: [], characters: "4", firstResponder: nil)) // 4 rates all
+        XCTAssertTrue(state.photos.allSatisfy { $0.rating == 4 })
+
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x02, modifiers: [.command], characters: "в", firstResponder: nil)) // ⌘D
+        XCTAssertTrue(state.selectedPhotoIDs.isEmpty)
+
+        // Text-field safety: editable visible NSTextView blocks bare and text-editing shortcuts
+        let tv = NSTextView(frame: NSRect(x: 0, y: 0, width: 120, height: 24))
+        tv.isEditable = true
+        tv.string = "hello"
+        tv.setSelectedRange(NSRange(location: 0, length: 5))
+
+        state.selectPhoto(p0)
+        state.setFlag(0, for: [p0.id])
+        state.setRating(0, for: [p0.id])
+        state.mode = .catalog
+        state.clipboardParams = pc_edit_params_t.makeDefault()
+
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x07, modifiers: [], characters: "x", firstResponder: tv))
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x23, modifiers: [], characters: "p", firstResponder: tv))
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x15, modifiers: [], characters: "4", firstResponder: tv))
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x7B, modifiers: [], characters: nil, firstResponder: tv))
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x24, modifiers: [], characters: "\r", firstResponder: tv))
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x09, modifiers: [.command], characters: "v", firstResponder: tv))
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x06, modifiers: [.command], characters: "z", firstResponder: tv))
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x07, modifiers: [.command], characters: "x", firstResponder: tv))
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.flag, 0)
+        XCTAssertEqual(state.photos.first(where: { $0.id == p0.id })?.rating, 0)
+        XCTAssertEqual(state.mode, .catalog)
+    }
+
+    func testNativeCVLMInvalidPathAndEndToEnd() async throws {
+        var errBuf = [CChar](repeating: 0, count: 512)
+        let badSt = "/nonexistent/model.gguf".withCString { mp in
+            "/nonexistent/mmproj.gguf".withCString { pp in
+                pc_vlm_init(mp, pp, &errBuf, errBuf.count)
+            }
+        }
+        XCTAssertNotEqual(badSt, PC_OK)
+        XCTAssertFalse(String(cString: errBuf).isEmpty)
+
+        guard VLMRetouchWorker.areModelsPresent else {
+            throw XCTSkip("Qwen3.5-4B GGUF models not present in Application Support")
+        }
+
+        let imgURL = tempDir.appendingPathComponent("vlm_test.jpg")
+        try writeSyntheticImage(to: imgURL, width: 320, height: 240, brightness: 0.35)
+        let img = try XCTUnwrap(ManagedImage.load(path: imgURL.path, maxDim: 512, halfSizeRaw: false))
+
+        let telemetry = VLMPhotoTelemetry(
+            mean_luma: 0.35, dynamic_range: 0.4, warmth: -0.05, saturation: 0.25,
+            shadow_clip_pct: 1.5, highlight_clip_pct: 0.0,
+            is_portrait: false, blemish_count: 0,
+            eye_dimness: 0, undereye_darkness: 0, skin_unevenness: 0, face_underexposure: 0,
+            iso: 400, aperture: 4.0, focal_mm: 50.0, is_raw: false
+        )
+
+        let plan = try await VLMRetouchWorker.shared.analyze(
+            image: img,
+            userPrompt: "Natural crisp edit",
+            telemetry: telemetry
+        ) { _ in }
+        defer { VLMRetouchWorker.shared.shutdown() }
+
+        XCTAssertFalse(plan.scene.isEmpty)
+        XCTAssertFalse(plan.diagnosis.isEmpty)
+        XCTAssertFalse(plan.plan.isEmpty)
+        XCTAssertTrue(
+            ["none", "rsfnet_ppr10k_a", "rsfnet_ppr10k_b", "rsfnet_ppr10k_c",
+             "rsfnet_fivek", "seplut_ppr10k_a", "seplut_fivek", "adaint_ppr10k_a", "adaint_fivek"]
+                .contains(plan.base_model.lowercased())
+        )
+        XCTAssertGreaterThan(plan.inference_ms ?? 0, 0)
+        print("[NativeCVLM] scene='\(plan.scene)' base=\(plan.base_model) infer=\(Int(plan.inference_ms ?? 0))ms")
+    }
+
+    // MARK: - 18. Lightroom / Luminar / Capture One Pro Tools Suite
+
+    @MainActor
+    func testCalibrationPointColorVectorscopeMasksAndSpeedEdit() async throws {
+        // Synthetic colored image: left red, right cyan
+        var imgPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(128, 96, &imgPtr), PC_OK)
+        let img = ManagedImage(try XCTUnwrap(imgPtr))
+        for y in 0..<96 {
+            for x in 0..<128 {
+                let idx = (y * 128 + x) * 4
+                if x < 64 {
+                    img.ptr.pointee.pixels[idx + 0] = 0.85
+                    img.ptr.pointee.pixels[idx + 1] = 0.22
+                    img.ptr.pointee.pixels[idx + 2] = 0.18
+                } else {
+                    img.ptr.pointee.pixels[idx + 0] = 0.16
+                    img.ptr.pointee.pixels[idx + 1] = 0.72
+                    img.ptr.pointee.pixels[idx + 2] = 0.84
+                }
+                img.ptr.pointee.pixels[idx + 3] = 1.0
+            }
+        }
+
+        // 1. Vectorscope produces non-zero chroma bins
+        let scope = img.computeVectorscope()
+        XCTAssertGreaterThan(scope.maxCount, 0)
+
+        // 2. Camera Calibration changes pixels and round-trips through JSON
+        var calParams = pc_edit_params_t.makeDefault()
+        calParams.cal_blue_hue = -60
+        calParams.cal_red_sat = 45
+        calParams.cal_shadow_tint = 20
+        XCTAssertTrue(calParams.isToolModified(UInt32(PC_TOOL_CALIBRATION)))
+        let calOut = try XCTUnwrap(img.process(params: calParams, applyCrop: false))
+        XCTAssertNotEqual(calOut.ptr.pointee.pixels[0], img.ptr.pointee.pixels[0])
+
+        var jsonC: UnsafeMutablePointer<CChar>?
+        XCTAssertEqual(pc_edit_params_to_json(&calParams, &jsonC), PC_OK)
+        let jsonStr = String(cString: try XCTUnwrap(jsonC))
+        pc_free_string(jsonC)
+        var parsed = pc_edit_params_t()
+        XCTAssertEqual(pc_edit_params_from_json(jsonStr, &parsed), PC_OK)
+        XCTAssertEqual(parsed.cal_blue_hue, -60, accuracy: 0.01)
+        XCTAssertEqual(parsed.cal_red_sat, 45, accuracy: 0.01)
+
+        // 3. Point Color shifts sampled red hue without shifting far cyan pixels much
+        let redHSL = try XCTUnwrap(img.sampleHSL(nx: 0.2, ny: 0.5))
+        var pcParams = pc_edit_params_t.makeDefault()
+        var slot = pc_point_color_t()
+        slot.enabled = 1
+        slot.src_h = redHSL.h
+        slot.src_s = redHSL.s
+        slot.src_l = redHSL.l
+        slot.range = 30
+        slot.shift_h = 80
+        pcParams.setPointColor(slot, at: 0)
+        XCTAssertTrue(pcParams.isToolModified(UInt32(PC_TOOL_POINT_COLOR)))
+        let pcOut = try XCTUnwrap(img.process(params: pcParams, applyCrop: false))
+        let shiftedG = pcOut.ptr.pointee.pixels[(48 * 128 + 20) * 4 + 1]
+        let origG = img.ptr.pointee.pixels[(48 * 128 + 20) * 4 + 1]
+        XCTAssertGreaterThan(abs(shiftedG - origG), 0.1)
+        let farR = pcOut.ptr.pointee.pixels[(48 * 128 + 105) * 4 + 0]
+        XCTAssertEqual(farR, 0.16, accuracy: 0.03)
+
+        // 4. Local Masks: Radial + Subtract + AI Subject alpha registry + red overlay + local exposure
+        var maskParams = pc_edit_params_t.makeDefault()
+        var m0 = pc_mask_layer_t()
+        m0.id = 9001; m0.enabled = 1; m0.type = Int32(PC_MASK_RADIAL)
+        m0.opacity = 100; m0.feather = 20; m0.x0 = 0.5; m0.y0 = 0.5; m0.rx = 0.45; m0.ry = 0.45
+        m0.exposure = 1.2
+        maskParams.addMaskLayer(m0)
+
+        var m1 = pc_mask_layer_t()
+        m1.id = 9002; m1.enabled = 1; m1.type = Int32(PC_MASK_LUMA_RANGE)
+        m1.combine_op = Int32(PC_MASK_OP_SUBTRACT)
+        m1.opacity = 100; m1.range_min = 0.0; m1.range_max = 0.2
+        maskParams.addMaskLayer(m1)
+
+        let maskOut = try XCTUnwrap(img.process(params: maskParams, applyCrop: false))
+        let centerLuma = maskOut.ptr.pointee.pixels[(48 * 128 + 64) * 4 + 1]
+        XCTAssertGreaterThan(centerLuma, img.ptr.pointee.pixels[(48 * 128 + 64) * 4 + 1] + 0.05)
+
+        var ovPtr: UnsafeMutablePointer<pc_rgba8_t>?
+        XCTAssertEqual(pc_mask_render_overlay(img.ptr, &maskParams, 0, &ovPtr), PC_OK)
+        XCTAssertNotNil(ovPtr)
+        if let ov = ovPtr {
+            XCTAssertEqual(ov.pointee.width, 128)
+            pc_rgba8_free(ov)
+        }
+
+        // AI Subject alpha registry
+        let alpha = [UInt8](repeating: 255, count: 16 * 16)
+        alpha.withUnsafeBufferPointer { pc_mask_set_ai_alpha(9003, $0.baseAddress, 16, 16) }
+        pc_mask_clear_ai_alphas()
+
+        // 5. Speed Edit delta updates exposure and commits undo
+        let (state, _, _) = try await importedState("speed_edit", count: 1)
+        state.selectPhoto(state.photos[0], openIn: .edit)
+        state.activeSpeedEdit = .exposure
+        let prevExp = state.editParams.exposure
+        state.applySpeedEditDelta(25)
+        XCTAssertGreaterThan(state.editParams.exposure, prevExp + 0.1)
+        state.activeSpeedEdit = nil
+        state.commitUndoSnapshot()
+        XCTAssertTrue(state.canUndo)
+    }
+
+    @MainActor
+    func testHDRVirtualCopiesXMPSidecarAndLensProfiles() async throws {
+        // 1. HDR float16 conversion preserves extended values > 1.0
+        var hdrPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(32, 32, &hdrPtr), PC_OK)
+        let hdrImg = ManagedImage(try XCTUnwrap(hdrPtr))
+        hdrImg.ptr.pointee.is_linear = 1
+        for i in 0..<(32 * 32) {
+            hdrImg.ptr.pointee.pixels[i * 4 + 0] = 2.4
+            hdrImg.ptr.pointee.pixels[i * 4 + 1] = 1.6
+            hdrImg.ptr.pointee.pixels[i * 4 + 2] = 0.8
+            hdrImg.ptr.pointee.pixels[i * 4 + 3] = 1.0
+        }
+        var f16: UnsafeMutablePointer<UInt16>?
+        var hw: Int32 = 0, hh: Int32 = 0
+        XCTAssertEqual(pc_image_to_rgba16f(hdrImg.ptr, &f16, &hw, &hh), PC_OK)
+        XCTAssertNotNil(f16)
+        free(f16)
+        XCTAssertNotNil(makeHDRCGImage(from: hdrImg))
+
+        let heicURL = tempDir.appendingPathComponent("hdr_test.heic")
+        let heicOpts = pc_export_options_t(
+            format: Int32(PC_EXPORT_HEIC_HDR), quality: 90, bit_depth: 16,
+            resize_mode: Int32(PC_RESIZE_NONE), resize_value: 0, color_space: Int32(PC_CS_DISPLAY_P3)
+        )
+        XCTAssertEqual(hdrImg.export(to: heicURL.path, options: heicOpts), PC_OK)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: heicURL.path))
+
+        // 2. Virtual Copies share source path with independent edits & survive re-import
+        let (state, cat, urls) = try await importedState("vcopies", count: 1)
+        let orig = state.photos[0]
+        let maybeCopyID = await cat.createVirtualCopy(photoID: orig.id, copyName: "B&W Edit")
+        let copyID = try XCTUnwrap(maybeCopyID)
+        var copyParams = pc_edit_params_t.makeDefault()
+        copyParams.bw_enabled = 1
+        copyParams.exposure = 0.75
+        cat.saveEdits(photoID: copyID, params: copyParams, presetID: 0, presetAmount: 1.0)
+        cat.waitForPendingWrites()
+        _ = await importURLs(urls, into: cat)
+        await state.refreshCatalog()
+        XCTAssertEqual(state.photos.count, 2)
+        let origLoaded = await cat.loadEdits(photoID: orig.id).0
+        let copyLoaded = await cat.loadEdits(photoID: copyID).0
+        XCTAssertEqual(origLoaded.bw_enabled, 0)
+        XCTAssertEqual(copyLoaded.bw_enabled, 1)
+        XCTAssertEqual(copyLoaded.exposure, 0.75, accuracy: 0.001)
+
+        // 3. XMP Sidecar write/read round-trip
+        var xmpOut = pc_edit_params_t.makeDefault()
+        xmpOut.exposure = 1.35
+        xmpOut.contrast = 22
+        xmpOut.saturation = -15
+        xmpOut.crop_x = 0.1; xmpOut.crop_y = 0.1; xmpOut.crop_w = 0.8; xmpOut.crop_h = 0.8
+        XCTAssertEqual(pc_xmp_write_sidecar(urls[0].path, &xmpOut, 4, 1, 1, 1, 37.7749, -122.4194), PC_OK)
+
+        var xmpIn = pc_edit_params_t.makeDefault()
+        var r: Int32 = 0, fl: Int32 = 0, fav: Int32 = 0, hgps: Int32 = 0
+        var lat: Double = 0, lon: Double = 0
+        XCTAssertEqual(pc_xmp_read_sidecar(urls[0].path, &xmpIn, &r, &fl, &fav, &hgps, &lat, &lon), PC_OK)
+        XCTAssertEqual(r, 4)
+        XCTAssertEqual(fl, 1)
+        XCTAssertEqual(fav, 1)
+        XCTAssertEqual(xmpIn.exposure, 1.35, accuracy: 0.001)
+        XCTAssertEqual(xmpIn.crop_w, 0.8, accuracy: 0.001)
+        XCTAssertEqual(hgps, 1)
+        XCTAssertEqual(lat, 37.7749, accuracy: 0.001)
+
+        // 4. Built-in Lens Profile matching + PTLens application
+        var prof = pc_lens_profile_t()
+        XCTAssertEqual(pc_lens_match_profile("Sony", "ILCE-7CR", "FE 24-70mm F2.8 GM II", 35, &prof), PC_OK)
+        XCTAssertEqual(prof.found, 1)
+        var lensParams = pc_edit_params_t.makeDefault()
+        lensParams.optics_auto_profile = 1
+        lensParams.optics_profile_a = prof.a
+        lensParams.optics_profile_b = prof.b
+        lensParams.optics_profile_c = prof.c
+        lensParams.optics_profile_k1 = prof.k1
+        lensParams.optics_profile_k2 = prof.k2
+        XCTAssertEqual(pc_lens_apply_in_place(hdrImg.ptr, &lensParams), PC_OK)
+    }
+
+    func testDepthLensBlurGenEraseAIDenoiseAndSuperResONNX() throws {
+        let modelsDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("Resources/Models").path
+        _ = pc_ai_init(modelsDir)
+
+        var imgPtr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(128, 128, &imgPtr), PC_OK)
+        let img = ManagedImage(try XCTUnwrap(imgPtr))
+        for y in 0..<128 {
+            for x in 0..<128 {
+                let idx = (y * 128 + x) * 4
+                let v = Float(x % 16 < 8 ? 0.35 : 0.65)
+                img.ptr.pointee.pixels[idx + 0] = v
+                img.ptr.pointee.pixels[idx + 1] = Float(y) / 127.0 * 0.7
+                img.ptr.pointee.pixels[idx + 2] = 0.45
+                img.ptr.pointee.pixels[idx + 3] = 1.0
+            }
+        }
+
+        // 1. Depth Anything V2 Small ONNX
+        if pc_ai_has_depth_model() != 0 {
+            var depth = [Float](repeating: 0, count: 64 * 64)
+            let dst = pc_ai_predict_depth(img.ptr, &depth, 64, 64)
+            XCTAssertEqual(dst, PC_OK, "Depth Anything V2 failed with status \(dst)")
+            let mn = depth.min() ?? 0
+            let mx = depth.max() ?? 0
+            print("[DepthAnythingV2] min=\(mn) max=\(mx)")
+            XCTAssertGreaterThan(mx - mn, 0.01)
+        }
+
+        // 2. Real-ESRGAN Super Resolution ONNX (2x exact dimensions)
+        if pc_ai_has_superres_model() != 0 {
+            let up2 = try XCTUnwrap(img.superResolution(scale: 2))
+            XCTAssertEqual(up2.width, 256)
+            XCTAssertEqual(up2.height, 256)
+            print("[RealESRGAN] 128x128 -> \(up2.width)x\(up2.height)")
+        }
+
+        // 3. SCUNet-PSNR AI Denoise ONNX
+        if pc_ai_has_denoise_model() != 0 {
+            var noisyPtr: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(pc_image_create(128, 128, &noisyPtr), PC_OK)
+            let noisy = ManagedImage(try XCTUnwrap(noisyPtr))
+            for i in 0..<(128 * 128) {
+                let n = Float(((i * 1103515245 + 12345) >> 16) & 255) / 255.0 - 0.5
+                noisy.ptr.pointee.pixels[i * 4 + 0] = max(0, min(1, 0.5 + n * 0.25))
+                noisy.ptr.pointee.pixels[i * 4 + 1] = max(0, min(1, 0.5 + n * 0.25))
+                noisy.ptr.pointee.pixels[i * 4 + 2] = max(0, min(1, 0.5 + n * 0.25))
+                noisy.ptr.pointee.pixels[i * 4 + 3] = 1.0
+            }
+            var denPtr: UnsafeMutablePointer<pc_image_t>?
+            let dst = pc_ai_denoise_neural(noisy.ptr, 1.0, &denPtr)
+            XCTAssertEqual(dst, PC_OK, "SCUNet denoise failed with status \(dst)")
+            if let d = denPtr {
+                let den = ManagedImage(d)
+                var vNoisy: Float = 0, vDen: Float = 0
+                for i in 0..<(128 * 128) {
+                    let a = noisy.ptr.pointee.pixels[i * 4] - 0.5
+                    let b = den.ptr.pointee.pixels[i * 4] - 0.5
+                    vNoisy += a * a; vDen += b * b
+                }
+                print("[SCUNet] var noisy=\(vNoisy / 16384) denoised=\(vDen / 16384)")
+                XCTAssertLessThan(vDen, vNoisy)
+            }
+        }
+
+        // 4. LaMa ONNX GenErase
+        if pc_ai_has_lama_model() != 0 {
+            let S = 512, plane = S * S
+            var rgb = [UInt8](repeating: 110, count: plane * 3)
+            var msk = [UInt8](repeating: 0, count: plane)
+            var out = [UInt8](repeating: 0, count: plane * 3)
+            for y in 236..<276 {
+                for x in 236..<276 {
+                    let i = y * S + x
+                    rgb[i] = 250; rgb[plane + i] = 250; rgb[2 * plane + i] = 250
+                    msk[i] = 255
+                }
+            }
+            let lst = pc_ai_inpaint_lama_rgb8(&rgb, &msk, Int32(S), Int32(S), &out)
+            XCTAssertEqual(lst, PC_OK, "LaMa inpaint failed with status \(lst)")
+            let centerVal = out[256 * S + 256]
+            print("[LaMa] center 250 -> \(centerVal)")
+            XCTAssertLessThan(centerVal, 180)
+        }
+    }
+
+    @MainActor
+    func testColorSchemeAndSettings() {
+        let defaults = UserDefaults.standard
+        let previousStored = defaults.object(forKey: PCThemeStore.userDefaultsKey)
+        let previousScheme = PCThemeStore.shared.scheme
+        defer {
+            PCThemeStore.shared.select(previousScheme, persist: false)
+            if let previousStored {
+                defaults.set(previousStored, forKey: PCThemeStore.userDefaultsKey)
+            } else {
+                defaults.removeObject(forKey: PCThemeStore.userDefaultsKey)
+            }
+        }
+
+        let schemes = PCColorScheme.allCases
+        XCTAssertEqual(schemes.count, 4)
+        XCTAssertEqual(Set(schemes.map(\.displayName)).count, 4)
+        XCTAssertEqual(Set(schemes.map(\.palette.canvasRGB.0)).count, 4)
+        XCTAssertEqual(Set(schemes.map(\.palette.accentWarmRGB.0)).count, 4)
+        XCTAssertEqual(schemes.map(\.palette.accentForegroundIsWhite), [false, true, true, false])
+
+        let (state, _, _, _) = makeIsolatedAppState(subpath: "theme-test")
+
+        XCTAssertFalse(state.showSettingsPopover)
+        state.showSettingsPopover.toggle()
+        XCTAssertTrue(state.showSettingsPopover)
+        state.showSettingsPopover.toggle()
+        XCTAssertFalse(state.showSettingsPopover)
+
+        for scheme in schemes {
+            state.setColorScheme(scheme)
+            XCTAssertEqual(state.colorScheme, scheme)
+            XCTAssertEqual(PCThemeStore.shared.scheme, scheme)
+            XCTAssertEqual(PCThemeStore.shared.palette, scheme.palette)
+            XCTAssertEqual(PCTheme.accentWarm, scheme.palette.accentWarm)
+            XCTAssertEqual(PCTheme.accentForeground, scheme.palette.accentForeground)
+            XCTAssertEqual(defaults.string(forKey: PCThemeStore.userDefaultsKey), scheme.rawValue)
+        }
     }
 }

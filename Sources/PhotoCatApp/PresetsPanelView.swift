@@ -1,12 +1,21 @@
 import CPhotoCatCore
 import SwiftUI
 
-private struct AIModelPreviewCard: View {
+private struct AIModelPreviewCard: View, Equatable {
+    static func == (lhs: AIModelPreviewCard, rhs: AIModelPreviewCard) -> Bool {
+        lhs.style == rhs.style
+            && lhs.preview === rhs.preview
+            && lhs.isActive == rhs.isActive
+            && lhs.isEnabled == rhs.isEnabled
+            && lhs.aspectRatio == rhs.aspectRatio
+            && lhs.showBadge == rhs.showBadge
+    }
+
     let style: RSFNetStyle
     let preview: CGImage?
     let isActive: Bool
     let isEnabled: Bool
-    let height: CGFloat
+    let aspectRatio: CGFloat
     let showBadge: Bool
     let onApply: () -> Void
     let onHoverChange: (Bool) -> Void
@@ -15,21 +24,20 @@ private struct AIModelPreviewCard: View {
 
     var body: some View {
         Button(action: onApply) {
-            ZStack {
-                if let cg = preview {
-                    Image(decorative: cg, scale: 1.0)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(height: height)
-                        .frame(maxWidth: .infinity)
-                        .clipped()
-                } else {
-                    Rectangle()
-                        .fill(PCTheme.cardBg)
-                        .frame(height: height)
-                        .overlay(ProgressView().controlSize(.mini))
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .aspectRatio(aspectRatio, contentMode: .fit)
+                .overlay {
+                    if let cg = preview {
+                        Image(decorative: cg, scale: 1.0)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        PCTheme.cardBg
+                            .overlay(ProgressView().controlSize(.mini))
+                    }
                 }
-            }
+                .clipped()
             .overlay(alignment: .topTrailing) {
                 if isActive {
                     Image(systemName: "checkmark.circle.fill")
@@ -42,6 +50,8 @@ private struct AIModelPreviewCard: View {
             .overlay(alignment: .bottomLeading) {
                 if showBadge {
                     Text(style.shortLabel)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
                         .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                         .foregroundColor(.white)
                         .padding(.horizontal, 4)
@@ -54,15 +64,15 @@ private struct AIModelPreviewCard: View {
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
-                    .stroke(isActive ? PCTheme.accentWarm : (isHovering ? Color.white.opacity(0.32) : PCTheme.borderSubtle),
-                            lineWidth: isActive ? 2 : 1)
+                    .strokeBorder(
+                        isActive ? PCTheme.accentWarm : (isHovering ? Color.white.opacity(0.32) : PCTheme.borderSubtle),
+                        lineWidth: isActive ? 2 : 1
+                    )
             )
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .pointingHand()
-        .scaleEffect(isHovering && !isActive ? 1.02 : 1.0)
-        .animation(.easeOut(duration: 0.12), value: isHovering)
         .padding(1.5)
         .contentShape(Rectangle())
         .onHover { hovering in
@@ -70,22 +80,26 @@ private struct AIModelPreviewCard: View {
             onHoverChange(hovering)
         }
         .disabled(!isEnabled)
-        .help(style.title)
+        .help(style.helpText)
+        .accessibilityLabel("\(style.shortLabel) look")
+        .accessibilityHint(style.summary)
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 
 struct RSFNetStyleStrip: View {
     @EnvironmentObject var state: AppState
     @EnvironmentObject var thumbStore: PreviewThumbStore
+    @AppStorage("photocat.showResearchLooks") private var showResearchLooks = false
 
-    private func modelCard(_ style: RSFNetStyle, height: CGFloat, showBadge: Bool) -> some View {
+    private func modelCard(_ style: RSFNetStyle, aspectRatio: CGFloat, showBadge: Bool) -> some View {
         let isActive = state.editParams.rsfnet_style == style.rawValue
         return AIModelPreviewCard(
             style: style,
             preview: thumbStore.rsfnetPreviews[style.rawValue],
             isActive: isActive,
             isEnabled: state.hasRSFNet && state.activePhoto != nil,
-            height: height,
+            aspectRatio: aspectRatio,
             showBadge: showBadge,
             onApply: {
                 let amt: Float = state.editParams.rsfnet_amount > 0.5 ? state.editParams.rsfnet_amount : 100
@@ -99,6 +113,7 @@ struct RSFNetStyleStrip: View {
                 }
             }
         )
+        .equatable()
     }
 
     var body: some View {
@@ -109,7 +124,7 @@ struct RSFNetStyleStrip: View {
         let others = state.availableComparisonRetouchStyles
 
         VStack(alignment: .leading, spacing: 7) {
-            // Local VLM AI Director (Qwen2.5-VL-3B via MLX)
+            // Local VLM AI Director (Qwen3.5-4B via C/llama.cpp Metal)
             HStack(spacing: 6) {
                 HStack(spacing: 5) {
                     Image(systemName: "brain.head.profile")
@@ -144,10 +159,10 @@ struct RSFNetStyleStrip: View {
                             Image(systemName: "sparkles")
                                 .font(.system(size: 10, weight: .semibold))
                         }
-                        Text(state.isRunningVLM ? "..." : "Think")
+                        Text(state.isRunningVLM ? "..." : "Retouch")
                             .font(.system(size: 10.5, weight: .semibold))
                     }
-                    .foregroundColor(.black)
+                    .foregroundColor(PCTheme.accentForeground)
                     .padding(.horizontal, 8)
                     .frame(height: 24)
                     .background(PCTheme.accentWarm)
@@ -156,7 +171,7 @@ struct RSFNetStyleStrip: View {
                 .buttonStyle(.plain)
                 .fixedSize()
                 .disabled(state.isRunningVLM || state.activePhoto == nil)
-                .help("Analyze photo with local Qwen2.5-VL-3B & apply retouch")
+                .help("Look at the photo and retouch it. Runs on this Mac with Qwen3.5-4B.")
             }
 
             if state.isRunningVLM && !state.vlmStatusText.isEmpty {
@@ -227,24 +242,43 @@ struct RSFNetStyleStrip: View {
             }
 
             if !primary.isEmpty || !others.isEmpty {
+                // Research-only looks stay folded unless one is in use, or nothing else is installed.
+                let othersOpen = showResearchLooks || primary.isEmpty
+                    || others.contains { $0.rawValue == activeStyle }
                 VStack(spacing: 0) {
-                    if !primary.isEmpty {
-                        HStack(spacing: 0) {
-                            ForEach(primary) { style in
-                                modelCard(style, height: 58, showBadge: true)
-                            }
+                    LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 2), spacing: 0) {
+                        ForEach(primary) { style in
+                            modelCard(style, aspectRatio: 1.9, showBadge: true)
                         }
                     }
 
-                    if !others.isEmpty {
-                        let cols = [
-                            GridItem(.flexible(), spacing: 0),
-                            GridItem(.flexible(), spacing: 0),
-                            GridItem(.flexible(), spacing: 0)
-                        ]
-                        LazyVGrid(columns: cols, spacing: 0) {
+                    if !others.isEmpty && !primary.isEmpty {
+                        Button {
+                            withAnimation(.easeOut(duration: 0.15)) { showResearchLooks.toggle() }
+                        } label: {
+                            HStack(spacing: 5) {
+                                Image(systemName: othersOpen ? "chevron.down" : "chevron.right")
+                                    .font(.system(size: 8.5, weight: .semibold))
+                                Text("More looks")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                Text("non-commercial")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(PCTheme.textMuted)
+                                Spacer()
+                            }
+                            .foregroundColor(PCTheme.textSecondary)
+                            .frame(height: 24)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.horizontal, 3)
+                        .help("Looks from RSFNet, whose licence allows non-commercial use only")
+                    }
+
+                    if othersOpen {
+                        LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 0), count: 4), spacing: 0) {
                             ForEach(others) { style in
-                                modelCard(style, height: 52, showBadge: true)
+                                modelCard(style, aspectRatio: 1.3, showBadge: true)
                             }
                         }
                     }
@@ -344,7 +378,7 @@ struct PresetsSectionCard: View {
 
     enum PresetTab: String, CaseIterable, Identifiable {
         case forThisPhoto = "For Photo"
-        case collections = "Collections"
+        case collections = "All"
         case favorites = "Favorites"
         case custom = "Mine"
         var id: String { rawValue }
@@ -384,6 +418,7 @@ struct PresetsSectionCard: View {
             // Card header matching ToolDisclosureCard
             HStack(spacing: 7) {
                 Button {
+                    PCHaptics.tap()
                     withAnimation(.easeInOut(duration: 0.16)) {
                         isExpanded.toggle()
                     }
@@ -418,6 +453,7 @@ struct PresetsSectionCard: View {
                         }
                         Spacer(minLength: 4)
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -440,6 +476,7 @@ struct PresetsSectionCard: View {
                 .fixedSize()
 
                 Button {
+                    PCHaptics.tap()
                     withAnimation(.easeInOut(duration: 0.16)) {
                         isExpanded.toggle()
                     }
@@ -453,6 +490,7 @@ struct PresetsSectionCard: View {
                 .buttonStyle(.plain)
                 .pointingHand()
             }
+            .frame(height: 20)
             .padding(.horizontal, 10)
             .padding(.vertical, 8)
 
@@ -486,6 +524,7 @@ struct PresetsSectionCard: View {
                                 .help(aiEnabled ? "Disable AI Retouch" : "Enable AI Retouch")
                             }
                         }
+                        .frame(height: 18)
                         RSFNetStyleStrip()
                     }
 
@@ -525,6 +564,8 @@ struct PresetsSectionCard: View {
                                 selectedTab = tab
                             } label: {
                                 Text(tab.rawValue)
+                                    .lineLimit(1)
+                                    .fixedSize()
                                     .font(.system(size: 10, weight: active ? .semibold : .medium))
                                     .foregroundColor(active ? .white : PCTheme.textMuted)
                                     .frame(maxWidth: .infinity)
@@ -542,7 +583,7 @@ struct PresetsSectionCard: View {
                     .clipShape(RoundedRectangle(cornerRadius: 6))
 
                     if selectedTab == .forThisPhoto {
-                        let pills = !state.aiScenePills.isEmpty ? state.aiScenePills : (state.sceneAnalysis?.pills ?? [])
+                        let pills = state.scenePills
                         if !pills.isEmpty {
                             HStack(spacing: 4) {
                                 ForEach(pills.prefix(4), id: \.self) { pill in
@@ -709,6 +750,7 @@ struct PresetsSectionCard: View {
                 let isCollapsed = collapsedCategories.contains(category)
                 VStack(alignment: .leading, spacing: 8) {
                     Button {
+                        PCHaptics.tap()
                         withAnimation(.easeInOut(duration: 0.14)) {
                             if isCollapsed { collapsedCategories.remove(category) }
                             else { collapsedCategories.insert(category) }
@@ -726,6 +768,7 @@ struct PresetsSectionCard: View {
                                 .font(.system(size: 10))
                                 .foregroundColor(PCTheme.textMuted)
                         }
+                        .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
@@ -757,6 +800,7 @@ struct PresetsSectionCard: View {
                         }
                     }
                 )
+                .equatable()
                 .id(preset.id)
             }
         }
@@ -769,7 +813,15 @@ struct PresetsSectionCard: View {
     }
 }
 
-private struct PresetPreviewCard: View {
+private struct PresetPreviewCard: View, Equatable {
+    static func == (lhs: PresetPreviewCard, rhs: PresetPreviewCard) -> Bool {
+        lhs.preset.id == rhs.preset.id
+            && lhs.preset.name == rhs.preset.name
+            && lhs.preset.isFavorite == rhs.preset.isFavorite
+            && lhs.preview === rhs.preview
+            && lhs.isActive == rhs.isActive
+    }
+
     let preset: PresetItem
     let preview: CGImage?
     let isActive: Bool
@@ -782,54 +834,56 @@ private struct PresetPreviewCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            ZStack(alignment: .topTrailing) {
-                if let cg = preview {
-                    Image(decorative: cg, scale: 1.0)
-                        .resizable()
-                        .scaledToFill()
-                        .frame(height: 86)
-                        .frame(maxWidth: .infinity)
-                        .clipped()
-                } else {
-                    Rectangle()
-                        .fill(PCTheme.cardBg)
-                        .frame(height: 86)
-                        .overlay(
-                            Image(systemName: "sparkles")
-                                .font(.system(size: 16))
-                                .foregroundColor(PCTheme.textMuted)
-                        )
-                }
-
-                HStack {
-                    if isActive {
-                        Image(systemName: "checkmark.circle.fill")
-                            .font(.system(size: 13))
-                            .foregroundColor(PCTheme.accentWarm)
-                            .background(Circle().fill(Color.black.opacity(0.6)))
-                            .padding(5)
+            Color.clear
+                .frame(maxWidth: .infinity)
+                .aspectRatio(1.48, contentMode: .fit)
+                .overlay {
+                    if let cg = preview {
+                        Image(decorative: cg, scale: 1.0)
+                            .resizable()
+                            .scaledToFill()
+                    } else {
+                        PCTheme.cardBg
+                            .overlay(
+                                Image(systemName: "sparkles")
+                                    .font(.system(size: 16))
+                                    .foregroundColor(PCTheme.textMuted)
+                            )
                     }
-                    Spacer()
-                    if preset.isFavorite || isHovering {
-                        Button(action: onToggleFav) {
-                            Image(systemName: preset.isFavorite ? "star.fill" : "star")
-                                .font(.system(size: 10))
-                                .foregroundColor(preset.isFavorite ? PCTheme.accentWarm : .white.opacity(0.9))
-                                .padding(4.5)
-                                .background(Color.black.opacity(0.55))
-                                .clipShape(Circle())
+                }
+                .clipped()
+                .overlay(alignment: .top) {
+                    HStack {
+                        if isActive {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 13))
+                                .foregroundColor(PCTheme.accentWarm)
+                                .background(Circle().fill(Color.black.opacity(0.6)))
+                                .padding(5)
                         }
-                        .buttonStyle(.plain)
-                        .pointingHand()
-                        .padding(4)
+                        Spacer()
+                        if preset.isFavorite || isHovering {
+                            Button(action: onToggleFav) {
+                                Image(systemName: preset.isFavorite ? "star.fill" : "star")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(preset.isFavorite ? PCTheme.accentWarm : .white.opacity(0.9))
+                                    .padding(4.5)
+                                    .background(Color.black.opacity(0.55))
+                                    .clipShape(Circle())
+                            }
+                            .buttonStyle(.plain)
+                            .pointingHand()
+                            .padding(4)
+                        }
                     }
                 }
-            }
             .clipShape(RoundedRectangle(cornerRadius: 7))
             .overlay(
                 RoundedRectangle(cornerRadius: 7)
-                    .stroke(isActive ? PCTheme.accentWarm : (isHovering ? Color.white.opacity(0.28) : PCTheme.borderSubtle),
-                            lineWidth: isActive ? 2 : 1)
+                    .strokeBorder(
+                        isActive ? PCTheme.accentWarm : (isHovering ? Color.white.opacity(0.28) : PCTheme.borderSubtle),
+                        lineWidth: isActive ? 2 : 1
+                    )
             )
             .shadow(color: isActive ? PCTheme.accentWarm.opacity(0.28) : .clear, radius: 5)
 
@@ -838,8 +892,6 @@ private struct PresetPreviewCard: View {
                 .foregroundColor(isActive ? PCTheme.accentWarm : (isHovering ? .white : PCTheme.textPrimary))
                 .lineLimit(1)
         }
-        .scaleEffect(isHovering && !isActive ? 1.02 : 1.0)
-        .animation(.easeOut(duration: 0.12), value: isHovering)
         .padding(2.5)
         .contentShape(Rectangle())
         .pointingHand()
@@ -930,7 +982,7 @@ struct SavePresetSheet: View {
                 } label: {
                     Text("Save Preset")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.black)
+                        .foregroundColor(PCTheme.accentForeground)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 5)
                         .background(name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? PCTheme.elevatedBg : PCTheme.accentWarm)

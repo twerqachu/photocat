@@ -175,7 +175,7 @@ struct AICatalogSheetView: View {
                     } label: {
                         Label("Run AI Catalog", systemImage: "sparkles")
                             .font(.system(size: 12, weight: .semibold))
-                            .foregroundColor(.black)
+                            .foregroundColor(PCTheme.accentForeground)
                             .padding(.horizontal, 14)
                             .padding(.vertical, 6)
                             .background(state.aiCriteria.anyCriterionEnabled ? PCTheme.accentWarm : PCTheme.textMuted.opacity(0.4))

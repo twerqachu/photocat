@@ -40,8 +40,8 @@ typedef struct {
 static void pc_gcd_trampoline(void *arg, size_t idx) {
     pc_gcd_ctx_t *g = (pc_gcd_ctx_t *)arg;
     int i = (int)idx;
-    int y0 = (i * g->height) / g->chunks;
-    int y1 = ((i + 1) * g->height) / g->chunks;
+    int y0 = (int)(((int64_t)i * g->height) / g->chunks);
+    int y1 = (int)(((int64_t)(i + 1) * g->height) / g->chunks);
     if (y1 > y0) g->fn(y0, y1, g->ctx);
 }
 
@@ -50,7 +50,7 @@ static int pc_num_threads(void) {
     if (cached <= 0) {
         long n = sysconf(_SC_NPROCESSORS_ONLN);
         if (n < 1) n = 1;
-        if (n > 8) n = 8;
+        if (n > 16) n = 16;
         cached = (int)n;
     }
     return cached;
@@ -63,9 +63,12 @@ void pc_parallel_rows(int height, pc_row_fn fn, void *ctx) {
         fn(0, height, ctx);
         return;
     }
-    if (threads > height) threads = height;
-    pc_gcd_ctx_t gc = { height, threads, fn, ctx };
-    dispatch_apply_f((size_t)threads,
+    /* Two chunks per core: GCD hands them out dynamically, so slower cores never hold up a pass */
+    int chunks = threads * 2;
+    if (chunks > height / 12) chunks = height / 12;
+    if (chunks < 2) chunks = 2;
+    pc_gcd_ctx_t gc = { height, chunks, fn, ctx };
+    dispatch_apply_f((size_t)chunks,
                      dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0),
                      &gc,
                      pc_gcd_trampoline);
@@ -246,6 +249,11 @@ void pc_blur_rgb_plane(const float *src_rgba, float *dst_rgb, int w, int h, int 
     if (!src_rgba || !dst_rgb || w <= 0 || h <= 0) return;
     size_t n = (size_t)w * (size_t)h;
 
+    if (n >= 48000 && radius > 0 && passes > 0 &&
+        pc_gpu_blur_rgb_plane(src_rgba, dst_rgb, w, h, radius, passes)) {
+        return;
+    }
+
     pc_unpack_rgb_ctx_t uc = { src_rgba, dst_rgb, w };
     pc_parallel_rows(h, pc_unpack_rgb_rows, &uc);
 
@@ -270,7 +278,7 @@ void pc_blur_rgb_plane(const float *src_rgba, float *dst_rgb, int w, int h, int 
 void pc_blur_scalar_plane(const float *src, float *dst, int w, int h, int radius, int passes) {
     if (!src || !dst || w <= 0 || h <= 0) return;
     size_t n = (size_t)w * (size_t)h;
-    memcpy(dst, src, n * sizeof(float));
+    if (dst != src) memcpy(dst, src, n * sizeof(float));
 
     if (radius <= 0 || passes <= 0) return;
     if (radius > w - 1) radius = w - 1;
@@ -468,10 +476,16 @@ void pc_guided_filter_scalar(const float *guide, const float *src, float *dst,
         if (src != dst) memcpy(dst, src, (size_t)w * (size_t)h * sizeof(float));
         return;
     }
+    if ((size_t)w * (size_t)h >= 48000 && radius < 8 &&
+        pc_gpu_guided_filter_scalar(guide, src, dst, w, h, radius, eps)) {
+        return;
+    }
 
     int self_guided = (guide == src);
     int s = 1;
-    if (radius >= 20 && w >= 256 && h >= 256) s = 4;
+    if (radius >= 160 && w >= 2048 && h >= 2048) s = 16;
+    else if (radius >= 80 && w >= 1024 && h >= 1024) s = 8;
+    else if (radius >= 20 && w >= 256 && h >= 256) s = 4;
     else if (radius >= 8 && w >= 64 && h >= 64) s = 2;
 
     int sw = (s > 1) ? ((w + s - 1) / s) : w;

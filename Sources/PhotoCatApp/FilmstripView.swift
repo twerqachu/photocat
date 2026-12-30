@@ -2,32 +2,21 @@ import SwiftUI
 
 struct FilmstripView: View {
     @EnvironmentObject var state: AppState
+    var height: CGFloat = 86
 
     var body: some View {
+        let slideHeight = max(44, height - 20)
         HStack(spacing: 0) {
-            // Compact 2×2 triage filter grid (All / Picks / 3★+ / New)
-            VStack(spacing: 4) {
-                HStack(spacing: 4) {
-                    filterPill(.all)
-                    filterPill(.picks)
-                }
-                HStack(spacing: 4) {
-                    filterPill(.rated)
-                    filterPill(.unflagged)
-                }
-            }
-            .padding(.leading, 8)
-            .padding(.trailing, 8)
-
-            PCHairline(vertical: true)
-                .frame(height: 52)
-
             // Quick prev button
-            Button { state.navigatePhoto(delta: -1) } label: {
+            Button {
+                PCHaptics.alignment()
+                state.navigatePhoto(delta: -1)
+            } label: {
                 Image(systemName: "chevron.left")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(PCTheme.textMuted)
-                    .frame(width: 22, height: 64)
+                    .frame(width: 24)
+                    .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -44,7 +33,7 @@ struct FilmstripView: View {
                                 .foregroundColor(PCTheme.textMuted)
                                 .padding(.horizontal, 12)
                         }
-                        .frame(height: 64)
+                        .frame(height: slideHeight)
                     } else {
                         LazyHStack(spacing: 8) {
                             ForEach(items) { photo in
@@ -52,8 +41,10 @@ struct FilmstripView: View {
                                     photo: photo,
                                     isActive: state.activePhotoID == photo.id,
                                     isSelected: state.selectedPhotoIDs.contains(photo.id),
-                                    thumbRevision: state.thumbnailRevision
+                                    thumbRevision: state.thumbnailRevision,
+                                    slideHeight: slideHeight
                                 )
+                                .equatable()
                                 .id(photo.id)
                                 .onTapGesture {
                                     let mods = NSEvent.modifierFlags
@@ -80,51 +71,93 @@ struct FilmstripView: View {
             }
 
             // Quick next button
-            Button { state.navigatePhoto(delta: 1) } label: {
+            Button {
+                PCHaptics.alignment()
+                state.navigatePhoto(delta: 1)
+            } label: {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundColor(PCTheme.textMuted)
-                    .frame(width: 22, height: 64)
+                    .frame(width: 24)
+                    .frame(maxHeight: .infinity)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .pointingHand()
             .help("Next Photo (→)")
         }
-        .frame(height: 82)
+        .padding(.horizontal, 4)
+        .frame(height: height)
         .background(PCTheme.panelBg)
-    }
-
-    private func filterPill(_ f: FilmstripFilter) -> some View {
-        let active = state.filmstripFilter == f
-        return Button {
-            withAnimation(.easeInOut(duration: 0.12)) {
-                state.filmstripFilter = f
-            }
-        } label: {
-            Text(f.rawValue)
-                .font(.system(size: 9, weight: active ? .bold : .medium))
-                .foregroundColor(active ? .black : PCTheme.textSecondary)
-                .frame(width: 38, height: 21)
-                .background(
-                    RoundedRectangle(cornerRadius: 4.5)
-                        .fill(active ? PCTheme.accentWarm : Color.white.opacity(0.06))
-                )
-        }
-        .buttonStyle(.plain)
-        .pointingHand()
     }
 }
 
-private struct FilmstripThumb: View {
+/// Floating glass filter pill positioned left of CanvasTriageHUD above the full-width filmstrip.
+struct FilmstripFilterHUD: View {
+    @Binding var selection: FilmstripFilter
+
+    var body: some View {
+        HStack(spacing: 2) {
+            ForEach(FilmstripFilter.allCases) { f in
+                let active = selection == f
+                Button {
+                    PCHaptics.tap()
+                    withAnimation(.easeInOut(duration: 0.12)) {
+                        selection = f
+                    }
+                } label: {
+                    Text(f.rawValue)
+                        .font(.system(size: 10, weight: active ? .bold : .semibold))
+                        .foregroundColor(active ? PCTheme.accentForeground : PCTheme.textSecondary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(Capsule().fill(active ? PCTheme.accentWarm : Color.clear))
+                        .contentShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .pointingHand()
+            }
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 4)
+        .background(Capsule().fill(.ultraThinMaterial))
+        .background(Capsule().fill(PCTheme.glassTint))
+        .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+        .shadow(color: .black.opacity(0.45), radius: 10, y: 3)
+    }
+}
+
+private struct FilmstripThumb: View, Equatable {
+    static func == (lhs: FilmstripThumb, rhs: FilmstripThumb) -> Bool {
+        lhs.photo == rhs.photo
+            && lhs.isActive == rhs.isActive
+            && lhs.isSelected == rhs.isSelected
+            && lhs.thumbRevision == rhs.thumbRevision
+            && lhs.slideHeight == rhs.slideHeight
+    }
+
     let photo: PhotoItem
     let isActive: Bool
     var isSelected: Bool = false
     let thumbRevision: Int
+    let slideHeight: CGFloat
     @State private var thumb: NSImage?
     @State private var isHovering = false
 
-    private let slideHeight: CGFloat = 62
+    init(
+        photo: PhotoItem,
+        isActive: Bool,
+        isSelected: Bool = false,
+        thumbRevision: Int,
+        slideHeight: CGFloat
+    ) {
+        self.photo = photo
+        self.isActive = isActive
+        self.isSelected = isSelected
+        self.thumbRevision = thumbRevision
+        self.slideHeight = slideHeight
+        _thumb = State(initialValue: ThumbnailCache.shared.cached(for: photo))
+    }
 
     private var slideWidth: CGFloat {
         let aspect: CGFloat
@@ -135,11 +168,12 @@ private struct FilmstripThumb: View {
         } else {
             aspect = 1.5
         }
-        return min(max(slideHeight * aspect, 40.0), 94.0)
+        return min(max(slideHeight * aspect, slideHeight * 0.65), slideHeight * 1.65)
     }
 
     var body: some View {
         let w = slideWidth
+        let cornerR = min(8, max(5, slideHeight * 0.08))
         ZStack {
             Rectangle()
                 .fill(PCTheme.stageBg)
@@ -158,17 +192,6 @@ private struct FilmstripThumb: View {
 
             VStack {
                 HStack {
-                    if photo.isRaw {
-                        Text("RAW")
-                            .font(.system(size: 7.5, weight: .bold))
-                            .lineLimit(1)
-                            .fixedSize()
-                            .foregroundColor(.black)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(PCTheme.accentWarm.opacity(0.92))
-                            .clipShape(RoundedRectangle(cornerRadius: 2.5))
-                    }
                     Spacer()
                     if photo.flag == 1 {
                         Image(systemName: "flag.fill")
@@ -200,30 +223,21 @@ private struct FilmstripThumb: View {
             .padding(4)
         }
         .frame(width: w, height: slideHeight)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipShape(RoundedRectangle(cornerRadius: cornerR))
         .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(isActive ? PCTheme.accentWarm : (isSelected ? PCTheme.accentBlue : (isHovering ? Color.white.opacity(0.32) : PCTheme.borderSubtle)),
+            RoundedRectangle(cornerRadius: cornerR)
+                .strokeBorder(isActive ? PCTheme.accentWarm : (isSelected ? PCTheme.accentBlue : (isHovering ? Color.white.opacity(0.32) : PCTheme.borderSubtle)),
                         lineWidth: isActive || isSelected ? 2 : 1)
         )
         .shadow(color: isActive ? PCTheme.accentWarm.opacity(0.35) : .clear, radius: 5)
-        .scaleEffect(isHovering && !isActive ? 1.03 : 1.0)
         .opacity(photo.flag == -1 ? 0.42 : (isActive ? 1.0 : (isHovering ? 0.94 : 0.76)))
-        .animation(.easeOut(duration: 0.12), value: isHovering)
         .help(photo.filename)
-        .task(id: "\(photo.thumbPath)#\(thumbRevision)") {
-            let p = photo.thumbPath
-            guard !p.isEmpty else { return }
-            if let cached = ThumbnailCache.shared.image(forPath: p) {
-                thumb = cached
+        .task(id: "\(photo.thumbPath)#\(thumbRevision)#\(photo.isEdited)") {
+            if let hit = ThumbnailCache.shared.cached(for: photo) {
+                if thumb !== hit { thumb = hit }
                 return
             }
-            if let ns = await Task.detached(priority: .utility, operation: {
-                NSImage(contentsOfFile: p)
-            }).value {
-                ThumbnailCache.shared.store(ns, forPath: p)
-                thumb = ns
-            }
+            if let ns = await ThumbnailCache.shared.load(for: photo) { thumb = ns }
         }
         .onHover { isHovering = $0 }
     }

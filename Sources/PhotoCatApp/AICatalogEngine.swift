@@ -188,7 +188,7 @@ enum AICatalogEngine {
 
         // 5. Laplacian focus sharpness (weighted on face if portrait, else center 60%)
         let sharpness: Float = criteria.detectQualityAndFocus
-            ? computeLaplacianSharpness(image: img, faceBBoxBottomLeft: primaryFaceRect)
+            ? measureSharpness(photo: photo, fallback: img, faceBBoxBottomLeft: primaryFaceRect)
             : 0.5
 
         // 6. Scene category mapping
@@ -260,15 +260,32 @@ enum AICatalogEngine {
             }
         }
 
-        // 8. Combined aesthetic score (0..1)
+        // 8. Combined aesthetic score (0..1) using LAION Aesthetic V2 + Vision + Face Quality + Sharpness
         let c11Aesthetic: Float = {
             let drScore = min(max(scene.dynamicRange / 0.85, 0), 1)
             let lumaScore = 1.0 - min(abs(scene.meanLuma - 0.48) / 0.45, 1.0)
             let satScore = 1.0 - min(abs(scene.saturation - 0.34) / 0.45, 1.0)
             return min(max(0.35 * drScore + 0.35 * lumaScore + 0.30 * satScore, 0), 1)
         }()
+        let laionNorm: Float? = {
+            guard criteria.detectQualityAndFocus, AIEngine.hasAestheticModel,
+                  let score = AIEngine.predictAesthetic(image: img) else { return nil }
+            return min(max((score - 3.5) / 4.0, 0), 1)
+        }()
         let meanFaceQ: Float? = faceQualityCount > 0 ? (faceQualitySum / Float(faceQualityCount)) : nil
         var aesthetic: Float = {
+            if let ln = laionNorm {
+                if let va = visionAesthetic {
+                    if let fq = meanFaceQ {
+                        return min(max(ln * 0.40 + va * 0.25 + fq * 0.20 + sharpness * 0.15, 0), 1)
+                    }
+                    return min(max(ln * 0.48 + va * 0.30 + sharpness * 0.22, 0), 1)
+                }
+                if let fq = meanFaceQ {
+                    return min(max(ln * 0.50 + fq * 0.25 + sharpness * 0.25, 0), 1)
+                }
+                return min(max(ln * 0.60 + sharpness * 0.25 + c11Aesthetic * 0.15, 0), 1)
+            }
             if let va = visionAesthetic {
                 if let fq = meanFaceQ {
                     return min(max(va * 0.55 + fq * 0.25 + sharpness * 0.20, 0), 1)
@@ -405,26 +422,29 @@ enum AICatalogEngine {
         return (h1 + h2) / (2.0 * width)
     }
 
-    /// Computes normalized Laplacian focus sharpness [0..1] on face region or center 60% crop.
-    private static func computeLaplacianSharpness(image: ManagedImage, faceBBoxBottomLeft: CGRect?) -> Float {
+    /// Focus of the sharpest parts of the photo [0..1], on the face region if there is one.
+    ///
+    /// A 384 px thumbnail looks sharp even when the photo is not, so this uses the ~1400 px preview. Each
+    /// textured tile gets Laplacian energy / contrast, and the 90th percentile is taken: a sharp subject on
+    /// a smooth background scores high. On sample Sony RAWs sharp frames gave 0.41-1.7, the same frames
+    /// blurred by 1 px 0.12-0.39 and by 2 px 0.06-0.16.
+    static func measureSharpness(photo: PhotoItem, fallback: ManagedImage, faceBBoxBottomLeft: CGRect?) -> Float {
+        let image = ManagedImage.loadFastPreview(path: photo.path, maxDim: 1400) ?? fallback
+        return sharpness(of: image, faceBBoxBottomLeft: faceBBoxBottomLeft)
+    }
+
+    static func sharpness(of image: ManagedImage, faceBBoxBottomLeft: CGRect?) -> Float {
         let w = image.width
         let h = image.height
-        guard w >= 16, h >= 16, let px = image.ptr.pointee.pixels else { return 0.5 }
+        guard w >= 32, h >= 32, let px = image.ptr.pointee.pixels else { return 0.5 }
 
-        let x0: Int, y0: Int, x1: Int, y1: Int
+        var x0 = 1, y0 = 1, x1 = w - 1, y1 = h - 1
         if let bb = faceBBoxBottomLeft, bb.width > 0.04, bb.height > 0.04 {
             // Convert Vision bottom-left normalized bbox to top-left pixel coords
-            let topY = 1.0 - bb.maxY
-            let botY = 1.0 - bb.minY
-            x0 = max(1, min(w - 2, Int(floor(bb.minX * CGFloat(w)))))
-            x1 = max(x0 + 2, min(w - 1, Int(ceil(bb.maxX * CGFloat(w)))))
-            y0 = max(1, min(h - 2, Int(floor(topY * CGFloat(h)))))
-            y1 = max(y0 + 2, min(h - 1, Int(ceil(botY * CGFloat(h)))))
-        } else {
-            x0 = max(1, w / 5)
-            x1 = min(w - 1, w - w / 5)
-            y0 = max(1, h / 5)
-            y1 = min(h - 1, h - h / 5)
+            x0 = max(1, min(w - 2, Int(bb.minX * CGFloat(w))))
+            x1 = max(x0 + 1, min(w - 1, Int(bb.maxX * CGFloat(w))))
+            y0 = max(1, min(h - 2, Int((1.0 - bb.maxY) * CGFloat(h))))
+            y1 = max(y0 + 1, min(h - 1, Int((1.0 - bb.minY) * CGFloat(h))))
         }
 
         func luma(_ x: Int, _ y: Int) -> Float {
@@ -432,24 +452,30 @@ enum AICatalogEngine {
             return 0.2126 * px[i] + 0.7152 * px[i + 1] + 0.0722 * px[i + 2]
         }
 
-        var sum: Double = 0
-        var sum2: Double = 0
-        var count: Int = 0
-        for y in y0..<y1 {
-            for x in x0..<x1 {
-                let c = luma(x, y)
-                let lap = Double(luma(x - 1, y) + luma(x + 1, y) + luma(x, y - 1) + luma(x, y + 1) - 4.0 * c)
-                sum += lap
-                sum2 += lap * lap
-                count += 1
+        let tile = max(8, min(max(w, h) / 28, min(x1 - x0, y1 - y0) / 4))
+        var scores: [Float] = []
+        for ty in stride(from: y0, through: y1 - tile, by: tile) {
+            for tx in stride(from: x0, through: x1 - tile, by: tile) {
+                var sum: Float = 0, sum2: Float = 0, lap2: Float = 0
+                for y in ty..<(ty + tile) {
+                    for x in tx..<(tx + tile) {
+                        let c = luma(x, y)
+                        let lap = luma(x - 1, y) + luma(x + 1, y) + luma(x, y - 1) + luma(x, y + 1) - 4 * c
+                        sum += c
+                        sum2 += c * c
+                        lap2 += lap * lap
+                    }
+                }
+                let n = Float(tile * tile)
+                let contrast = max(0, sum2 / n - (sum / n) * (sum / n)).squareRoot()
+                if contrast > 0.03 { scores.append((lap2 / n).squareRoot() / contrast) }
             }
         }
-        guard count > 0 else { return 0.5 }
-        let mean = sum / Double(count)
-        let variance = max(0.0, sum2 / Double(count) - mean * mean)
-        let std = sqrt(variance)
-        // Map typical thumbnail Laplacian std [0.005 .. 0.095] smoothly onto [0 .. 1]
-        let norm = (std - 0.005) / 0.090
-        return Float(min(max(norm, 0.0), 1.0))
+        // Nothing with enough texture to judge focus by
+        guard scores.count >= 4 else { return 0.5 }
+        scores.sort()
+        let v = max(scores[Int(Float(scores.count) * 0.9)], 1e-4)
+        // Log scale: 0.10 (clearly blurred) -> 0, 0.80 (crisp) -> 1
+        return min(max((log(v) - log(0.10)) / (log(0.80) - log(0.10)), 0), 1)
     }
 }

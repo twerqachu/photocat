@@ -90,7 +90,7 @@ struct PhotoMiniMapCard: View {
                     } label: {
                         Label("Fix Place", systemImage: "pencil.and.outline")
                             .font(.system(size: 10.5, weight: .semibold))
-                            .foregroundColor(.black)
+                            .foregroundColor(PCTheme.accentForeground)
                             .frame(maxWidth: .infinity)
                             .padding(.vertical, 4.5)
                             .background(PCTheme.accentWarm)
@@ -154,7 +154,7 @@ struct PhotoMiniMapCard: View {
                         } label: {
                             Label("Detect", systemImage: "sparkles")
                                 .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundColor(.black)
+                                .foregroundColor(PCTheme.accentForeground)
                                 .frame(maxWidth: .infinity)
                                 .padding(.vertical, 5)
                                 .background(state.hasGeoCLIP ? PCTheme.accentWarm : PCTheme.elevatedBg)
@@ -334,7 +334,7 @@ struct GeoCorrectionSheetView: View {
                     } else {
                         Text("Search")
                             .font(.system(size: 11, weight: .semibold))
-                            .foregroundColor(.black)
+                            .foregroundColor(PCTheme.accentForeground)
                     }
                 }
                 .padding(.horizontal, 10)
@@ -445,7 +445,7 @@ struct GeoCorrectionSheetView: View {
                 } label: {
                     Label("Apply Location", systemImage: "checkmark")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(.black)
+                        .foregroundColor(PCTheme.accentForeground)
                         .padding(.horizontal, 14)
                         .padding(.vertical, 6)
                         .background(selectedPlace != nil ? PCTheme.accentWarm : PCTheme.textMuted.opacity(0.4))
@@ -507,7 +507,7 @@ struct CatalogMapSheet: View {
                 } label: {
                     Label(state.isOrganizingGeo ? "Organizing..." : "Organize by Location", systemImage: "location.magnifyingglass")
                         .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundColor(.black)
+                        .foregroundColor(PCTheme.accentForeground)
                         .padding(.horizontal, 11)
                         .padding(.vertical, 5)
                         .background(PCTheme.accentWarm)
@@ -556,7 +556,7 @@ struct CatalogMapSheet: View {
                                         .foregroundColor(.white)
                                     Text("\(loc.count)")
                                         .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                        .foregroundColor(.black)
+                                        .foregroundColor(PCTheme.accentForeground)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)
                                         .background(PCTheme.accentWarm)

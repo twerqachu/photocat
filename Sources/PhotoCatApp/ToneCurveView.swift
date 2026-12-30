@@ -131,8 +131,135 @@ struct HistogramView: View {
     }
 }
 
+struct VectorscopeView: View {
+    let data: VectorscopeData
+
+    private let targets: [(String, Double, Double, Color)] = [
+        ("R", -0.1146, 0.5000, Color(red: 1.0, green: 0.34, blue: 0.34)),
+        ("M",  0.3854, 0.4542, Color(red: 0.94, green: 0.36, blue: 0.85)),
+        ("B",  0.5000, -0.0458, Color(red: 0.34, green: 0.58, blue: 1.0)),
+        ("C",  0.1146, -0.5000, Color(red: 0.28, green: 0.88, blue: 0.90)),
+        ("G", -0.3854, -0.4542, Color(red: 0.30, green: 0.90, blue: 0.46)),
+        ("Y", -0.5000, 0.0458, Color(red: 0.96, green: 0.88, blue: 0.30))
+    ]
+
+    var body: some View {
+        Canvas { ctx, size in
+            let w = size.width
+            let h = size.height
+            let rad = min(w, h) * 0.44
+            let cx = w * 0.5
+            let cy = h * 0.5
+
+            // Concentric graticule rings
+            for frac in [0.33, 0.66, 1.0] {
+                let r = rad * frac
+                let rect = CGRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
+                ctx.stroke(Path(ellipseIn: rect), with: .color(.white.opacity(frac == 1.0 ? 0.22 : 0.09)), lineWidth: 0.8)
+            }
+            // Crosshair
+            var cross = Path()
+            cross.move(to: CGPoint(x: cx - rad, y: cy))
+            cross.addLine(to: CGPoint(x: cx + rad, y: cy))
+            cross.move(to: CGPoint(x: cx, y: cy - rad))
+            cross.addLine(to: CGPoint(x: cx, y: cy + rad))
+            ctx.stroke(cross, with: .color(.white.opacity(0.08)), lineWidth: 0.7)
+
+            // Classic skin-tone I-line (~123° in Cb/Cr plane)
+            let skinAngle = 123.0 * Double.pi / 180.0
+            var skinLine = Path()
+            skinLine.move(to: CGPoint(x: cx, y: cy))
+            skinLine.addLine(to: CGPoint(x: cx + cos(skinAngle) * rad, y: cy - sin(skinAngle) * rad))
+            ctx.stroke(skinLine, with: .color(PCTheme.accentWarm.opacity(0.55)), lineWidth: 1.0)
+
+            // Vectorscope density plot
+            if data.grid.count == 64 * 64 {
+                let invMax = 1.0 / Double(max(1, data.maxCount))
+                for gy in 0..<64 {
+                    for gx in 0..<64 {
+                        let v = data.grid[gy * 64 + gx]
+                        guard v > 0 else { continue }
+                        let cb = (Double(gx) / 63.0 - 0.5) * 2.0
+                        let cr = (0.5 - Double(gy) / 63.0) * 2.0
+                        let px = cx + cb * rad
+                        let py = cy - cr * rad
+                        let norm = pow(Double(v) * invMax, 0.48)
+                        let r = max(0.0, min(1.0, 0.5 + cr * 0.9))
+                        let b = max(0.0, min(1.0, 0.5 + cb * 0.9))
+                        let g = max(0.0, min(1.0, 0.5 - cr * 0.35 - cb * 0.2))
+                        let rect = CGRect(x: px - 1.1, y: py - 1.1, width: 2.2, height: 2.2)
+                        ctx.fill(Path(ellipseIn: rect), with: .color(Color(red: r, green: g, blue: b).opacity(0.28 + norm * 0.72)))
+                    }
+                }
+            }
+
+            // Target dots
+            for (_, cb, cr, col) in targets {
+                let tx = cx + cb * 1.55 * rad
+                let ty = cy - cr * 1.55 * rad
+                let tr = CGRect(x: tx - 2.5, y: ty - 2.5, width: 5, height: 5)
+                ctx.stroke(Path(tr), with: .color(col.opacity(0.65)), lineWidth: 0.9)
+            }
+        }
+        .background(PCTheme.canvasBg)
+        .clipShape(RoundedRectangle(cornerRadius: 7))
+        .overlay(RoundedRectangle(cornerRadius: 7).stroke(PCTheme.borderSubtle, lineWidth: 1))
+    }
+}
+
+struct LiveHistogramView: View {
+    @ObservedObject var displayStore: RenderDisplayStore
+    var showClipping: Bool = false
+    var onToggleClipping: (() -> Void)? = nil
+    @State private var showVectorscope = false
+
+    var body: some View {
+        ZStack(alignment: .top) {
+            if showVectorscope {
+                VectorscopeView(data: displayStore.vectorscope)
+            } else {
+                HistogramView(
+                    histogram: displayStore.histogram,
+                    showClipping: showClipping,
+                    onToggleClipping: onToggleClipping
+                )
+            }
+            HStack(spacing: 2) {
+                Button {
+                    showVectorscope = false
+                } label: {
+                    Text("Hist")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .foregroundColor(!showVectorscope ? PCTheme.accentForeground : PCTheme.textMuted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(!showVectorscope ? PCTheme.accentWarm.opacity(0.9) : Color.black.opacity(0.45))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .pointingHand()
+                Button {
+                    showVectorscope = true
+                } label: {
+                    Text("Scope")
+                        .font(.system(size: 7.5, weight: .semibold))
+                        .foregroundColor(showVectorscope ? PCTheme.accentForeground : PCTheme.textMuted)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(showVectorscope ? PCTheme.accentWarm.opacity(0.9) : Color.black.opacity(0.45))
+                        .clipShape(Capsule())
+                }
+                .buttonStyle(.plain)
+                .pointingHand()
+            }
+            .padding(.top, 3)
+        }
+    }
+}
+
 struct ToneCurveView: View {
     @EnvironmentObject var state: AppState
+    @ObservedObject var displayStore: RenderDisplayStore
     @State private var channel: Int = 0 // 0=RGB, 1=R, 2=G, 3=B
     @State private var activePoint: Int?
     @State private var hoveringPoint: Int?
@@ -262,9 +389,9 @@ struct ToneCurveView: View {
                 ZStack {
                     Canvas { ctx, size in
                         // Subtle luminance histogram silhouette behind curve
-                        let bins = state.histogram.luma
+                        let bins = displayStore.histogram.luma
                         if bins.count == 256 {
-                            let maxV = max(Float(state.histogram.maxCount), 1)
+                            let maxV = max(Float(displayStore.histogram.maxCount), 1)
                             var hp = Path()
                             hp.move(to: CGPoint(x: 0, y: size.height))
                             for i in 0..<256 {

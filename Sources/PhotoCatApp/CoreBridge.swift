@@ -2,6 +2,7 @@ import AppKit
 import CoreLocation
 import CPhotoCatCore
 import Foundation
+import ImageIO
 import SwiftUI
 
 // MARK: - C String Helpers
@@ -87,6 +88,49 @@ func makeCGImageOwning(_ rgba8: UnsafeMutablePointer<pc_rgba8_t>) -> CGImage? {
     )
 }
 
+func makeHDRCGImage(from image: ManagedImage) -> CGImage? {
+    var f16Ptr: UnsafeMutablePointer<UInt16>?
+    var w: Int32 = 0
+    var h: Int32 = 0
+    guard pc_image_to_rgba16f(image.ptr, &f16Ptr, &w, &h) == PC_OK,
+          let buf = f16Ptr, w > 0, h > 0 else {
+        return nil
+    }
+    let byteCount = Int(w) * Int(h) * 8
+    guard let provider = CGDataProvider(
+        dataInfo: buf,
+        data: buf,
+        size: byteCount,
+        releaseData: { info, _, _ in
+            free(info)
+        }
+    ) else {
+        free(buf)
+        return nil
+    }
+    let cs = CGColorSpace(name: CGColorSpace.extendedLinearDisplayP3)
+        ?? CGColorSpace(name: CGColorSpace.extendedLinearSRGB)
+        ?? CGColorSpaceCreateDeviceRGB()
+    let bitmapInfo = CGBitmapInfo(rawValue:
+        CGBitmapInfo.floatComponents.rawValue |
+        CGBitmapInfo.byteOrder16Little.rawValue |
+        CGImageAlphaInfo.premultipliedLast.rawValue
+    )
+    return CGImage(
+        width: Int(w),
+        height: Int(h),
+        bitsPerComponent: 16,
+        bitsPerPixel: 64,
+        bytesPerRow: Int(w) * 8,
+        space: cs,
+        bitmapInfo: bitmapInfo,
+        provider: provider,
+        decode: nil,
+        shouldInterpolate: true,
+        intent: .defaultIntent
+    )
+}
+
 // MARK: - Swift Models
 
 enum WorkspaceMode: String, CaseIterable, Identifiable {
@@ -132,8 +176,8 @@ enum LibraryView: Hashable {
 }
 
 enum SortField: Int, CaseIterable, Identifiable {
-    case added = 0
     case dateTaken = 1
+    case added = 0
     case name = 2
     case rating = 3
     case size = 4
@@ -160,7 +204,7 @@ enum SortField: Int, CaseIterable, Identifiable {
     }
 }
 
-struct SidebarCounts {
+struct SidebarCounts: Equatable {
     var all = 0
     var recent = 0
     var favorites = 0
@@ -216,6 +260,8 @@ struct PhotoItem: Identifiable, Hashable {
     var aiQualityBucket: String
     var aiBurstGroup: Int
     var aiIsBurstBest: Bool
+    var parentPhotoID: Int64 = 0
+    var copyName: String = ""
 
     var aiTagList: [String] {
         aiTags
@@ -270,12 +316,40 @@ struct PhotoItem: Identifiable, Hashable {
         aiQualityBucket = cString(r.ai_quality_bucket)
         aiBurstGroup = Int(r.ai_burst_group)
         aiIsBurstBest = r.ai_is_burst_best != 0
+        parentPhotoID = r.parent_photo_id
+        copyName = cString(r.copy_name)
+    }
+
+    /// Thumbnail rendered with this photo's edits, next to the original one
+    var editedThumbPath: String? {
+        guard isEdited, !thumbPath.isEmpty else { return nil }
+        return CatalogBridge.editedThumbURL(photoID: id, thumbDir: URL(fileURLWithPath: thumbPath).deletingLastPathComponent()).path
+    }
+
+    /// Camera metadata for an exported file. GPS is written only when it came from the file or was set by hand,
+    /// never from an AI guess.
+    func exportExif(includeLocation: Bool) -> pc_exif_t {
+        var ex = pc_exif_t()
+        writeCString(cameraMake, to: &ex.camera_make)
+        writeCString(cameraModel, to: &ex.camera_model)
+        writeCString(lensModel, to: &ex.lens_model)
+        writeCString(dateTaken, to: &ex.date_taken)
+        ex.iso = Int32(clamping: iso)
+        ex.exposure_time = exposureTime
+        ex.aperture = aperture
+        ex.focal_length = focalLength
+        if includeLocation, hasGPS, geoSource == 1 || geoSource == 3 {
+            ex.has_gps = 1
+            ex.gps_lat = gpsLat
+            ex.gps_lon = gpsLon
+        }
+        return ex
     }
 
     var geoSourceBadge: String {
         switch geoSource {
         case 1: return "EXIF GPS"
-        case 2: return String(format: "GeoCLIP AI · %d%%", Int((geoConfidence * 100).rounded()))
+        case 2: return String(format: "AI guess · %d%%", Int((geoConfidence * 100).rounded()))
         case 3: return "Manual"
         default: return ""
         }
@@ -462,6 +536,18 @@ struct HistogramData {
     }
 }
 
+struct VectorscopeData: Sendable {
+    var grid: [UInt32] = Array(repeating: 0, count: 64 * 64)
+    var maxCount: UInt32 = 1
+
+    init() {}
+
+    init(grid: [UInt32], maxCount: UInt32) {
+        self.grid = grid
+        self.maxCount = max(1, maxCount)
+    }
+}
+
 struct SceneAnalysis {
     let meanLuma: Float
     let dynamicRange: Float
@@ -606,6 +692,21 @@ struct ExportSettings {
     var suffix: String = "_photocat"
     var destinationFolder: URL? = nil
     var openInFinder: Bool = true
+    var includeMetadata: Bool = true
+    /// Off by default: a shared photo should not reveal where it was taken unless asked to
+    var includeLocation: Bool = false
+    var superResScale: Int = 1
+
+    /// First free name in `folder`: never the original, an existing file, or a file from the same batch
+    static func uniqueURL(in folder: URL, base: String, suffix: String, ext: String) -> URL {
+        var url = folder.appendingPathComponent("\(base)\(suffix).\(ext)")
+        var n = 2
+        while FileManager.default.fileExists(atPath: url.path) {
+            url = folder.appendingPathComponent("\(base)\(suffix)-\(n).\(ext)")
+            n += 1
+        }
+        return url
+    }
 
     mutating func apply(_ preset: ExportPreset) {
         format = preset.format
@@ -622,6 +723,7 @@ struct ExportSettings {
         case Int32(PC_EXPORT_PNG): return "png"
         case Int32(PC_EXPORT_TIFF): return "tif"
         case Int32(PC_EXPORT_WEBP): return "webp"
+        case Int32(PC_EXPORT_HEIC_HDR): return "heic"
         default: return "jpg"
         }
     }
@@ -750,6 +852,20 @@ extension pc_edit_params_t {
             portrait_eye_enhance = 0
             portrait_undereye = 0
             portrait_face_light = 0
+        case UInt32(PC_TOOL_CALIBRATION):
+            cal_shadow_tint = 0; cal_red_hue = 0; cal_red_sat = 0
+            cal_green_hue = 0; cal_green_sat = 0; cal_blue_hue = 0; cal_blue_sat = 0
+        case UInt32(PC_TOOL_POINT_COLOR):
+            point_colors = d.point_colors
+        case UInt32(PC_TOOL_MASKS):
+            mask_count = 0; masks = d.masks
+        case UInt32(PC_TOOL_LENS_BLUR):
+            lens_blur_amount = 0; lens_blur_focus_x = 0.5; lens_blur_focus_y = 0.5
+            lens_blur_focus_depth = -1; lens_blur_focus_range = 25; lens_blur_bokeh_boost = 30
+        case UInt32(PC_TOOL_ERASE):
+            erase_stroke_count = 0
+        case UInt32(PC_TOOL_AI_DENOISE):
+            ai_denoise_amount = 0
         default:
             break
         }
@@ -824,6 +940,22 @@ extension pc_edit_params_t {
             return (heal_spot_count > 0 && nz(portrait_blemish_amount)) ||
                 nz(portrait_skin_smooth) || nz(portrait_eye_enhance) ||
                 nz(portrait_undereye) || nz(portrait_face_light)
+        case UInt32(PC_TOOL_CALIBRATION):
+            return nz(cal_shadow_tint) || nz(cal_red_hue) || nz(cal_red_sat) ||
+                nz(cal_green_hue) || nz(cal_green_sat) || nz(cal_blue_hue) || nz(cal_blue_sat)
+        case UInt32(PC_TOOL_POINT_COLOR):
+            return withUnsafeBytes(of: point_colors) { raw in
+                let buf = raw.bindMemory(to: pc_point_color_t.self)
+                return buf.contains { $0.enabled != 0 && (nz($0.shift_h) || nz($0.shift_s) || nz($0.shift_l)) }
+            }
+        case UInt32(PC_TOOL_MASKS):
+            return mask_count > 0
+        case UInt32(PC_TOOL_LENS_BLUR):
+            return nz(lens_blur_amount)
+        case UInt32(PC_TOOL_ERASE):
+            return erase_stroke_count > 0
+        case UInt32(PC_TOOL_AI_DENOISE):
+            return nz(ai_denoise_amount)
         default:
             return false
         }
@@ -835,6 +967,36 @@ extension pc_edit_params_t {
         var out = pc_edit_params_t()
         pc_edit_params_blend(&b, &t, amount, &out)
         return out
+    }
+
+    /// Default look with this photo's own crop, rotation and flips
+    var neutralPreservingGeometry: pc_edit_params_t {
+        var base = pc_edit_params_t.makeDefault()
+        base.crop_x = crop_x
+        base.crop_y = crop_y
+        base.crop_w = crop_w
+        base.crop_h = crop_h
+        base.straighten = straighten
+        base.rotate_steps = rotate_steps
+        base.flip_h = flip_h
+        base.flip_v = flip_v
+        let crop = UInt32(PC_TOOL_CROP)
+        base.enabled_tools = (base.enabled_tools & ~crop) | (enabled_tools & crop)
+        return base
+    }
+
+    var jsonString: String? {
+        var p = self
+        var out: UnsafeMutablePointer<CChar>?
+        guard pc_edit_params_to_json(&p, &out) == PC_OK, let s = out else { return nil }
+        defer { pc_free_string(s) }
+        return String(cString: s)
+    }
+
+    init?(json: String) {
+        var p = pc_edit_params_t.makeDefault()
+        guard json.withCString({ pc_edit_params_from_json($0, &p) }) == PC_OK else { return nil }
+        self = p
     }
 
     func applying(from src: pc_edit_params_t, mask: EditSyncMask) -> pc_edit_params_t {
@@ -934,10 +1096,20 @@ extension pc_edit_params_t {
             out.ch_bal_sh = src.ch_bal_sh
             out.ch_bal_mid = src.ch_bal_mid
             out.ch_bal_hi = src.ch_bal_hi
+            out.cal_shadow_tint = src.cal_shadow_tint
+            out.cal_red_hue = src.cal_red_hue
+            out.cal_red_sat = src.cal_red_sat
+            out.cal_green_hue = src.cal_green_hue
+            out.cal_green_sat = src.cal_green_sat
+            out.cal_blue_hue = src.cal_blue_hue
+            out.cal_blue_sat = src.cal_blue_sat
+            out.point_colors = src.point_colors
             syncToolBit(UInt32(PC_TOOL_COLOR))
             syncToolBit(UInt32(PC_TOOL_BW))
             syncToolBit(UInt32(PC_TOOL_TONING))
             syncToolBit(UInt32(PC_TOOL_COLOR_HARMONY))
+            syncToolBit(UInt32(PC_TOOL_CALIBRATION))
+            syncToolBit(UInt32(PC_TOOL_POINT_COLOR))
         }
         if mask.creativeAndMood {
             out.lut_builtin_id = src.lut_builtin_id
@@ -1012,10 +1184,16 @@ extension pc_edit_params_t {
             out.relight_dehalo = src.relight_dehalo
             out.relight_warmth_near = src.relight_warmth_near
             out.relight_warmth_far = src.relight_warmth_far
+            let styleChanged = (src.rsfnet_style != out.rsfnet_style)
             out.rsfnet_style = src.rsfnet_style
             out.rsfnet_amount = src.rsfnet_amount
-            out.ai_sliders_applied = src.ai_sliders_applied
-            out.ai_base = src.ai_base
+            if mask.exposureAndTone && mask.whiteBalance && mask.colorAndHSL {
+                out.ai_sliders_applied = src.ai_sliders_applied
+                out.ai_base = src.ai_base
+            } else if styleChanged {
+                out.ai_sliders_applied = 0
+                out.ai_base = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            }
             syncToolBit(UInt32(PC_TOOL_HIGH_KEY))
             syncToolBit(UInt32(PC_TOOL_RELIGHT))
             syncToolBit(UInt32(PC_TOOL_AI_RETOUCH))
@@ -1054,12 +1232,116 @@ extension pc_edit_params_t {
             whiteBalance: nz(temperature) || nz(tint),
             exposureAndTone: nz(exposure) || nz(contrast) || nz(highlights) || nz(shadows) || nz(whites) || nz(blacks) || curvesMoved || isToolModified(UInt32(PC_TOOL_ENHANCE)),
             presenceAndDetail: isToolModified(UInt32(PC_TOOL_STRUCTURE)) || isToolModified(UInt32(PC_TOOL_DETAILS)) || isToolModified(UInt32(PC_TOOL_DENOISE)) || isToolModified(UInt32(PC_TOOL_LANDSCAPE)) || isToolModified(UInt32(PC_TOOL_SUPERCONTRAST)) || nz(dev_sharpen) || nz(dev_denoise_luma) || nz(dev_denoise_color) || nz(optics_distortion) || nz(optics_devignette) || nz(optics_ca),
-            colorAndHSL: isToolModified(UInt32(PC_TOOL_COLOR)) || isToolModified(UInt32(PC_TOOL_BW)) || isToolModified(UInt32(PC_TOOL_TONING)) || isToolModified(UInt32(PC_TOOL_COLOR_HARMONY)),
+            colorAndHSL: isToolModified(UInt32(PC_TOOL_COLOR)) || isToolModified(UInt32(PC_TOOL_BW)) || isToolModified(UInt32(PC_TOOL_TONING)) || isToolModified(UInt32(PC_TOOL_COLOR_HARMONY)) || isToolModified(UInt32(PC_TOOL_CALIBRATION)) || isToolModified(UInt32(PC_TOOL_POINT_COLOR)),
             creativeAndMood: isToolModified(UInt32(PC_TOOL_MOOD)) || isToolModified(UInt32(PC_TOOL_MATTE)) || isToolModified(UInt32(PC_TOOL_GLOW)) || isToolModified(UInt32(PC_TOOL_GRAIN)) || isToolModified(UInt32(PC_TOOL_DRAMATIC)) || isToolModified(UInt32(PC_TOOL_VIGNETTE)) || isToolModified(UInt32(PC_TOOL_SUNRAYS)) || isToolModified(UInt32(PC_TOOL_ATMOSPHERE)),
             portrait: isToolModified(UInt32(PC_TOOL_HIGH_KEY)) || isToolModified(UInt32(PC_TOOL_RELIGHT)) || isToolModified(UInt32(PC_TOOL_AI_RETOUCH)) || isToolModified(UInt32(PC_TOOL_PORTRAIT)),
             cropAndTransform: isToolModified(UInt32(PC_TOOL_CROP)) || nz(transform_vertical) || nz(transform_horizontal) || nz(transform_aspect),
             dodgeAndBurn: isToolModified(UInt32(PC_TOOL_DODGE_BURN))
         )
+    }
+
+    func changedGroups(comparedTo prev: pc_edit_params_t) -> EditSyncMask {
+        func groupChanged(_ keyPath: WritableKeyPath<EditSyncMask, Bool>) -> Bool {
+            var m = EditSyncMask.none
+            m[keyPath: keyPath] = true
+            var applied = prev.applying(from: self, mask: m)
+            var base = prev
+            return memcmp(&applied, &base, MemoryLayout<pc_edit_params_t>.size) != 0
+        }
+        return EditSyncMask(
+            whiteBalance: groupChanged(\.whiteBalance),
+            exposureAndTone: groupChanged(\.exposureAndTone),
+            presenceAndDetail: groupChanged(\.presenceAndDetail),
+            colorAndHSL: groupChanged(\.colorAndHSL),
+            creativeAndMood: groupChanged(\.creativeAndMood),
+            portrait: groupChanged(\.portrait),
+            cropAndTransform: false,
+            dodgeAndBurn: false
+        )
+    }
+
+    // MARK: - Point Color / Mask / Erase Tuple Helpers
+
+    func pointColor(at index: Int) -> pc_point_color_t {
+        let idx = max(0, min(Int(PC_MAX_POINT_COLORS) - 1, index))
+        return withUnsafeBytes(of: point_colors) { raw in
+            raw.bindMemory(to: pc_point_color_t.self)[idx]
+        }
+    }
+
+    mutating func setPointColor(_ value: pc_point_color_t, at index: Int) {
+        let idx = max(0, min(Int(PC_MAX_POINT_COLORS) - 1, index))
+        withUnsafeMutableBytes(of: &point_colors) { raw in
+            raw.bindMemory(to: pc_point_color_t.self)[idx] = value
+        }
+    }
+
+    func maskLayer(at index: Int) -> pc_mask_layer_t {
+        let idx = max(0, min(Int(PC_MAX_MASKS) - 1, index))
+        return withUnsafeBytes(of: masks) { raw in
+            raw.bindMemory(to: pc_mask_layer_t.self)[idx]
+        }
+    }
+
+    mutating func setMaskLayer(_ layer: pc_mask_layer_t, at index: Int) {
+        let idx = max(0, min(Int(PC_MAX_MASKS) - 1, index))
+        withUnsafeMutableBytes(of: &masks) { raw in
+            raw.bindMemory(to: pc_mask_layer_t.self)[idx] = layer
+        }
+    }
+
+    @discardableResult
+    mutating func addMaskLayer(_ layer: pc_mask_layer_t) -> Int? {
+        let count = Int(mask_count)
+        guard count >= 0, count < Int(PC_MAX_MASKS) else { return nil }
+        setMaskLayer(layer, at: count)
+        mask_count = Int32(count + 1)
+        enabled_tools |= UInt32(PC_TOOL_MASKS)
+        return count
+    }
+
+    mutating func removeMaskLayer(at index: Int) {
+        let count = Int(mask_count)
+        guard index >= 0, index < count else { return }
+        withUnsafeMutableBytes(of: &masks) { raw in
+            let buf = raw.bindMemory(to: pc_mask_layer_t.self)
+            for i in index..<(count - 1) {
+                buf[i] = buf[i + 1]
+            }
+            buf[count - 1] = pc_mask_layer_t()
+        }
+        mask_count = Int32(count - 1)
+    }
+
+    mutating func addMaskStroke(maskIndex: Int, x: Float, y: Float, radius: Float, feather: Float, erase: Bool) {
+        guard maskIndex >= 0, maskIndex < Int(mask_count) else { return }
+        var layer = maskLayer(at: maskIndex)
+        let sc = Int(layer.stroke_count)
+        guard sc >= 0, sc < Int(PC_MAX_MASK_STROKES) else { return }
+        let stroke = pc_mask_stroke_t(x: x, y: y, radius: radius, feather: feather, erase: erase ? 1 : 0)
+        withUnsafeMutableBytes(of: &layer.strokes) { raw in
+            raw.bindMemory(to: pc_mask_stroke_t.self)[sc] = stroke
+        }
+        layer.stroke_count = Int32(sc + 1)
+        setMaskLayer(layer, at: maskIndex)
+        enabled_tools |= UInt32(PC_TOOL_MASKS)
+    }
+
+    mutating func addEraseStroke(x: Float, y: Float, radius: Float) {
+        let sc = Int(erase_stroke_count)
+        guard sc >= 0, sc < Int(PC_MAX_ERASE_STROKES) else { return }
+        let stroke = pc_erase_stroke_t(x: x, y: y, radius: radius)
+        withUnsafeMutableBytes(of: &erase_strokes) { raw in
+            raw.bindMemory(to: pc_erase_stroke_t.self)[sc] = stroke
+        }
+        erase_stroke_count = Int32(sc + 1)
+        enabled_tools |= UInt32(PC_TOOL_ERASE)
+    }
+
+    mutating func undoLastEraseStroke() {
+        if erase_stroke_count > 0 {
+            erase_stroke_count -= 1
+        }
     }
 }
 
@@ -1133,7 +1415,22 @@ final class ThumbnailCache: @unchecked Sendable {
     private let cache = NSCache<NSString, NSImage>()
 
     private init() {
-        cache.countLimit = 500
+        cache.countLimit = 1200
+        cache.totalCostLimit = 256 * 1024 * 1024
+    }
+
+    private static func decodeEagerNSImage(atPath path: String) -> NSImage? {
+        let url = URL(fileURLWithPath: path)
+        if let src = CGImageSourceCreateWithURL(url as CFURL, nil) {
+            let opts: [CFString: Any] = [
+                kCGImageSourceShouldCacheImmediately: true,
+                kCGImageSourceShouldCache: true
+            ]
+            if let cg = CGImageSourceCreateImageAtIndex(src, 0, opts as CFDictionary) {
+                return NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            }
+        }
+        return NSImage(contentsOfFile: path)
     }
 
     func image(forPath path: String) -> NSImage? {
@@ -1141,7 +1438,28 @@ final class ThumbnailCache: @unchecked Sendable {
     }
 
     func store(_ image: NSImage, forPath path: String) {
-        cache.setObject(image, forKey: path as NSString)
+        let cost = max(1, Int(image.size.width * image.size.height) * 4)
+        cache.setObject(image, forKey: path as NSString, cost: cost)
+    }
+
+    /// Synchronous memory-only lookup so cards display cached thumbs on frame 0 without flicker
+    func cached(for photo: PhotoItem) -> NSImage? {
+        for path in [photo.editedThumbPath, photo.thumbPath].compactMap({ $0 }) where !path.isEmpty {
+            if let hit = image(forPath: path) { return hit }
+        }
+        return nil
+    }
+
+    /// Thumbnail to show for a photo: the edited render if there is one, else the original
+    func load(for photo: PhotoItem) async -> NSImage? {
+        for path in [photo.editedThumbPath, photo.thumbPath].compactMap({ $0 }) where !path.isEmpty {
+            if let hit = image(forPath: path) { return hit }
+            if let ns = await Task.detached(priority: .utility, operation: { Self.decodeEagerNSImage(atPath: path) }).value {
+                store(ns, forPath: path)
+                return ns
+            }
+        }
+        return nil
     }
 
     func remove(forPath path: String) {
@@ -1224,22 +1542,42 @@ enum RSFNetStyle: Int32, CaseIterable, Identifiable {
         }
     }
 
+    /// What the look does, not which network makes it. The network name stays in `title`.
     var shortLabel: String {
         switch self {
-        case .ppr10kA: return "RSF A"
-        case .ppr10kB: return "RSF B"
-        case .ppr10kC: return "RSF C"
-        case .fivek: return "RSF 5K"
-        case .seplutPPR10kA: return "Sep P"
-        case .seplutFivek: return "Sep 5K"
-        case .adaintPPR10kA: return "Ada P"
-        case .adaintFivek: return "Ada 5K"
+        case .adaintPPR10kA: return "Portrait"
+        case .adaintFivek: return "Scenic"
+        case .seplutFivek: return "Rich"
+        case .seplutPPR10kA: return "Soft"
+        case .ppr10kA: return "Local A"
+        case .ppr10kB: return "Local B"
+        case .ppr10kC: return "Local C"
+        case .fivek: return "Local D"
         }
     }
 
-    var isPrimaryRow: Bool {
+    var summary: String {
         switch self {
-        case .ppr10kA, .ppr10kB, .ppr10kC: return true
+        case .adaintPPR10kA: return "Bright, natural skin. Best for people."
+        case .adaintFivek: return "Contrast and colour for landscapes, snow and travel."
+        case .seplutFivek: return "Like Scenic, with cooler shadows."
+        case .seplutPPR10kA: return "Lifted shadows, low contrast."
+        case .ppr10kA: return "Cool and bright, adjusted region by region."
+        case .ppr10kB: return "Subtle, close to the original."
+        case .ppr10kC: return "Strong sky and colour, adjusted region by region."
+        case .fivek: return "Strong contrast, adjusted region by region."
+        }
+    }
+
+    /// Tooltip: result first, then network and licence.
+    var helpText: String {
+        "\(summary)\n\(title)" + (isResearchOnly ? " · non-commercial use only" : "")
+    }
+
+    /// RSFNet's authors allow academic, non-commercial use only. See MODELS.md.
+    var isResearchOnly: Bool {
+        switch self {
+        case .ppr10kA, .ppr10kB, .ppr10kC, .fivek: return true
         default: return false
         }
     }
@@ -1248,12 +1586,21 @@ enum RSFNetStyle: Int32, CaseIterable, Identifiable {
         pc_ai_has_retouch_model(rawValue) != 0
     }
 
+    /// Looks from Apache-2.0 networks. Only these are ever picked automatically while one is installed.
     static var primaryCases: [RSFNetStyle] {
-        [.ppr10kA, .ppr10kB, .ppr10kC].filter { $0.isAvailable }
+        [.adaintPPR10kA, .adaintFivek, .seplutFivek, .seplutPPR10kA].filter { $0.isAvailable }
     }
 
     static var comparisonCases: [RSFNetStyle] {
-        [.fivek, .seplutPPR10kA, .seplutFivek, .adaintPPR10kA, .adaintFivek].filter { $0.isAvailable }
+        [.ppr10kA, .ppr10kB, .ppr10kC, .fivek].filter { $0.isAvailable }
+    }
+
+    /// Look the app picks by itself. RSFNet is a last resort when no other model file is installed.
+    static func automatic(forPeople: Bool) -> RSFNetStyle? {
+        let order: [RSFNetStyle] = forPeople
+            ? [.adaintPPR10kA, .seplutPPR10kA, .adaintFivek, .ppr10kA]
+            : [.adaintFivek, .seplutFivek, .adaintPPR10kA, .fivek]
+        return order.first { $0.isAvailable }
     }
 
     static var availableCases: [RSFNetStyle] {
@@ -1276,8 +1623,10 @@ enum AIEngine {
         candidates.append(support)
 
         for dir in candidates {
-            let check = dir.appendingPathComponent("adaptive_photo_mobile_int8_qdq.onnx")
-            if FileManager.default.fileExists(atPath: check.path) {
+            // Any one model is enough: an open-licence install leaves the restricted files out.
+            let markers = ["lut_models", "rsfnet", "adaptive_photo_mobile_int8_qdq.onnx",
+                           "image_adaptive_3dlut_classifier_srgb.onnx", "geoclip"]
+            if markers.contains(where: { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }) {
                 if dir.path.withCString({ pc_ai_init($0) }) == PC_OK {
                     return true
                 }
@@ -1289,7 +1638,14 @@ enum AIEngine {
     static var isAvailable: Bool { pc_ai_is_available() != 0 }
     static var has3DLUTModel: Bool { pc_ai_has_3dlut_model() != 0 }
     static var hasGeoCLIP: Bool { pc_ai_has_geoclip() != 0 }
+    static var hasAestheticModel: Bool { pc_ai_has_aesthetic_model() != 0 }
     static var hasRSFNet: Bool { pc_ai_has_rsfnet() != 0 }
+
+    static func predictAesthetic(image: ManagedImage) -> Float? {
+        var score: Float = 0
+        guard pc_ai_predict_aesthetic(image.ptr, &score, nil) == PC_OK else { return nil }
+        return score
+    }
 
     static func estimateRetouchSliders(image: ManagedImage, style: Int32) -> pc_edit_params_t? {
         var fitted = pc_edit_params_t.makeDefault()
@@ -1438,6 +1794,26 @@ final class ManagedImage: @unchecked Sendable {
         return HistogramData(raw: h)
     }
 
+    func computeVectorscope() -> VectorscopeData {
+        var grid = [UInt32](repeating: 0, count: 64 * 64)
+        var maxV: UInt32 = 1
+        pc_compute_vectorscope(ptr, &grid, &maxV)
+        return VectorscopeData(grid: grid, maxCount: maxV)
+    }
+
+    func sampleHSL(nx: Float, ny: Float) -> (h: Float, s: Float, l: Float)? {
+        var h: Float = 0, s: Float = 0, l: Float = 0
+        guard pc_sample_hsl_at(ptr, nx, ny, &h, &s, &l) == PC_OK else { return nil }
+        return (h, s, l)
+    }
+
+    func superResolution(scale: Int) -> ManagedImage? {
+        guard scale == 2 || scale == 4 else { return nil }
+        var out: UnsafeMutablePointer<pc_image_t>?
+        guard pc_ai_super_resolution(ptr, Int32(scale), &out) == PC_OK, let valid = out else { return nil }
+        return ManagedImage(valid)
+    }
+
     func analyzeScene() -> SceneAnalysis {
         var s = pc_scene_analysis_t()
         pc_analyze_scene(ptr, &s)
@@ -1451,18 +1827,33 @@ final class ManagedImage: @unchecked Sendable {
         return out
     }
 
-    func process(params: pc_edit_params_t, applyCrop: Bool) -> ManagedImage? {
-        var p = params
+    func process(paramsPtr: UnsafePointer<pc_edit_params_t>, applyCrop: Bool) -> ManagedImage? {
         var out: UnsafeMutablePointer<pc_image_t>?
-        guard pc_process_image(ptr, &p, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
+        guard pc_process_image(ptr, paramsPtr, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
         return ManagedImage(valid)
     }
 
+    func process(params: pc_edit_params_t, applyCrop: Bool) -> ManagedImage? {
+        withUnsafePointer(to: params) { ptr in
+            process(paramsPtr: ptr, applyCrop: applyCrop)
+        }
+    }
+
+    /// Fast path for slider drags; follow it with `process` for the exact result
+    func processInteractive(params: pc_edit_params_t, applyCrop: Bool) -> ManagedImage? {
+        withUnsafePointer(to: params) { pPtr in
+            var out: UnsafeMutablePointer<pc_image_t>?
+            guard pc_process_image_interactive(ptr, pPtr, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
+            return ManagedImage(valid)
+        }
+    }
+
     func applyingGeometry(params: pc_edit_params_t, applyCrop: Bool) -> ManagedImage? {
-        var p = params
-        var out: UnsafeMutablePointer<pc_image_t>?
-        guard pc_image_apply_geometry_only(ptr, &p, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
-        return ManagedImage(valid)
+        withUnsafePointer(to: params) { pPtr in
+            var out: UnsafeMutablePointer<pc_image_t>?
+            guard pc_image_apply_geometry_only(ptr, pPtr, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
+            return ManagedImage(valid)
+        }
     }
 
     func renderTileCGImage(
@@ -1517,9 +1908,12 @@ final class ManagedImage: @unchecked Sendable {
         return makeCGImageOwning(valid)
     }
 
-    func export(to path: String, options: pc_export_options_t) -> pc_status_t {
+    func export(to path: String, options: pc_export_options_t, exif: pc_exif_t? = nil) -> pc_status_t {
         var opts = options
-        return path.withCString { pc_image_export(ptr, $0, &opts) }
+        return path.withCString { p in
+            guard var ex = exif else { return pc_image_export(ptr, p, &opts) }
+            return pc_image_export_ex(ptr, p, &opts, &ex)
+        }
     }
 }
 
@@ -1716,6 +2110,123 @@ final class CatalogBridge: @unchecked Sendable {
     private let queue = DispatchQueue(label: "com.photocat.catalog", qos: .userInitiated)
     let dbURL: URL
     let thumbDirURL: URL
+    /// False when the catalog database could not be opened: nothing is loaded and nothing will be saved
+    var isOpen: Bool { handle != nil }
+    /// Called on the main queue when an edit could not be written
+    var onSaveFailed: (@MainActor () -> Void)?
+    private let revisionLock = NSLock()
+    private var editRevisions: [Int64: Int] = [:]
+
+    static func editedThumbURL(photoID: Int64, thumbDir: URL) -> URL {
+        thumbDir.appendingPathComponent("edit_\(photoID).jpg")
+    }
+
+    private func editRevision(_ id: Int64) -> Int {
+        revisionLock.lock()
+        defer { revisionLock.unlock() }
+        return editRevisions[id] ?? 0
+    }
+
+    private func markEditsChanged(_ id: Int64) {
+        revisionLock.lock()
+        editRevisions[id, default: 0] += 1
+        revisionLock.unlock()
+    }
+
+    /// Runs on `queue`, after the new edits are stored
+    private func dropEditedThumb(_ id: Int64) {
+        let url = Self.editedThumbURL(photoID: id, thumbDir: thumbDirURL)
+        try? FileManager.default.removeItem(at: url)
+        ThumbnailCache.shared.remove(forPath: url.path)
+    }
+
+    var backupDirURL: URL {
+        dbURL.deletingLastPathComponent().appendingPathComponent("backups", isDirectory: true)
+    }
+
+    /// Copies the catalog database to `backupDirURL` and keeps the newest `keep` copies.
+    /// `onlyIfNoneToday` is for the daily copy at launch.
+    @discardableResult
+    func backup(onlyIfNoneToday: Bool = false, keep: Int = 10) async -> URL? {
+        await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                guard let self, let h = self.handle else { cont.resume(returning: nil); return }
+                let fm = FileManager.default
+                let fmt = DateFormatter()
+                fmt.locale = Locale(identifier: "en_US_POSIX")
+                fmt.dateFormat = "yyyy-MM-dd-HHmmss"
+                let stamp = fmt.string(from: Date())
+                func copies() -> [String] {
+                    ((try? fm.contentsOfDirectory(atPath: self.backupDirURL.path)) ?? [])
+                        .filter { $0.hasPrefix("catalog-") && $0.hasSuffix(".sqlite3") }.sorted()
+                }
+                if onlyIfNoneToday, copies().contains(where: { $0.hasPrefix("catalog-" + stamp.prefix(10)) }) {
+                    cont.resume(returning: nil)
+                    return
+                }
+                try? fm.createDirectory(at: self.backupDirURL, withIntermediateDirectories: true)
+                let dst = self.backupDirURL.appendingPathComponent("catalog-\(stamp).sqlite3")
+                guard pc_catalog_backup(h, dst.path) == PC_OK else { cont.resume(returning: nil); return }
+                for old in copies().dropLast(keep) {
+                    try? fm.removeItem(at: self.backupDirURL.appendingPathComponent(old))
+                }
+                cont.resume(returning: dst)
+            }
+        }
+    }
+
+    /// Blocks until every write queued so far is on disk
+    func waitForPendingWrites() {
+        queue.sync {}
+    }
+
+    func createVirtualCopy(photoID: Int64, copyName: String? = nil) async -> Int64? {
+        await withCheckedContinuation { cont in
+            queue.async { [weak self] in
+                guard let self, let h = self.handle else { cont.resume(returning: nil); return }
+                var newID: Int64 = 0
+                let st: pc_status_t
+                if let name = copyName {
+                    st = name.withCString { pc_catalog_create_virtual_copy(h, photoID, $0, &newID) }
+                } else {
+                    st = pc_catalog_create_virtual_copy(h, photoID, nil, &newID)
+                }
+                cont.resume(returning: (st == PC_OK && newID > 0) ? newID : nil)
+            }
+        }
+    }
+
+    /// True if the edited thumbnail is missing or older than the original one
+    static func needsEditedThumbnail(_ photo: PhotoItem) -> Bool {
+        guard let path = photo.editedThumbPath else { return false }
+        func mtime(_ p: String) -> Date? {
+            (try? FileManager.default.attributesOfItem(atPath: p))?[.modificationDate] as? Date
+        }
+        guard let orig = mtime(photo.thumbPath) else { return false }
+        guard let edited = mtime(path) else { return true }
+        return edited < orig
+    }
+
+    func renderEditedThumbnail(for photo: PhotoItem) async -> Bool {
+        guard let path = photo.editedThumbPath else { return false }
+        let rev = editRevision(photo.id)
+        let (params, _, _) = await loadEdits(photoID: photo.id)
+        guard !params.isIdentity,
+              let src = ManagedImage.load(path: photo.thumbPath, maxDim: 0, halfSizeRaw: false),
+              let out = src.process(params: params, applyCrop: true) else { return false }
+        let opts = pc_export_options_t(
+            format: Int32(PC_EXPORT_JPEG), quality: 86, bit_depth: 8,
+            resize_mode: Int32(PC_RESIZE_NONE), resize_value: 0, color_space: Int32(PC_CS_SRGB)
+        )
+        guard out.export(to: path, options: opts) == PC_OK else { return false }
+        ThumbnailCache.shared.remove(forPath: path)
+        if editRevision(photo.id) != rev {
+            // Edited again meanwhile: this render is already out of date
+            try? FileManager.default.removeItem(atPath: path)
+            return false
+        }
+        return true
+    }
 
     init(dbURL customDBURL: URL? = nil, thumbDirURL customThumbDir: URL? = nil) {
         if let customDBURL, let customThumbDir {
@@ -1778,6 +2289,7 @@ final class CatalogBridge: @unchecked Sendable {
                         pc_catalog_upsert_prepared(h, p, &ex, tp, &id)
                     }
                 }
+                ThumbnailCache.shared.remove(forPath: thumbPath)
                 cont.resume(returning: st == PC_OK ? id : nil)
             }
         }
@@ -1933,10 +2445,15 @@ final class CatalogBridge: @unchecked Sendable {
     }
 
     func saveEdits(photoID: Int64, params: pc_edit_params_t, presetID: Int64, presetAmount: Float) {
+        markEditsChanged(photoID)
         queue.async { [weak self] in
-            guard let h = self?.handle else { return }
+            guard let self else { return }
             var p = params
-            pc_catalog_save_edits(h, photoID, &p, presetID, presetAmount)
+            if let h = self.handle, pc_catalog_save_edits(h, photoID, &p, presetID, presetAmount) == PC_OK {
+                self.dropEditedThumb(photoID)
+            } else if let report = self.onSaveFailed {
+                DispatchQueue.main.async { MainActor.assumeIsolated { report() } }
+            }
         }
     }
 
@@ -1963,8 +2480,9 @@ final class CatalogBridge: @unchecked Sendable {
 
     func removePhoto(photoID: Int64) {
         queue.async { [weak self] in
-            guard let h = self?.handle else { return }
+            guard let self, let h = self.handle else { return }
             pc_catalog_remove_photo(h, photoID)
+            self.dropEditedThumb(photoID)
         }
     }
 
@@ -2288,10 +2806,12 @@ final class CatalogBridge: @unchecked Sendable {
     func clearEdits(photoIDs: Set<Int64>) async {
         await withCheckedContinuation { cont in
             queue.async { [weak self] in
-                guard let h = self?.handle else { cont.resume(); return }
+                guard let self, let h = self.handle else { cont.resume(); return }
                 var def = pc_edit_params_t.makeDefault()
                 for id in photoIDs {
+                    self.markEditsChanged(id)
                     _ = pc_catalog_save_edits(h, id, &def, 0, 1.0)
+                    self.dropEditedThumb(id)
                 }
                 cont.resume()
             }
@@ -2380,5 +2900,15 @@ enum ReverseGeocoder {
         }
         let fallback = String(format: "%.2f°, %.2f°", lat, lon)
         return ("", "", fallback)
+    }
+}
+
+enum PhotoCatGPU {
+    static var isAvailable: Bool {
+        pc_gpu_is_available() != 0
+    }
+
+    static var deviceName: String {
+        String(cString: pc_gpu_device_name())
     }
 }

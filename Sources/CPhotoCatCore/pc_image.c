@@ -155,6 +155,14 @@ pc_status_t pc_image_resize(const pc_image_t *src, int dst_w, int dst_h, pc_imag
     pc_status_t st = pc_image_create(dst_w, dst_h, &dst);
     if (st != PC_OK) return st;
 
+    if (((size_t)src->width * (size_t)src->height >= 65536 ||
+         (size_t)dst_w * (size_t)dst_h >= 65536) &&
+        pc_gpu_resize(src, dst)) {
+        dst->is_linear = src->is_linear;
+        *out_dst = dst;
+        return PC_OK;
+    }
+
     pc_resize_ctx_t ctx = {
         .src = src,
         .dst = dst,
@@ -285,11 +293,17 @@ pc_status_t pc_image_to_rgba8_ex(const pc_image_t *src, int highlight_clip,
     dst->width = src->width;
     dst->height = src->height;
 
+    float thresh = (focus_threshold > 0.0f) ? focus_threshold : 0.14f;
+    if ((size_t)src->width * (size_t)src->height >= 48000 &&
+        pc_gpu_to_rgba8(src, highlight_clip ? 1 : 0, focus_mask ? 1 : 0, thresh, dst->pixels)) {
+        *out_rgba8 = dst;
+        return PC_OK;
+    }
+
     float *luma = NULL;
     if (focus_mask && src->width >= 3 && src->height >= 3) {
         luma = (float *)malloc((size_t)src->width * (size_t)src->height * sizeof(float));
     }
-    float thresh = (focus_threshold > 0.0f) ? focus_threshold : 0.14f;
 
     pc_to8_ctx_t ctx = { src, dst, highlight_clip ? 1 : 0, (luma != NULL) ? 1 : 0, thresh, luma };
     if (luma) {
@@ -745,5 +759,130 @@ pc_status_t pc_extract_palette(const pc_image_t *img, int count, float *out_rgb_
 
     free(pts);
     free(assign);
+    return PC_OK;
+}
+
+/* ============================================================================
+ * Vectorscope, HSL Point Sampling & HDR Float16 Conversion
+ * ============================================================================ */
+
+static uint16_t pc_float_to_half(float val) {
+    uint32_t x;
+    memcpy(&x, &val, sizeof(x));
+    uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xFFu) - 127 + 15;
+    uint32_t mant = x & 0x7FFFFFu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        mant = (mant | 0x800000u) >> (1 - exp);
+        return (uint16_t)(sign | ((mant + 0x1000u) >> 13));
+    } else if (exp >= 31) {
+        if (((x >> 23) & 0xFFu) == 0xFFu && mant != 0) {
+            return (uint16_t)(sign | 0x7E00u);
+        }
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    return (uint16_t)(sign | ((uint32_t)exp << 10) | ((mant + 0x1000u) >> 13));
+}
+
+pc_status_t pc_compute_vectorscope(const pc_image_t *img, uint32_t out_grid64[64 * 64], uint32_t *out_max) {
+    if (!img || !img->pixels || !out_grid64) return PC_ERR_INVALID_ARG;
+    memset(out_grid64, 0, 64 * 64 * sizeof(uint32_t));
+    if (out_max) *out_max = 0;
+
+    size_t total = (size_t)img->width * (size_t)img->height;
+    size_t step = total > 80000 ? (total / 40000) : 1;
+    if (step < 1) step = 1;
+
+    int is_lin = img->is_linear;
+    if (is_lin) pc_init_fast_luts();
+    uint32_t mx = 0;
+
+    for (size_t i = 0; i < total; i += step) {
+        const float *p = img->pixels + i * 4;
+        float r = p[0], g = p[1], b = p[2];
+        if (is_lin) {
+            pc_filmic_shoulder_rgb(r, g, b, &r, &g, &b);
+            r = pc_linear_to_srgb_fast(r);
+            g = pc_linear_to_srgb_fast(g);
+            b = pc_linear_to_srgb_fast(b);
+        }
+        r = pc_clampf(r, 0.0f, 1.0f);
+        g = pc_clampf(g, 0.0f, 1.0f);
+        b = pc_clampf(b, 0.0f, 1.0f);
+        /* BT.709 Cb / Cr chroma coordinates in [-0.5, 0.5] */
+        float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+        float cb = (b - y) / 1.8556f;
+        float cr = (r - y) / 1.5748f;
+        int gx = pc_clampi((int)((cb + 0.5f) * 63.0f + 0.5f), 0, 63);
+        int gy = pc_clampi((int)((0.5f - cr) * 63.0f + 0.5f), 0, 63);
+        uint32_t v = ++out_grid64[gy * 64 + gx];
+        if (v > mx) mx = v;
+    }
+    if (out_max) *out_max = mx;
+    return PC_OK;
+}
+
+pc_status_t pc_sample_hsl_at(const pc_image_t *img, float nx, float ny, float *out_h, float *out_s, float *out_l) {
+    if (!img || !img->pixels || !out_h || !out_s || !out_l) return PC_ERR_INVALID_ARG;
+    int cx = pc_clampi((int)(nx * (float)(img->width - 1) + 0.5f), 0, img->width - 1);
+    int cy = pc_clampi((int)(ny * (float)(img->height - 1) + 0.5f), 0, img->height - 1);
+    int rad = 2;
+    float sr = 0, sg = 0, sb = 0;
+    int cnt = 0;
+    for (int dy = -rad; dy <= rad; dy++) {
+        int y = pc_clampi(cy + dy, 0, img->height - 1);
+        for (int dx = -rad; dx <= rad; dx++) {
+            int x = pc_clampi(cx + dx, 0, img->width - 1);
+            const float *p = &img->pixels[((size_t)y * (size_t)img->width + (size_t)x) * 4];
+            sr += p[0]; sg += p[1]; sb += p[2];
+            cnt++;
+        }
+    }
+    float r = sr / (float)cnt, g = sg / (float)cnt, b = sb / (float)cnt;
+    if (img->is_linear) {
+        pc_init_fast_luts();
+        pc_filmic_shoulder_rgb(r, g, b, &r, &g, &b);
+        r = pc_linear_to_srgb_fast(r);
+        g = pc_linear_to_srgb_fast(g);
+        b = pc_linear_to_srgb_fast(b);
+    }
+    r = pc_clampf(r, 0.0f, 1.0f);
+    g = pc_clampf(g, 0.0f, 1.0f);
+    b = pc_clampf(b, 0.0f, 1.0f);
+    pc_rgb_to_hsl(r, g, b, out_h, out_s, out_l);
+    return PC_OK;
+}
+
+pc_status_t pc_image_to_rgba16f(const pc_image_t *src, uint16_t **out_rgba16f, int *out_w, int *out_h) {
+    if (!src || !src->pixels || !out_rgba16f || !out_w || !out_h) return PC_ERR_INVALID_ARG;
+    int w = src->width, h = src->height;
+    size_t n = (size_t)w * (size_t)h;
+    uint16_t *buf = (uint16_t *)malloc(n * 4 * sizeof(uint16_t));
+    if (!buf) return PC_ERR_MEMORY;
+    int is_lin = src->is_linear;
+    if (!is_lin) pc_init_fast_luts();
+    for (size_t i = 0; i < n; i++) {
+        const float *p = src->pixels + i * 4;
+        float r = p[0], g = p[1], b = p[2];
+        if (!is_lin) {
+            r = pc_srgb_to_linear_fast(r);
+            g = pc_srgb_to_linear_fast(g);
+            b = pc_srgb_to_linear_fast(b);
+            /* Expand very bright highlights smoothly for EDR headroom when viewing HDR */
+            float y = pc_luma(r, g, b);
+            if (y > 0.85f) {
+                float boost = 1.0f + (y - 0.85f) * 2.2f;
+                r *= boost; g *= boost; b *= boost;
+            }
+        }
+        buf[i * 4 + 0] = pc_float_to_half(fmaxf(0.0f, r));
+        buf[i * 4 + 1] = pc_float_to_half(fmaxf(0.0f, g));
+        buf[i * 4 + 2] = pc_float_to_half(fmaxf(0.0f, b));
+        buf[i * 4 + 3] = pc_float_to_half(1.0f);
+    }
+    *out_rgba16f = buf;
+    *out_w = w;
+    *out_h = h;
     return PC_OK;
 }

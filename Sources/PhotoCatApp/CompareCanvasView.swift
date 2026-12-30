@@ -3,6 +3,7 @@ import SwiftUI
 struct CompareCanvasView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var viewport: CanvasViewport
+    @ObservedObject var displayStore: RenderDisplayStore
 
     var body: some View {
         VStack(spacing: 0) {
@@ -66,7 +67,7 @@ struct CompareCanvasView: View {
                     state.isCompareMode = false
                 }
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundColor(.black)
+                .foregroundColor(PCTheme.accentForeground)
                 .padding(.horizontal, 11)
                 .padding(.vertical, 4)
                 .background(PCTheme.accentWarm)
@@ -92,7 +93,7 @@ struct CompareCanvasView: View {
                             badge: "SELECT",
                             badgeColor: PCTheme.accentWarm,
                             photo: state.activePhoto,
-                            image: state.hoverPreviewImage ?? state.renderedImage,
+                            image: displayStore.hoverPreviewImage ?? displayStore.renderedImage,
                             isLoading: state.isLoadingPhoto,
                             paneSize: CGSize(width: paneW, height: paneH),
                             showStepButtons: false
@@ -113,8 +114,8 @@ struct CompareCanvasView: View {
 
                     // Shared multitouch monitor: synchronized pinch-zoom & pan; horizontal swipe steps Candidate
                     CanvasMultitouchBridge(
-                        isEnabled: true,
-                        hasImage: state.renderedImage != nil || state.compareCandidateImage != nil,
+                        isEnabled: state.mode != .catalog && state.isCompareMode,
+                        hasImage: displayStore.renderedImage != nil || state.compareCandidateImage != nil,
                         isZoomed: viewport.scale > 1.01,
                         canSwipePhotos: state.photos.count > 1,
                         canNavigatePrev: true,
@@ -168,7 +169,7 @@ struct CompareCanvasView: View {
             PCTheme.canvasBg
 
             if let cg = image {
-                CALayerImageView(image: cg)
+                CALayerImageView(image: cg, nearestMagnification: viewport.scale > 1.25)
                     .frame(width: fit.width, height: fit.height)
                     .scaleEffect(viewport.scale, anchor: .center)
                     .offset(viewport.scale > 1.001 ? viewport.offset : .zero)

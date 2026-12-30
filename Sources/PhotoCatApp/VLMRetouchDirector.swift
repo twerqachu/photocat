@@ -323,245 +323,294 @@ enum VLMRetouchApplier {
 final class VLMRetouchWorker: @unchecked Sendable {
     static let shared = VLMRetouchWorker()
 
-    private let marker = "PHOTOCAT_JSON:"
-    private let queue = DispatchQueue(label: "com.photocat.vlm.worker")
-    private var process: Process?
-    private var stdinHandle: FileHandle?
-    private var stdoutBuffer = Data()
-    private var pendingCallbacks: [Int: (Result<VLMRetouchPlan, Error>) -> Void] = [:]
-    private var nextID: Int = 1
-    private var isReady: Bool = false
-    private var statusHandler: ((String) -> Void)?
+    static let modelFilename = "Qwen3.5-4B-Q4_K_M.gguf"
+    static let mmprojFilename = "mmproj-F16.gguf"
+    static let baseDownloadURL = "https://huggingface.co/unsloth/Qwen3.5-4B-GGUF/resolve/main"
+
+    private let queue = DispatchQueue(label: "com.photocat.vlm.native")
+    private let idleUnloadSeconds: TimeInterval = 300
+    private var idleWorkItem: DispatchWorkItem?
+    private var activeDownloadTask: Task<Void, Error>?
 
     enum WorkerError: LocalizedError {
-        case notInstalled
-        case startFailed(String)
-        case remoteError(String)
-        case timeout
-        case badResponse
+        case modelDownloadFailed(String)
+        case initFailed(String)
+        case analyzeFailed(String)
+        case badResponse(String)
 
         var errorDescription: String? {
             switch self {
-            case .notInstalled: return "Local VLM runtime (.vlm_venv) not found"
-            case .startFailed(let m): return "VLM start failed: \(m)"
-            case .remoteError(let m): return m
-            case .timeout: return "VLM timed out"
-            case .badResponse: return "Invalid VLM JSON response"
+            case .modelDownloadFailed(let m): return "VLM download failed: \(m)"
+            case .initFailed(let m): return "VLM load failed: \(m)"
+            case .analyzeFailed(let m): return "VLM error: \(m)"
+            case .badResponse(let m): return "Invalid VLM JSON: \(m)"
             }
         }
     }
 
-    private func locatePaths() -> (python: String, script: String)? {
+    var isInstalled: Bool { true }
+
+    static var modelsDirectoryURL: URL {
         let fm = FileManager.default
-        let cwd = fm.currentDirectoryPath
-        let bundleRes = Bundle.main.resourceURL?.path
-        let appParent = Bundle.main.bundleURL.deletingLastPathComponent().deletingLastPathComponent().path
-
-        let pythonCandidates = [
-            "\(cwd)/.vlm_venv/bin/python",
-            "\(appParent)/.vlm_venv/bin/python",
-            "/Users/dp/Documents/photocat/.vlm_venv/bin/python"
-        ]
-        var scriptCandidates = [
-            "\(cwd)/scripts/vlm_retouch_worker.py",
-            "\(appParent)/scripts/vlm_retouch_worker.py",
-            "/Users/dp/Documents/photocat/scripts/vlm_retouch_worker.py"
-        ]
-        if let bundleRes {
-            scriptCandidates.insert("\(bundleRes)/vlm_retouch_worker.py", at: 0)
+        if let bundleRes = Bundle.main.resourceURL?.appendingPathComponent("Models/vlm") {
+            let m = bundleRes.appendingPathComponent(modelFilename)
+            let p = bundleRes.appendingPathComponent(mmprojFilename)
+            if fm.isReadableFile(atPath: m.path) && fm.isReadableFile(atPath: p.path) {
+                return bundleRes
+            }
         }
-
-        guard let py = pythonCandidates.first(where: { fm.isExecutableFile(atPath: $0) }),
-              let sc = scriptCandidates.first(where: { fm.fileExists(atPath: $0) }) else {
-            return nil
-        }
-        return (py, sc)
+        return fm.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Application Support/PhotoCat/vlm_models")
     }
 
-    var isInstalled: Bool { locatePaths() != nil }
+    static var modelURL: URL { modelsDirectoryURL.appendingPathComponent(modelFilename) }
+    static var mmprojURL: URL { modelsDirectoryURL.appendingPathComponent(mmprojFilename) }
+
+    static var areModelsPresent: Bool {
+        let fm = FileManager.default
+        return fm.isReadableFile(atPath: modelURL.path) && fm.isReadableFile(atPath: mmprojURL.path)
+    }
+
+    private static let logURL: URL = {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/Logs/PhotoCat/vlm.log")
+    }()
+
+    private static func appendLog(_ message: String) {
+        let fm = FileManager.default
+        let dir = logURL.deletingLastPathComponent()
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        let ts = ISO8601DateFormatter().string(from: Date())
+        let line = "[\(ts)] \(message)\n"
+        guard let data = line.data(using: .utf8) else { return }
+        if fm.fileExists(atPath: logURL.path),
+           let fh = try? FileHandle(forWritingTo: logURL) {
+            fh.seekToEndOfFile()
+            fh.write(data)
+            try? fh.close()
+        } else {
+            try? data.write(to: logURL)
+        }
+    }
+
+    private final class StatusBox: @unchecked Sendable {
+        let callback: @Sendable (String) -> Void
+        init(_ callback: @escaping @Sendable (String) -> Void) { self.callback = callback }
+    }
+
+    private final class ProgressDownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let label: String
+        let destination: URL
+        let onProgress: @Sendable (String) -> Void
+        var continuation: CheckedContinuation<Void, Error>?
+        private var lastPercent: Int = -1
+        private var finished = false
+        private let lock = NSLock()
+
+        init(label: String, destination: URL, onProgress: @escaping @Sendable (String) -> Void) {
+            self.label = label
+            self.destination = destination
+            self.onProgress = onProgress
+        }
+
+        private func finish(_ result: Result<Void, Error>) {
+            lock.lock()
+            guard !finished, let cont = continuation else {
+                lock.unlock()
+                return
+            }
+            finished = true
+            continuation = nil
+            lock.unlock()
+            cont.resume(with: result)
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didWriteData bytesWritten: Int64,
+            totalBytesWritten: Int64,
+            totalBytesExpectedToWrite: Int64
+        ) {
+            guard totalBytesExpectedToWrite > 0 else { return }
+            let pct = Int((Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)) * 100.0)
+            if pct != lastPercent {
+                lastPercent = pct
+                onProgress("Downloading \(label) (\(pct)%)...")
+            }
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            downloadTask: URLSessionDownloadTask,
+            didFinishDownloadingTo location: URL
+        ) {
+            let fm = FileManager.default
+            if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
+                finish(.failure(WorkerError.modelDownloadFailed("HTTP \(http.statusCode) for \(label)")))
+                return
+            }
+            let partURL = destination.appendingPathExtension("part")
+            do {
+                try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                if fm.fileExists(atPath: partURL.path) { try fm.removeItem(at: partURL) }
+                try fm.moveItem(at: location, to: partURL)
+                if fm.fileExists(atPath: destination.path) { try fm.removeItem(at: destination) }
+                try fm.moveItem(at: partURL, to: destination)
+                finish(.success(()))
+            } catch {
+                finish(.failure(WorkerError.modelDownloadFailed(error.localizedDescription)))
+            }
+        }
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error {
+                finish(.failure(WorkerError.modelDownloadFailed(error.localizedDescription)))
+            }
+        }
+    }
+
+    private func downloadFile(
+        url: URL,
+        destination: URL,
+        label: String,
+        onStatus: @escaping @Sendable (String) -> Void
+    ) async throws {
+        Self.appendLog("Downloading \(label) from \(url.absoluteString)")
+        onStatus("Downloading \(label) (0%)...")
+        let delegate = ProgressDownloadDelegate(label: label, destination: destination, onProgress: onStatus)
+        let session = URLSession(configuration: .default, delegate: delegate, delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+        try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+            delegate.continuation = cont
+            let task = session.downloadTask(with: url)
+            task.resume()
+        }
+        Self.appendLog("Finished downloading \(label) -> \(destination.path)")
+    }
+
+    func ensureModelsDownloaded(onStatus: @escaping @Sendable (String) -> Void) async throws {
+        let fm = FileManager.default
+        let dir = Self.modelsDirectoryURL
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        if !fm.isReadableFile(atPath: Self.mmprojURL.path) {
+            let url = URL(string: "\(Self.baseDownloadURL)/\(Self.mmprojFilename)")!
+            try await downloadFile(url: url, destination: Self.mmprojURL, label: "vision encoder", onStatus: onStatus)
+        }
+        if !fm.isReadableFile(atPath: Self.modelURL.path) {
+            let url = URL(string: "\(Self.baseDownloadURL)/\(Self.modelFilename)")!
+            try await downloadFile(url: url, destination: Self.modelURL, label: "Qwen3.5-4B", onStatus: onStatus)
+        }
+    }
+
+    private func resetIdleTimerLocked() {
+        idleWorkItem?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard self != nil else { return }
+            Self.appendLog("Unloading Qwen3.5-4B after idle timeout")
+            pc_vlm_shutdown()
+        }
+        idleWorkItem = work
+        queue.asyncAfter(deadline: .now() + idleUnloadSeconds, execute: work)
+    }
 
     func analyze(
-        imagePath: String,
+        image: ManagedImage,
         userPrompt: String,
         telemetry: VLMPhotoTelemetry,
         onStatus: @escaping @Sendable (String) -> Void
     ) async throws -> VLMRetouchPlan {
-        guard let paths = locatePaths() else {
-            throw WorkerError.notInstalled
-        }
+        try await ensureModelsDownloaded(onStatus: onStatus)
+
+        let telData = (try? JSONEncoder().encode(telemetry)) ?? Data("{}".utf8)
+        let telemetryJSON = String(data: telData, encoding: .utf8) ?? "{}"
+        let modelPath = Self.modelURL.path
+        let mmprojPath = Self.mmprojURL.path
 
         return try await withCheckedThrowingContinuation { cont in
             queue.async { [weak self] in
                 guard let self else {
-                    cont.resume(throwing: WorkerError.startFailed("Worker released"))
+                    cont.resume(throwing: WorkerError.analyzeFailed("Worker released"))
                     return
                 }
-                self.statusHandler = onStatus
-                do {
-                    try self.ensureStarted(pythonPath: paths.python, scriptPath: paths.script)
-                } catch {
-                    cont.resume(throwing: error)
-                    return
-                }
+                self.idleWorkItem?.cancel()
+                self.idleWorkItem = nil
 
-                let reqID = self.nextID
-                self.nextID += 1
-
-                var finished = false
-                let finish: (Result<VLMRetouchPlan, Error>) -> Void = { result in
-                    guard !finished else { return }
-                    finished = true
-                    cont.resume(with: result)
-                }
-                self.pendingCallbacks[reqID] = finish
-
-                let timeoutSec: Double = self.isReady ? 35.0 : 120.0
-                self.queue.asyncAfter(deadline: .now() + timeoutSec) { [weak self] in
-                    guard let self, let cb = self.pendingCallbacks.removeValue(forKey: reqID) else { return }
-                    cb(.failure(WorkerError.timeout))
-                }
-
-                let telData = (try? JSONEncoder().encode(telemetry)) ?? Data("{}".utf8)
-                let telObj = (try? JSONSerialization.jsonObject(with: telData)) ?? [:]
-                let payload: [String: Any] = [
-                    "id": reqID,
-                    "image_path": imagePath,
-                    "user_prompt": userPrompt,
-                    "telemetry": telObj
-                ]
-                guard var lineData = try? JSONSerialization.data(withJSONObject: payload) else {
-                    self.pendingCallbacks.removeValue(forKey: reqID)
-                    finish(.failure(WorkerError.badResponse))
-                    return
-                }
-                lineData.append(0x0A)
-
-                if self.isReady {
-                    onStatus("Analyzing photo with Qwen2.5-VL-3B...")
-                } else {
-                    onStatus("Loading Qwen2.5-VL-3B (first run)...")
-                }
-
-                do {
-                    try self.stdinHandle?.write(contentsOf: lineData)
-                } catch {
-                    self.pendingCallbacks.removeValue(forKey: reqID)
-                    finish(.failure(WorkerError.startFailed(error.localizedDescription)))
-                }
-            }
-        }
-    }
-
-    private func ensureStarted(pythonPath: String, scriptPath: String) throws {
-        if let proc = process, proc.isRunning {
-            return
-        }
-        isReady = false
-        stdoutBuffer.removeAll()
-
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: pythonPath)
-        proc.arguments = [scriptPath]
-        var env = ProcessInfo.processInfo.environment
-        env["HF_HUB_DISABLE_PROGRESS_BARS"] = "1"
-        env["TOKENIZERS_PARALLELISM"] = "false"
-        proc.environment = env
-
-        let inPipe = Pipe()
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardInput = inPipe
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        outPipe.fileHandleForReading.readabilityHandler = { [weak self] fh in
-            let data = fh.availableData
-            guard !data.isEmpty else { return }
-            self?.queue.async { [weak self] in
-                self?.consumeStdout(data)
-            }
-        }
-        errPipe.fileHandleForReading.readabilityHandler = { _ in
-            _ = errPipe.fileHandleForReading.availableData
-        }
-
-        proc.terminationHandler = { [weak self] _ in
-            self?.queue.async { [weak self] in
-                guard let self else { return }
-                self.isReady = false
-                let pending = self.pendingCallbacks
-                self.pendingCallbacks.removeAll()
-                for cb in pending.values {
-                    cb(.failure(WorkerError.remoteError("VLM process exited")))
-                }
-            }
-        }
-
-        do {
-            try proc.run()
-        } catch {
-            throw WorkerError.startFailed(error.localizedDescription)
-        }
-        self.process = proc
-        self.stdinHandle = inPipe.fileHandleForWriting
-    }
-
-    private func consumeStdout(_ data: Data) {
-        stdoutBuffer.append(data)
-        while let nlIndex = stdoutBuffer.firstIndex(of: 0x0A) {
-            let lineData = stdoutBuffer[..<nlIndex]
-            stdoutBuffer.removeSubrange(...nlIndex)
-            guard let line = String(data: lineData, encoding: .utf8) else { continue }
-            guard line.hasPrefix(marker) else { continue }
-            let jsonStr = String(line.dropFirst(marker.count))
-            guard let jData = jsonStr.data(using: .utf8),
-                  let obj = try? JSONSerialization.jsonObject(with: jData) as? [String: Any] else {
-                continue
-            }
-
-            if let event = obj["event"] as? String {
-                if event == "ready" {
-                    isReady = true
-                    statusHandler?("Analyzing photo with Qwen2.5-VL-3B...")
-                } else if event == "status", let msg = obj["message"] as? String {
-                    statusHandler?(msg)
-                } else if event == "error", let msg = obj["message"] as? String {
-                    let pending = pendingCallbacks
-                    pendingCallbacks.removeAll()
-                    for cb in pending.values {
-                        cb(.failure(WorkerError.remoteError(msg)))
+                var errBuf = [CChar](repeating: 0, count: 1024)
+                if pc_vlm_is_loaded() == 0 {
+                    onStatus("Loading Qwen3.5-4B (Metal)...")
+                    Self.appendLog("Loading native C VLM: model=\(modelPath) mmproj=\(mmprojPath)")
+                    let initStatus = modelPath.withCString { mp in
+                        mmprojPath.withCString { pp in
+                            pc_vlm_init(mp, pp, &errBuf, errBuf.count)
+                        }
+                    }
+                    if initStatus != PC_OK {
+                        let msg = String(cString: errBuf)
+                        Self.appendLog("pc_vlm_init failed (\(initStatus)): \(msg)")
+                        cont.resume(throwing: WorkerError.initFailed(msg.isEmpty ? "status \(initStatus)" : msg))
+                        return
                     }
                 }
-                continue
-            }
 
-            if let reqID = obj["id"] as? Int,
-               let cb = pendingCallbacks.removeValue(forKey: reqID) {
-                if (obj["ok"] as? Bool) == true,
-                   let planObj = obj["plan"],
-                   let planData = try? JSONSerialization.data(withJSONObject: planObj),
-                   let planStr = String(data: planData, encoding: .utf8),
-                   let plan = VLMRetouchPlan.parse(from: planStr) {
-                    cb(.success(plan))
-                } else {
-                    let errMsg = (obj["error"] as? String) ?? "Invalid VLM response"
-                    cb(.failure(WorkerError.remoteError(errMsg)))
+                var outBuf = [CChar](repeating: 0, count: 65536)
+                var inferMs: Double = 0
+                let statusBox = StatusBox(onStatus)
+                let unmanagedBox = Unmanaged.passUnretained(statusBox).toOpaque()
+
+                let st = withExtendedLifetime(image) {
+                    userPrompt.withCString { promptPtr in
+                        telemetryJSON.withCString { telPtr in
+                            pc_vlm_analyze(
+                                image.ptr,
+                                promptPtr,
+                                telPtr,
+                                &outBuf,
+                                outBuf.count,
+                                &inferMs,
+                                { msgPtr, userData in
+                                    guard let msgPtr, let userData else { return }
+                                    let box = Unmanaged<StatusBox>.fromOpaque(userData).takeUnretainedValue()
+                                    box.callback(String(cString: msgPtr))
+                                },
+                                unmanagedBox,
+                                &errBuf,
+                                errBuf.count
+                            )
+                        }
+                    }
                 }
+
+                self.resetIdleTimerLocked()
+
+                if st != PC_OK {
+                    let msg = String(cString: errBuf)
+                    Self.appendLog("pc_vlm_analyze failed (\(st)): \(msg)")
+                    cont.resume(throwing: WorkerError.analyzeFailed(msg.isEmpty ? "status \(st)" : msg))
+                    return
+                }
+
+                let rawOut = String(cString: outBuf)
+                guard var plan = VLMRetouchPlan.parse(from: rawOut) else {
+                    Self.appendLog("Failed to parse VLM JSON (\(Int(inferMs)) ms): \(rawOut.prefix(300))")
+                    cont.resume(throwing: WorkerError.badResponse(String(rawOut.prefix(120))))
+                    return
+                }
+                plan.inference_ms = inferMs
+                Self.appendLog("Analyze ok (\(Int(inferMs)) ms): scene=\(plan.scene) base=\(plan.base_model)")
+                cont.resume(returning: plan)
             }
         }
     }
 
     func shutdown() {
+        activeDownloadTask?.cancel()
+        activeDownloadTask = nil
         queue.sync {
-            guard let proc = process else { return }
-            if proc.isRunning {
-                let quitData = Data("{\"cmd\":\"quit\"}\n".utf8)
-                try? stdinHandle?.write(contentsOf: quitData)
-                proc.terminate()
-            }
-            process = nil
-            stdinHandle = nil
-            isReady = false
+            idleWorkItem?.cancel()
+            idleWorkItem = nil
+            pc_vlm_shutdown()
         }
     }
 }

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sys
 import time
 from pathlib import Path
 from typing import Dict, List
@@ -303,8 +304,8 @@ def export_one(name: str, cfg: dict, pth_dir: Path, out_dir: Path) -> None:
 
 
 def main() -> None:
-    pth_dir = Path("/Users/dp/.gemini/antigravity/brain/dcc69265-c5a0-4a05-8434-c1388a1ea4f6/scratch/rsfnet_pth")
-    out_dir = Path("/Users/dp/Documents/photocat/Resources/Models/rsfnet")
+    pth_dir = Path(sys.argv[1])  # folder with the downloaded .pth checkpoints
+    out_dir = Path(__file__).resolve().parent.parent / "Resources/Models/rsfnet"
     out_dir.mkdir(parents=True, exist_ok=True)
 
     configs = {

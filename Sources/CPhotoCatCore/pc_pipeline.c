@@ -73,6 +73,14 @@ void pc_edit_params_default(pc_edit_params_t *p) {
     p->rsfnet_style = PC_RSFNET_NONE;
     p->rsfnet_amount = 100.0f;
     p->portrait_blemish_amount = 100.0f;
+    for (int i = 0; i < PC_MAX_POINT_COLORS; i++) {
+        p->point_colors[i].range = 45.0f;
+    }
+    p->lens_blur_focus_x = 0.5f;
+    p->lens_blur_focus_y = 0.5f;
+    p->lens_blur_focus_depth = -1.0f;
+    p->lens_blur_focus_range = 25.0f;
+    p->lens_blur_bokeh_boost = 30.0f;
     p->preset_amount = 1.0f;
 }
 
@@ -138,6 +146,18 @@ int pc_edit_params_is_identity(const pc_edit_params_t *p) {
     if (p->heal_spot_count > 0 && p->portrait_blemish_amount > 1e-4f) return 0;
     if (!pc_feq(p->portrait_skin_smooth, 0) || !pc_feq(p->portrait_eye_enhance, 0) ||
         !pc_feq(p->portrait_undereye, 0) || !pc_feq(p->portrait_face_light, 0)) return 0;
+    if (!pc_feq(p->cal_shadow_tint, 0) || !pc_feq(p->cal_red_hue, 0) || !pc_feq(p->cal_red_sat, 0) ||
+        !pc_feq(p->cal_green_hue, 0) || !pc_feq(p->cal_green_sat, 0) ||
+        !pc_feq(p->cal_blue_hue, 0) || !pc_feq(p->cal_blue_sat, 0)) return 0;
+    for (int i = 0; i < PC_MAX_POINT_COLORS; i++) {
+        const pc_point_color_t *pc = &p->point_colors[i];
+        if (pc->enabled && (!pc_feq(pc->shift_h, 0) || !pc_feq(pc->shift_s, 0) || !pc_feq(pc->shift_l, 0))) return 0;
+    }
+    if (p->mask_count > 0) return 0;
+    if (p->lens_blur_amount > 1e-4f) return 0;
+    if (p->erase_stroke_count > 0) return 0;
+    if (p->ai_denoise_amount > 1e-4f) return 0;
+    if (p->optics_auto_profile != 0) return 0;
 
     return 1;
 }
@@ -149,9 +169,12 @@ void pc_edit_params_blend(const pc_edit_params_t *base,
     if (!base || !target || !out) return;
     float t = pc_clampf(amount, 0.0f, 1.0f);
 
-    pc_edit_params_t r;
-    pc_edit_params_default(&r);
-    r.enabled_tools = target->enabled_tools;
+    pc_edit_params_t *rp = (pc_edit_params_t *)malloc(sizeof(*rp));
+    if (!rp) { pc_edit_params_default(out); return; }
+    #define r (*rp)
+    pc_edit_params_default(rp);
+    /* Geometry stays the photo's own, including whether the crop tool is on */
+    r.enabled_tools = (target->enabled_tools & ~(uint32_t)PC_TOOL_CROP) | (base->enabled_tools & (uint32_t)PC_TOOL_CROP);
 
     /* Preserve geometry from base when applying presets */
     r.crop_x = base->crop_x;
@@ -343,10 +366,46 @@ void pc_edit_params_blend(const pc_edit_params_t *base,
     r.portrait_eye_enhance = base->portrait_eye_enhance;
     r.portrait_undereye = base->portrait_undereye;
     r.portrait_face_light = base->portrait_face_light;
+    BLEND(cal_shadow_tint);
+    BLEND(cal_red_hue);
+    BLEND(cal_red_sat);
+    BLEND(cal_green_hue);
+    BLEND(cal_green_sat);
+    BLEND(cal_blue_hue);
+    BLEND(cal_blue_sat);
+    memcpy(r.point_colors, target->point_colors, sizeof(r.point_colors));
+    for (int i = 0; i < PC_MAX_POINT_COLORS; i++) {
+        BLEND(point_colors[i].shift_h);
+        BLEND(point_colors[i].shift_s);
+        BLEND(point_colors[i].shift_l);
+    }
+    r.mask_count = base->mask_count;
+    memcpy(r.masks, base->masks, sizeof(r.masks));
+    r.lens_blur_amount = base->lens_blur_amount;
+    r.lens_blur_focus_x = base->lens_blur_focus_x;
+    r.lens_blur_focus_y = base->lens_blur_focus_y;
+    r.lens_blur_focus_depth = base->lens_blur_focus_depth;
+    r.lens_blur_focus_range = base->lens_blur_focus_range;
+    r.lens_blur_bokeh_boost = base->lens_blur_bokeh_boost;
+    r.erase_stroke_count = base->erase_stroke_count;
+    memcpy(r.erase_strokes, base->erase_strokes, sizeof(r.erase_strokes));
+    r.ai_denoise_amount = base->ai_denoise_amount;
+    r.optics_auto_profile = base->optics_auto_profile;
+    r.optics_profile_a = base->optics_profile_a;
+    r.optics_profile_b = base->optics_profile_b;
+    r.optics_profile_c = base->optics_profile_c;
+    r.optics_profile_k1 = base->optics_profile_k1;
+    r.optics_profile_k2 = base->optics_profile_k2;
+    r.optics_profile_k3 = base->optics_profile_k3;
+    r.optics_profile_vr = base->optics_profile_vr;
+    r.optics_profile_vb = base->optics_profile_vb;
+    pc_copy_str(r.optics_profile_name, sizeof(r.optics_profile_name), base->optics_profile_name);
     #undef BLEND
 
     r.preset_amount = t;
-    *out = r;
+    #undef r
+    *out = *rp;
+    free(rp);
 }
 
 /* ============================================================================
@@ -1109,6 +1168,184 @@ static void pc_lin_rgba_rows(int y0, int y1, void *arg) {
             dst[x * 4 + 3] = 1.0f;
         }
     }
+}
+
+/* Parallel versions of the per-pixel pre-passes (these dominate full-resolution exports) */
+typedef struct {
+    const float *lin;
+    float *luma_enc;           /* perceptual luma, or NULL */
+    float *cr, *cg, *cb;       /* chroma differences, or NULL */
+    int w;
+} pc_dn_split_ctx_t;
+
+static void pc_dn_split_rows(int y0, int y1, void *arg) {
+    pc_dn_split_ctx_t *c = (pc_dn_split_ctx_t *)arg;
+    size_t i1 = (size_t)y1 * (size_t)c->w;
+    for (size_t i = (size_t)y0 * (size_t)c->w; i < i1; i++) {
+        const float *l = c->lin + i * 3;
+        float y = pc_luma(l[0], l[1], l[2]);
+        if (c->luma_enc) c->luma_enc[i] = powf(fmaxf(0.0f, y), 1.0f / 2.2f);
+        if (c->cr) {
+            c->cr[i] = l[0] - y;
+            c->cg[i] = l[1] - y;
+            c->cb[i] = l[2] - y;
+        }
+    }
+}
+
+typedef struct {
+    const pc_image_t *img;
+    float *out;
+    float air_r, air_g, air_b;
+} pc_dark_ctx_t;
+
+static void pc_dark_channel_rows(int y0, int y1, void *arg) {
+    pc_dark_ctx_t *c = (pc_dark_ctx_t *)arg;
+    size_t w = (size_t)c->img->width, i1 = (size_t)y1 * w;
+    for (size_t i = (size_t)y0 * w; i < i1; i++) {
+        const float *px = c->img->pixels + i * 4;
+        float r = pc_srgb_to_linear_fast(px[0]) / c->air_r;
+        float g = pc_srgb_to_linear_fast(px[1]) / c->air_g;
+        float b = pc_srgb_to_linear_fast(px[2]) / c->air_b;
+        c->out[i] = fminf(r, fminf(g, b));
+    }
+}
+
+typedef struct {
+    const float *in;
+    float *out;
+    int w;
+    float omega;
+} pc_transmission_ctx_t;
+
+static void pc_transmission_rows(int y0, int y1, void *arg) {
+    pc_transmission_ctx_t *c = (pc_transmission_ctx_t *)arg;
+    size_t i1 = (size_t)y1 * (size_t)c->w;
+    for (size_t i = (size_t)y0 * (size_t)c->w; i < i1; i++) {
+        c->out[i] = pc_clampf(1.0f - c->omega * c->in[i], 0.12f, 1.0f);
+    }
+}
+
+typedef struct {
+    const float *luma;
+    float *out;
+    int w, h;
+} pc_raw_depth_ctx_t;
+
+static void pc_raw_depth_rows(int y0, int y1, void *arg) {
+    pc_raw_depth_ctx_t *c = (pc_raw_depth_ctx_t *)arg;
+    float inv_h = c->h > 1 ? 1.0f / (float)(c->h - 1) : 0.0f;
+    for (int y = y0; y < y1; y++) {
+        float vert = 1.0f - (float)y * inv_h;
+        const float *l = c->luma + (size_t)y * (size_t)c->w;
+        float *o = c->out + (size_t)y * (size_t)c->w;
+        for (int x = 0; x < c->w; x++) {
+            o[x] = pc_clampf(vert * 0.68f + l[x] * 0.32f, 0.0f, 1.0f);
+        }
+    }
+}
+
+/* Effect radii are tuned on the preview proxy (long edge up to PC_RADIUS_REF_DIM px). Above that they
+ * keep growing with the image, so a full-resolution export or a zoomed ROI matches the preview. */
+#define PC_RADIUS_REF_DIM 1400
+
+static int pc_scaled_radius(float frac, int lo, int hi, int ref_dim, int w, int h) {
+    int d = ref_dim < PC_RADIUS_REF_DIM ? ref_dim : PC_RADIUS_REF_DIM;
+    float r = (float)pc_clampi((int)roundf(frac * (float)d), lo, hi);
+    if (ref_dim > PC_RADIUS_REF_DIM) r *= (float)ref_dim / (float)PC_RADIUS_REF_DIM;
+    int cap = (w < h ? w : h) / 3;
+    if (cap < lo) cap = lo;
+    return pc_clampi((int)roundf(r), lo, cap);
+}
+
+/* Wide linear-light bloom. Large radii are blurred on a box-downsampled copy: the result is just as
+ * smooth, and a 60 MP export avoids two extra full-size float buffers. */
+typedef struct {
+    const pc_image_t *img;
+    float *out_rgba;
+    int sw, sh;
+} pc_glow_down_ctx_t;
+
+static void pc_glow_down_rows(int y0, int y1, void *arg) {
+    pc_glow_down_ctx_t *c = (pc_glow_down_ctx_t *)arg;
+    int w = c->img->width, h = c->img->height;
+    for (int dy = y0; dy < y1; dy++) {
+        int sy0 = (int)(((int64_t)dy * h) / c->sh), sy1 = (int)(((int64_t)(dy + 1) * h) / c->sh);
+        if (sy1 <= sy0) sy1 = sy0 + 1;
+        for (int dx = 0; dx < c->sw; dx++) {
+            int sx0 = (int)(((int64_t)dx * w) / c->sw), sx1 = (int)(((int64_t)(dx + 1) * w) / c->sw);
+            if (sx1 <= sx0) sx1 = sx0 + 1;
+            float s[3] = {0.0f, 0.0f, 0.0f};
+            for (int y = sy0; y < sy1; y++) {
+                const float *px = c->img->pixels + ((size_t)y * (size_t)w + (size_t)sx0) * 4;
+                for (int x = sx0; x < sx1; x++, px += 4) {
+                    s[0] += pc_srgb_to_linear_fast(px[0]);
+                    s[1] += pc_srgb_to_linear_fast(px[1]);
+                    s[2] += pc_srgb_to_linear_fast(px[2]);
+                }
+            }
+            float inv = 1.0f / (float)((sy1 - sy0) * (sx1 - sx0));
+            float *o = c->out_rgba + ((size_t)dy * (size_t)c->sw + (size_t)dx) * 4;
+            o[0] = s[0] * inv; o[1] = s[1] * inv; o[2] = s[2] * inv; o[3] = 1.0f;
+        }
+    }
+}
+
+typedef struct {
+    const float *small_rgb;
+    float *out_rgb;
+    int sw, sh, w, h;
+} pc_glow_up_ctx_t;
+
+static void pc_glow_up_rows(int y0, int y1, void *arg) {
+    pc_glow_up_ctx_t *c = (pc_glow_up_ctx_t *)arg;
+    float kx = (float)c->sw / (float)c->w, ky = (float)c->sh / (float)c->h;
+    for (int y = y0; y < y1; y++) {
+        float fy = pc_clampf(((float)y + 0.5f) * ky - 0.5f, 0.0f, (float)(c->sh - 1));
+        int iy = (int)fy, iy1 = iy + 1 < c->sh ? iy + 1 : iy;
+        float ty = fy - (float)iy;
+        const float *r0 = c->small_rgb + (size_t)iy * (size_t)c->sw * 3;
+        const float *r1 = c->small_rgb + (size_t)iy1 * (size_t)c->sw * 3;
+        float *o = c->out_rgb + (size_t)y * (size_t)c->w * 3;
+        for (int x = 0; x < c->w; x++) {
+            float fx = pc_clampf(((float)x + 0.5f) * kx - 0.5f, 0.0f, (float)(c->sw - 1));
+            int ix = (int)fx, ix1 = ix + 1 < c->sw ? ix + 1 : ix;
+            float tx = fx - (float)ix;
+            for (int k = 0; k < 3; k++) {
+                float a = pc_lerpf(r0[ix * 3 + k], r0[ix1 * 3 + k], tx);
+                float b = pc_lerpf(r1[ix * 3 + k], r1[ix1 * 3 + k], tx);
+                o[x * 3 + k] = pc_lerpf(a, b, ty);
+            }
+        }
+    }
+}
+
+static float *pc_build_glow(const pc_image_t *dev, int radius) {
+    int w = dev->width, h = dev->height;
+    float *out = (float *)malloc((size_t)w * (size_t)h * 3 * sizeof(float));
+    if (!out) return NULL;
+    int f = radius / 24;
+    if (f <= 1) {
+        float *lin = (float *)malloc((size_t)w * (size_t)h * 4 * sizeof(float));
+        if (!lin) { free(out); return NULL; }
+        pc_lin_rgba_ctx_t lc = { dev, lin };
+        pc_parallel_rows(h, pc_lin_rgba_rows, &lc);
+        pc_blur_rgb_plane(lin, out, w, h, radius, 2);
+        free(lin);
+        return out;
+    }
+    int sw = (w + f - 1) / f, sh = (h + f - 1) / f;
+    float *sl = (float *)malloc((size_t)sw * (size_t)sh * 4 * sizeof(float));
+    float *sb = (float *)malloc((size_t)sw * (size_t)sh * 3 * sizeof(float));
+    if (!sl || !sb) { free(sl); free(sb); free(out); return NULL; }
+    pc_glow_down_ctx_t dc = { dev, sl, sw, sh };
+    pc_parallel_rows(sh, pc_glow_down_rows, &dc);
+    pc_blur_rgb_plane(sl, sb, sw, sh, (int)roundf((float)radius / (float)f), 2);
+    free(sl);
+    pc_glow_up_ctx_t uc = { sb, out, sw, sh, w, h };
+    pc_parallel_rows(h, pc_glow_up_rows, &uc);
+    free(sb);
+    return out;
 }
 
 typedef struct {
@@ -1995,45 +2232,280 @@ static void pc_stage2_rows(int y0, int y1, void *arg) {
  * Public Entry Point
  * ============================================================================ */
 
+static void pc_strip_ai_base_sliders(pc_edit_params_t *tp) {
+    if (!tp || tp->ai_sliders_applied == 0) return;
+    tp->exposure    = pc_clampf(tp->exposure    - tp->ai_base[0], -5.0f, 5.0f);
+    tp->contrast    = pc_clampf(tp->contrast    - tp->ai_base[1], -100.0f, 100.0f);
+    tp->highlights  = pc_clampf(tp->highlights  - tp->ai_base[2], -100.0f, 100.0f);
+    tp->shadows     = pc_clampf(tp->shadows     - tp->ai_base[3], -100.0f, 100.0f);
+    tp->whites      = pc_clampf(tp->whites      - tp->ai_base[4], -100.0f, 100.0f);
+    tp->blacks      = pc_clampf(tp->blacks      - tp->ai_base[5], -100.0f, 100.0f);
+    tp->temperature = pc_clampf(tp->temperature - tp->ai_base[6], -100.0f, 100.0f);
+    tp->tint        = pc_clampf(tp->tint        - tp->ai_base[7], -100.0f, 100.0f);
+    tp->saturation  = pc_clampf(tp->saturation  - tp->ai_base[8], -100.0f, 100.0f);
+    tp->vibrance    = pc_clampf(tp->vibrance    - tp->ai_base[9], -100.0f, 100.0f);
+    tp->ai_sliders_applied = 0;
+    memset(tp->ai_base, 0, sizeof(tp->ai_base));
+}
+
+/* Process options that are not part of the saved edit */
+typedef struct {
+    int ref_dim;      /* long edge of the whole image that `src` belongs to; 0 = src itself */
+    int interactive;  /* slider drag: reuse the last neural masks of this photo */
+} pc_process_opts_t;
+
+static pc_status_t pc_process_core(const pc_image_t *src,
+                                   const pc_edit_params_t *params,
+                                   int apply_crop,
+                                   pc_process_opts_t opts,
+                                   pc_image_t **out_dst);
+
 pc_status_t pc_process_image(const pc_image_t *src,
                              const pc_edit_params_t *params,
                              int apply_crop,
                              pc_image_t **out_dst) {
-    if (!src || !src->pixels || !out_dst) return PC_ERR_INVALID_ARG;
-    *out_dst = NULL;
+    pc_process_opts_t opts = {0, 0};
+    return pc_process_core(src, params, apply_crop, opts, out_dst);
+}
+
+pc_status_t pc_process_image_interactive(const pc_image_t *src,
+                                         const pc_edit_params_t *params,
+                                         int apply_crop,
+                                         pc_image_t **out_dst) {
+    pc_process_opts_t opts = {0, 1};
+    return pc_process_core(src, params, apply_crop, opts, out_dst);
+}
+
+/* ============================================================================
+ * Camera Calibration (RGB Primaries) & Point Color (Selective HSL)
+ * ============================================================================ */
+
+typedef struct pc_cal_ctx {
+    pc_image_t *img;
+    float m[9];
+    float shadow_tint;
+} pc_cal_ctx_t;
+
+static void pc_calibration_rows(int y0, int y1, void *arg) {
+    pc_cal_ctx_t *ctx = (pc_cal_ctx_t *)arg;
+    int w = ctx->img->width;
+    const float *m = ctx->m;
+    float st = ctx->shadow_tint;
+    for (int y = y0; y < y1; y++) {
+        float *row = ctx->img->pixels + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x++) {
+            float *px = row + (size_t)x * 4;
+            float r = pc_srgb_to_linear_fast(px[0]);
+            float g = pc_srgb_to_linear_fast(px[1]);
+            float b = pc_srgb_to_linear_fast(px[2]);
+            float nr = m[0] * r + m[1] * g + m[2] * b;
+            float ng = m[3] * r + m[4] * g + m[5] * b;
+            float nb = m[6] * r + m[7] * g + m[8] * b;
+            if (fabsf(st) > 1e-4f) {
+                float luma = pc_luma(nr, ng, nb);
+                float sh_w = powf(1.0f - pc_clampf(luma, 0.0f, 1.0f), 2.0f);
+                ng *= (1.0f - st * 0.18f * sh_w);
+                nr *= (1.0f + st * 0.09f * sh_w);
+                nb *= (1.0f + st * 0.09f * sh_w);
+            }
+            float y_orig = pc_luma(r, g, b);
+            float y_new = fmaxf(pc_luma(nr, ng, nb), 1e-5f);
+            if (y_orig > 1e-5f) {
+                float scale = pc_lerpf(1.0f, y_orig / y_new, 0.35f);
+                nr *= scale; ng *= scale; nb *= scale;
+            }
+            px[0] = pc_linear_to_srgb_fast(pc_clampf(nr, 0.0f, 1.0f));
+            px[1] = pc_linear_to_srgb_fast(pc_clampf(ng, 0.0f, 1.0f));
+            px[2] = pc_linear_to_srgb_fast(pc_clampf(nb, 0.0f, 1.0f));
+        }
+    }
+}
+
+static void pc_apply_calibration_in_place(pc_image_t *img, const pc_edit_params_t *p) {
+    if (!(p->enabled_tools & PC_TOOL_CALIBRATION)) return;
+    if (pc_feq(p->cal_shadow_tint, 0) &&
+        pc_feq(p->cal_red_hue, 0) && pc_feq(p->cal_red_sat, 0) &&
+        pc_feq(p->cal_green_hue, 0) && pc_feq(p->cal_green_sat, 0) &&
+        pc_feq(p->cal_blue_hue, 0) && pc_feq(p->cal_blue_sat, 0)) {
+        return;
+    }
+    pc_init_fast_luts();
+    /* Primary hue shifts steer each primary vector toward neighboring primaries */
+    float rh = p->cal_red_hue / 100.0f;
+    float gh = p->cal_green_hue / 100.0f;
+    float bh = p->cal_blue_hue / 100.0f;
+    float rs = 1.0f + p->cal_red_sat / 100.0f * 0.5f;
+    float gs = 1.0f + p->cal_green_sat / 100.0f * 0.5f;
+    float bs = 1.0f + p->cal_blue_sat / 100.0f * 0.5f;
+
+    /* Column vectors for R, G, B primaries with hue rotation */
+    float r_vec[3] = { 1.0f, fmaxf(0.0f, rh * 0.35f), fmaxf(0.0f, -rh * 0.35f) };
+    float g_vec[3] = { fmaxf(0.0f, -gh * 0.35f), 1.0f, fmaxf(0.0f, gh * 0.35f) };
+    float b_vec[3] = { fmaxf(0.0f, bh * 0.35f), fmaxf(0.0f, -bh * 0.35f), 1.0f };
+
+    /* Normalize each column sum and apply primary saturation around gray (1/3) */
+    float *vecs[3] = { r_vec, g_vec, b_vec };
+    float sats[3] = { rs, gs, bs };
+    for (int c = 0; c < 3; c++) {
+        float sum = vecs[c][0] + vecs[c][1] + vecs[c][2];
+        if (sum > 1e-4f) {
+            vecs[c][0] /= sum; vecs[c][1] /= sum; vecs[c][2] /= sum;
+        }
+        float avg = 1.0f / 3.0f;
+        for (int r = 0; r < 3; r++) {
+            vecs[c][r] = avg + (vecs[c][r] - avg) * sats[c];
+        }
+    }
+
+    pc_cal_ctx_t ctx;
+    ctx.img = img;
+    ctx.shadow_tint = p->cal_shadow_tint / 100.0f;
+    for (int r = 0; r < 3; r++) {
+        ctx.m[r * 3 + 0] = r_vec[r];
+        ctx.m[r * 3 + 1] = g_vec[r];
+        ctx.m[r * 3 + 2] = b_vec[r];
+    }
+    pc_parallel_rows(img->height, pc_calibration_rows, &ctx);
+}
+
+typedef struct pc_pc_ctx {
+    pc_image_t *img;
+    const pc_edit_params_t *p;
+} pc_pc_ctx_t;
+
+static void pc_point_color_rows(int y0, int y1, void *arg) {
+    pc_pc_ctx_t *ctx = (pc_pc_ctx_t *)arg;
+    int w = ctx->img->width;
+    const pc_edit_params_t *p = ctx->p;
+    for (int y = y0; y < y1; y++) {
+        float *row = ctx->img->pixels + (size_t)y * (size_t)w * 4;
+        for (int x = 0; x < w; x++) {
+            float *px = row + (size_t)x * 4;
+            float r = pc_clampf(px[0], 0.0f, 1.0f);
+            float g = pc_clampf(px[1], 0.0f, 1.0f);
+            float b = pc_clampf(px[2], 0.0f, 1.0f);
+            float h, s, l;
+            pc_rgb_to_hsl(r, g, b, &h, &s, &l);
+            float dh = 0.0f, ds = 0.0f, dl = 0.0f;
+            int touched = 0;
+            for (int i = 0; i < PC_MAX_POINT_COLORS; i++) {
+                const pc_point_color_t *pc = &p->point_colors[i];
+                if (!pc->enabled) continue;
+                if (pc_feq(pc->shift_h, 0) && pc_feq(pc->shift_s, 0) && pc_feq(pc->shift_l, 0)) continue;
+                float rng = pc_clampf(pc->range > 0.1f ? pc->range : 45.0f, 8.0f, 100.0f) / 100.0f;
+                float hd = pc_hue_distance(h, pc->src_h) / (18.0f + rng * 60.0f);
+                float sd = (s - pc->src_s) / (0.18f + rng * 0.45f);
+                float ld = (l - pc->src_l) / (0.22f + rng * 0.50f);
+                float d2 = hd * hd + sd * sd + ld * ld;
+                if (d2 > 9.0f) continue;
+                float wt = expf(-0.5f * d2) * pc_smoothstep(0.0f, 0.08f, s);
+                if (wt > 1e-4f) {
+                    dh += (pc->shift_h / 100.0f) * 60.0f * wt;
+                    ds += (pc->shift_s / 100.0f) * 0.85f * wt;
+                    dl += (pc->shift_l / 100.0f) * 0.42f * wt;
+                    touched = 1;
+                }
+            }
+            if (touched) {
+                h = fmodf(h + dh + 360.0f, 360.0f);
+                s = pc_clampf(s + ds, 0.0f, 1.0f);
+                l = pc_clampf(l + dl, 0.0f, 1.0f);
+                pc_hsl_to_rgb(h, s, l, &r, &g, &b);
+                px[0] = r; px[1] = g; px[2] = b;
+            }
+        }
+    }
+}
+
+static void pc_apply_point_color_in_place(pc_image_t *img, const pc_edit_params_t *p) {
+    if (!(p->enabled_tools & PC_TOOL_POINT_COLOR)) return;
+    int any = 0;
+    for (int i = 0; i < PC_MAX_POINT_COLORS; i++) {
+        const pc_point_color_t *pc = &p->point_colors[i];
+        if (pc->enabled && (!pc_feq(pc->shift_h, 0) || !pc_feq(pc->shift_s, 0) || !pc_feq(pc->shift_l, 0))) {
+            any = 1; break;
+        }
+    }
+    if (!any) return;
+    pc_pc_ctx_t ctx = { img, p };
+    pc_parallel_rows(img->height, pc_point_color_rows, &ctx);
+}
+
+static void pc_apply_post_feature_passes(pc_image_t **dev_io, const pc_edit_params_t *p) {
+    pc_image_t *dev = *dev_io;
+    if (!dev) return;
+    dev->is_linear = 0;
+
+    if ((p->enabled_tools & PC_TOOL_ERASE) && p->erase_stroke_count > 0) {
+        pc_apply_gen_erase_in_place(dev, p);
+    }
+    if ((p->enabled_tools & PC_TOOL_AI_DENOISE) && p->ai_denoise_amount > 0.01f && pc_ai_has_denoise_model()) {
+        pc_image_t *denoised = NULL;
+        float amt = pc_clampf(p->ai_denoise_amount / 100.0f, 0.0f, 1.0f);
+        if (pc_ai_denoise_neural(dev, amt, &denoised) == PC_OK && denoised) {
+            pc_image_free(dev);
+            dev = denoised;
+            *dev_io = dev;
+        }
+    }
+    pc_apply_calibration_in_place(dev, p);
+    pc_apply_point_color_in_place(dev, p);
+    if ((p->enabled_tools & PC_TOOL_MASKS) && p->mask_count > 0) {
+        pc_apply_masks_in_place(dev, p);
+    }
+    if ((p->enabled_tools & PC_TOOL_LENS_BLUR) && p->lens_blur_amount > 0.01f) {
+        pc_apply_lens_blur_in_place(dev, p);
+    }
+}
+
+static pc_status_t pc_process_core_impl(const pc_image_t *src,
+                                        pc_edit_params_t *pp,
+                                        int apply_crop,
+                                        pc_process_opts_t opts,
+                                        pc_image_t **out_dst) {
+    #define p (*pp)
     pc_init_fast_luts();
 
-    pc_edit_params_t p;
-    if (params) p = *params;
-    else pc_edit_params_default(&p);
+    if (p.ai_sliders_applied != 0 && p.rsfnet_style >= 1 && p.rsfnet_style <= 8 &&
+        (((p.enabled_tools & PC_TOOL_AI_RETOUCH) == 0) || p.rsfnet_amount <= 0.01f)) {
+        pc_strip_ai_base_sliders(&p);
+    }
 
     int has_geom = pc_has_geometry(&p, apply_crop);
     if (!has_geom && !src->is_linear && pc_edit_params_is_identity(&p)) {
         return pc_image_clone(src, out_dst);
     }
 
-    pc_image_t *base = NULL;
+    /* `base` is only read, so without geometry it can simply point at src (saves a 1 GB copy at 60 MP) */
+    pc_image_t *geom = NULL;
+    const pc_image_t *base = src;
     pc_status_t st = PC_OK;
     if (has_geom) {
-        st = pc_apply_geometry_and_optics(src, &p, apply_crop, &base);
-    } else {
-        st = pc_image_clone(src, &base);
+        st = pc_apply_geometry_and_optics(src, &p, apply_crop, &geom);
+        if (st != PC_OK) return st;
+        base = geom;
     }
-    if (st != PC_OK) return st;
+    if (p.optics_auto_profile && (p.enabled_tools & PC_TOOL_DEVELOP)) {
+        if (!geom) {
+            st = pc_image_clone(base, &geom);
+            if (st != PC_OK) return st;
+            base = geom;
+        }
+        (void)pc_lens_apply_in_place(geom, &p);
+    }
 
     int w = base->width, h = base->height;
     size_t n = (size_t)w * (size_t)h;
     int max_dim = w > h ? w : h;
+    if (opts.ref_dim > max_dim) max_dim = opts.ref_dim;
     float scale_r = fmaxf(0.5f, (float)max_dim / 1200.0f);
-
-    pc_image_t *dst = NULL;
-    st = pc_image_create(w, h, &dst);
-    if (st != PC_OK) { pc_image_free(base); return st; }
 
     pc_pipe_ctx_t ctx;
     memset(&ctx, 0, sizeof(ctx));
     ctx.base = base;
-    ctx.p = &p;
+    #undef p
+    ctx.p = pp;
+    #define p (*pp)
 
     ctx.use_develop = (p.enabled_tools & PC_TOOL_DEVELOP) != 0;
     ctx.use_enhance = (p.enabled_tools & PC_TOOL_ENHANCE) && (p.accent > 0.01f || p.sky_enhancer > 0.01f);
@@ -2088,113 +2560,154 @@ pc_status_t pc_process_image(const pc_image_t *src,
     /* Bradford WB Matrix */
     pc_bradford_wb_matrix(p.temperature / 100.0f, p.tint / 100.0f, ctx.wb_m);
 
-    /* Allocate Stage 1 linear RGB buffer */
-    float *lin = (float *)malloc(n * 3 * sizeof(float));
-    if (!lin) { pc_image_free(dst); pc_image_free(base); return PC_ERR_MEMORY; }
-    pc_s2l_ctx_t s2l = { base, lin, base->is_linear };
-    pc_parallel_rows(h, pc_s2l_rows, &s2l);
-    ctx.lin_buf = lin;
-
-    /* Denoise pre-pass (guided luminance + box chroma) */
-    float *dn_l_sm = NULL, *dn_cr = NULL, *dn_cg = NULL, *dn_cb = NULL;
-    if (ctx.use_denoise) {
-        float total_l = p.denoise_luma + p.dev_denoise_luma;
-        float total_c = p.denoise_color + p.dev_denoise_color;
-        float dn_boost = 1.0f + pc_clampf((p.denoise_boost + p.dev_denoise_boost) / 100.0f, 0.0f, 1.0f) * 0.55f;
-        if (total_l > 0.01f) {
-            float *lenc = (float *)malloc(n * sizeof(float));
-            dn_l_sm = (float *)malloc(n * sizeof(float));
-            if (lenc && dn_l_sm) {
-                for (size_t i = 0; i < n; i++) {
-                    float y = pc_luma(lin[i * 3 + 0], lin[i * 3 + 1], lin[i * 3 + 2]);
-                    lenc[i] = powf(fmaxf(0.0f, y), 1.0f / 2.2f);
-                }
-                int rl = pc_clampi((int)roundf((1.5f + total_l * 0.03f) * scale_r), 1, 6);
-                float eps_l = 0.002f + pc_clampf(total_l / 100.0f, 0.0f, 1.0f) * 0.035f * dn_boost;
-                pc_guided_filter_scalar(lenc, lenc, dn_l_sm, w, h, rl, eps_l);
-            }
-            free(lenc);
-        }
-        if (total_c > 0.01f) {
-            float *cr_s = (float *)malloc(n * sizeof(float));
-            float *cg_s = (float *)malloc(n * sizeof(float));
-            float *cb_s = (float *)malloc(n * sizeof(float));
-            dn_cr = (float *)malloc(n * sizeof(float));
-            dn_cg = (float *)malloc(n * sizeof(float));
-            dn_cb = (float *)malloc(n * sizeof(float));
-            if (cr_s && cg_s && cb_s && dn_cr && dn_cg && dn_cb) {
-                for (size_t i = 0; i < n; i++) {
-                    float y = pc_luma(lin[i * 3 + 0], lin[i * 3 + 1], lin[i * 3 + 2]);
-                    cr_s[i] = lin[i * 3 + 0] - y;
-                    cg_s[i] = lin[i * 3 + 1] - y;
-                    cb_s[i] = lin[i * 3 + 2] - y;
-                }
-                int rc = pc_clampi((int)roundf((2.0f + total_c * 0.045f) * scale_r), 1, 10);
-                pc_blur_scalar_plane(cr_s, dn_cr, w, h, rc, 2);
-                pc_blur_scalar_plane(cg_s, dn_cg, w, h, rc, 2);
-                pc_blur_scalar_plane(cb_s, dn_cb, w, h, rc, 2);
-            }
-            free(cr_s); free(cg_s); free(cb_s);
-        }
-    }
-    ctx.dn_luma_sm = dn_l_sm;
-    ctx.dn_cr = dn_cr; ctx.dn_cg = dn_cg; ctx.dn_cb = dn_cb;
-
-    /* Stage 1a: Denoise + Devignette + Bradford WB + Exposure */
-    pc_parallel_rows(h, pc_stage1_prep_rows, &ctx);
-    free(dn_l_sm); free(dn_cr); free(dn_cg); free(dn_cb);
-    ctx.dn_luma_sm = ctx.dn_cr = ctx.dn_cg = ctx.dn_cb = NULL;
-
-    /* Guided Highlights/Shadows log2(Y) decomposition */
-    float *tone_logY = NULL, *tone_base = NULL;
-    if (ctx.use_develop && (fabsf(p.highlights) > 0.01f || fabsf(p.shadows) > 0.01f)) {
-        tone_logY = (float *)malloc(n * sizeof(float));
-        tone_base = (float *)malloc(n * sizeof(float));
-        if (tone_logY && tone_base) {
-            pc_lin_scalar_ctx_t tctx = { lin, tone_logY, w };
-            pc_parallel_rows(h, pc_tone_logy_rows, &tctx);
-            int rt = pc_clampi((int)roundf(0.035f * (float)max_dim), 8, 48);
-            pc_guided_filter_scalar(tone_logY, tone_logY, tone_base, w, h, rt, 0.14f);
-        }
-    }
-    ctx.tone_logY = tone_logY;
-    ctx.tone_base = tone_base;
-
-    /* Scene log-average linear pivot for Smart Contrast */
-    ctx.pivot_lin = 0.18f;
-    if (ctx.use_develop && fabsf(p.contrast) > 0.01f) {
-        size_t step = n > 20000 ? n / 10000 : 1, cnt = 0;
-        double sum_log = 0.0;
-        for (size_t i = 0; i < n; i += step) {
-            float y = pc_luma(lin[i * 3 + 0], lin[i * 3 + 1], lin[i * 3 + 2]);
-            sum_log += (double)logf(fmaxf(y, 1e-4f));
-            cnt++;
-        }
-        if (cnt > 0) {
-            ctx.pivot_lin = pc_clampf(expf((float)(sum_log / (double)cnt)), 0.12f, 0.28f);
-        }
-    }
-
+    /* Fast fused Metal GPU Stage 1 path (zero CPU lin_buf allocation when Denoise & Hi/Sh inactive) */
+    int need_tone_map = ctx.use_develop && (fabsf(p.highlights) > 0.01f || fabsf(p.shadows) > 0.01f);
+    int dev_optics_devig = ctx.use_develop && (fabsf(p.optics_devignette) > 0.01f);
     pc_image_t *dev = NULL;
-    st = pc_image_create(w, h, &dev);
-    if (st != PC_OK) {
-        free(tone_logY); free(tone_base); free(lin);
-        pc_image_free(dst); pc_image_free(base);
-        return st;
-    }
-    ctx.dst = dev;
+    int stage1_gpu_done = 0;
 
-    /* Stage 1b: Highlights/Shadows + Smart Contrast + Filmic Shoulder + Linear->sRGB + Whites/Blacks + Curves */
-    pc_parallel_rows(h, pc_stage1_finish_rows, &ctx);
-    free(tone_logY); free(tone_base); free(lin);
-    ctx.tone_logY = ctx.tone_base = ctx.lin_buf = NULL;
+    if (n >= 48000 && !ctx.use_denoise && !need_tone_map && !dev_optics_devig) {
+        ctx.pivot_lin = 0.18f;
+        if (ctx.use_develop && fabsf(p.contrast) > 0.01f) {
+            size_t step = n > 20000 ? n / 10000 : 1, cnt = 0;
+            double sum_log = 0.0;
+            for (size_t i = 0; i < n; i += step) {
+                const float *px = base->pixels + i * 4;
+                float r = base->is_linear ? fmaxf(0.0f, px[0]) : pc_srgb_to_linear_fast(px[0]);
+                float g = base->is_linear ? fmaxf(0.0f, px[1]) : pc_srgb_to_linear_fast(px[1]);
+                float b = base->is_linear ? fmaxf(0.0f, px[2]) : pc_srgb_to_linear_fast(px[2]);
+                if (fabsf(p.temperature) > 1e-4f || fabsf(p.tint) > 1e-4f) {
+                    float nr = ctx.wb_m[0] * r + ctx.wb_m[1] * g + ctx.wb_m[2] * b;
+                    float ng = ctx.wb_m[3] * r + ctx.wb_m[4] * g + ctx.wb_m[5] * b;
+                    float nb = ctx.wb_m[6] * r + ctx.wb_m[7] * g + ctx.wb_m[8] * b;
+                    r = fmaxf(0.0f, nr); g = fmaxf(0.0f, ng); b = fmaxf(0.0f, nb);
+                }
+                float em = powf(2.0f, p.exposure);
+                float y = pc_luma(r * em, g * em, b * em);
+                sum_log += (double)logf(fmaxf(y, 1e-4f));
+                cnt++;
+            }
+            if (cnt > 0) ctx.pivot_lin = pc_clampf(expf((float)(sum_log / (double)cnt)), 0.12f, 0.28f);
+        }
+        st = pc_image_create(w, h, &dev);
+        if (st != PC_OK) { pc_image_free(geom); return st; }
+        if (pc_gpu_stage1_develop(base, dev, &p, NULL, NULL, NULL, ctx.wb_m, ctx.pivot_lin,
+                                  ctx.use_develop, ctx.has_curve_rgb, ctx.has_curve_r,
+                                  ctx.has_curve_g, ctx.has_curve_b,
+                                  ctx.lut_rgb, ctx.lut_r, ctx.lut_g, ctx.lut_b)) {
+            stage1_gpu_done = 1;
+        }
+    }
+
+    if (!stage1_gpu_done) {
+        /* Allocate Stage 1 linear RGB buffer */
+        float *lin = (float *)malloc(n * 3 * sizeof(float));
+        if (!lin) { pc_image_free(dev); pc_image_free(geom); return PC_ERR_MEMORY; }
+        pc_s2l_ctx_t s2l = { base, lin, base->is_linear };
+        pc_parallel_rows(h, pc_s2l_rows, &s2l);
+        ctx.lin_buf = lin;
+
+        /* Denoise pre-pass (guided luminance + box chroma) */
+        float *dn_l_sm = NULL, *dn_cr = NULL, *dn_cg = NULL, *dn_cb = NULL;
+        if (ctx.use_denoise) {
+            float total_l = p.denoise_luma + p.dev_denoise_luma;
+            float total_c = p.denoise_color + p.dev_denoise_color;
+            float dn_boost = 1.0f + pc_clampf((p.denoise_boost + p.dev_denoise_boost) / 100.0f, 0.0f, 1.0f) * 0.55f;
+            if (total_l > 0.01f) {
+                float *lenc = (float *)malloc(n * sizeof(float));
+                dn_l_sm = (float *)malloc(n * sizeof(float));
+                if (lenc && dn_l_sm) {
+                    pc_dn_split_ctx_t sc = { lin, lenc, NULL, NULL, NULL, w };
+                    pc_parallel_rows(h, pc_dn_split_rows, &sc);
+                    int rl = pc_clampi((int)roundf((1.5f + total_l * 0.03f) * scale_r), 1, 6);
+                    float eps_l = 0.002f + pc_clampf(total_l / 100.0f, 0.0f, 1.0f) * 0.035f * dn_boost;
+                    pc_guided_filter_scalar(lenc, lenc, dn_l_sm, w, h, rl, eps_l);
+                }
+                free(lenc);
+            }
+            if (total_c > 0.01f) {
+                dn_cr = (float *)malloc(n * sizeof(float));
+                dn_cg = (float *)malloc(n * sizeof(float));
+                dn_cb = (float *)malloc(n * sizeof(float));
+                if (dn_cr && dn_cg && dn_cb) {
+                    pc_dn_split_ctx_t sc = { lin, NULL, dn_cr, dn_cg, dn_cb, w };
+                    pc_parallel_rows(h, pc_dn_split_rows, &sc);
+                    int rc = pc_clampi((int)roundf((2.0f + total_c * 0.045f) * scale_r), 1, 10);
+                    /* The blur works in place */
+                    pc_blur_scalar_plane(dn_cr, dn_cr, w, h, rc, 2);
+                    pc_blur_scalar_plane(dn_cg, dn_cg, w, h, rc, 2);
+                    pc_blur_scalar_plane(dn_cb, dn_cb, w, h, rc, 2);
+                } else {
+                    free(dn_cr); free(dn_cg); free(dn_cb);
+                    dn_cr = dn_cg = dn_cb = NULL;
+                }
+            }
+        }
+        ctx.dn_luma_sm = dn_l_sm;
+        ctx.dn_cr = dn_cr; ctx.dn_cg = dn_cg; ctx.dn_cb = dn_cb;
+
+        /* Stage 1a: Denoise + Devignette + Bradford WB + Exposure */
+        pc_parallel_rows(h, pc_stage1_prep_rows, &ctx);
+        free(dn_l_sm); free(dn_cr); free(dn_cg); free(dn_cb);
+        ctx.dn_luma_sm = ctx.dn_cr = ctx.dn_cg = ctx.dn_cb = NULL;
+
+        /* Guided Highlights/Shadows log2(Y) decomposition */
+        float *tone_logY = NULL, *tone_base = NULL;
+        if (need_tone_map) {
+            tone_logY = (float *)malloc(n * sizeof(float));
+            tone_base = (float *)malloc(n * sizeof(float));
+            if (tone_logY && tone_base) {
+                pc_lin_scalar_ctx_t tctx = { lin, tone_logY, w };
+                pc_parallel_rows(h, pc_tone_logy_rows, &tctx);
+                int rt = pc_scaled_radius(0.035f, 8, 48, max_dim, w, h);
+                pc_guided_filter_scalar(tone_logY, tone_logY, tone_base, w, h, rt, 0.14f);
+            }
+        }
+        ctx.tone_logY = tone_logY;
+        ctx.tone_base = tone_base;
+
+        /* Scene log-average linear pivot for Smart Contrast */
+        ctx.pivot_lin = 0.18f;
+        if (ctx.use_develop && fabsf(p.contrast) > 0.01f) {
+            size_t step = n > 20000 ? n / 10000 : 1, cnt = 0;
+            double sum_log = 0.0;
+            for (size_t i = 0; i < n; i += step) {
+                float y = pc_luma(lin[i * 3 + 0], lin[i * 3 + 1], lin[i * 3 + 2]);
+                sum_log += (double)logf(fmaxf(y, 1e-4f));
+                cnt++;
+            }
+            if (cnt > 0) {
+                ctx.pivot_lin = pc_clampf(expf((float)(sum_log / (double)cnt)), 0.12f, 0.28f);
+            }
+        }
+
+        if (!dev) {
+            st = pc_image_create(w, h, &dev);
+            if (st != PC_OK) {
+                free(tone_logY); free(tone_base); free(lin);
+                pc_image_free(geom);
+                return st;
+            }
+        }
+        ctx.dst = dev;
+
+        /* Stage 1b: Highlights/Shadows + Smart Contrast + Filmic Shoulder + Linear->sRGB + Whites/Blacks + Curves */
+        if (!(n >= 48000 && pc_gpu_stage1_develop(base, dev, &p, lin, tone_logY, tone_base, ctx.wb_m, ctx.pivot_lin,
+                                                  ctx.use_develop, ctx.has_curve_rgb, ctx.has_curve_r,
+                                                  ctx.has_curve_g, ctx.has_curve_b,
+                                                  ctx.lut_rgb, ctx.lut_r, ctx.lut_g, ctx.lut_b))) {
+            pc_parallel_rows(h, pc_stage1_finish_rows, &ctx);
+        }
+        free(tone_logY); free(tone_base); free(lin);
+        ctx.tone_logY = ctx.tone_base = ctx.lin_buf = NULL;
+    }
 
     /* Optional AI Retouch (RSFNet / SepLUT / AdaInt) with zero double-application residual blending */
     if ((p.enabled_tools & PC_TOOL_AI_RETOUCH) && p.rsfnet_style >= 1 && p.rsfnet_style <= 8 && p.rsfnet_amount > 0.01f) {
         float amt = pc_clampf(p.rsfnet_amount / 100.0f, 0.0f, 1.0f);
         if (p.ai_sliders_applied == 0) {
             pc_image_t *ai_out = NULL;
-            if (pc_ai_apply_rsfnet(dev, p.rsfnet_style, amt, &ai_out) == PC_OK && ai_out) {
+            if (pc_ai_apply_retouch_ex(dev, p.rsfnet_style, amt, opts.interactive ? base : NULL, &ai_out) == PC_OK && ai_out) {
                 pc_image_free(dev);
                 dev = ai_out;
             }
@@ -2206,13 +2719,16 @@ pc_status_t pc_process_image(const pc_image_t *src,
                 ctx.skip_sat_vib = 1;
             }
 
-            pc_image_t *orig_srgb = NULL;
-            int own_orig = 0;
+            const pc_image_t *orig_srgb = NULL;
+            pc_image_t *own_orig = NULL;
             if (base->is_linear) {
-                pc_edit_params_t neutral_p;
-                pc_edit_params_default(&neutral_p);
-                if (pc_process_image(base, &neutral_p, 0, &orig_srgb) == PC_OK && orig_srgb) {
-                    own_orig = 1;
+                pc_edit_params_t *neutral_p = (pc_edit_params_t *)malloc(sizeof(*neutral_p));
+                if (neutral_p) {
+                    pc_edit_params_default(neutral_p);
+                    if (pc_process_image(base, neutral_p, 0, &own_orig) == PC_OK) {
+                        orig_srgb = own_orig;
+                    }
+                    free(neutral_p);
                 }
             } else {
                 orig_srgb = base;
@@ -2225,32 +2741,35 @@ pc_status_t pc_process_image(const pc_image_t *src,
                         pc_ai_blend_ctx_t bctx = { dev, ai_out, orig_srgb, amt, 1 };
                         pc_parallel_rows(h, pc_ai_blend_rows, &bctx);
                     } else {
-                        pc_edit_params_t base_p;
-                        pc_edit_params_default(&base_p);
-                        base_p.exposure = p.ai_base[0];
-                        base_p.contrast = p.ai_base[1];
-                        base_p.highlights = p.ai_base[2];
-                        base_p.shadows = p.ai_base[3];
-                        base_p.whites = p.ai_base[4];
-                        base_p.blacks = p.ai_base[5];
-                        base_p.temperature = p.ai_base[6];
-                        base_p.tint = p.ai_base[7];
-                        base_p.saturation = p.ai_base[8];
-                        base_p.vibrance = p.ai_base[9];
-                        if (base_p.exposure != 0.0f || base_p.contrast != 0.0f ||
-                            base_p.highlights != 0.0f || base_p.shadows != 0.0f ||
-                            base_p.whites != 0.0f || base_p.blacks != 0.0f ||
-                            base_p.temperature != 0.0f || base_p.tint != 0.0f) {
-                            base_p.enabled_tools |= PC_TOOL_DEVELOP;
-                        }
-                        if (base_p.saturation != 0.0f || base_p.vibrance != 0.0f) {
-                            base_p.enabled_tools |= PC_TOOL_COLOR;
-                        }
-                        pc_image_t *base_dc = NULL;
-                        if (pc_process_image(base, &base_p, 0, &base_dc) == PC_OK && base_dc) {
-                            pc_ai_blend_ctx_t bctx = { dev, ai_out, base_dc, amt, 0 };
-                            pc_parallel_rows(h, pc_ai_blend_rows, &bctx);
-                            pc_image_free(base_dc);
+                        pc_edit_params_t *base_p = (pc_edit_params_t *)malloc(sizeof(*base_p));
+                        if (base_p) {
+                            pc_edit_params_default(base_p);
+                            base_p->exposure = p.ai_base[0];
+                            base_p->contrast = p.ai_base[1];
+                            base_p->highlights = p.ai_base[2];
+                            base_p->shadows = p.ai_base[3];
+                            base_p->whites = p.ai_base[4];
+                            base_p->blacks = p.ai_base[5];
+                            base_p->temperature = p.ai_base[6];
+                            base_p->tint = p.ai_base[7];
+                            base_p->saturation = p.ai_base[8];
+                            base_p->vibrance = p.ai_base[9];
+                            if (base_p->exposure != 0.0f || base_p->contrast != 0.0f ||
+                                base_p->highlights != 0.0f || base_p->shadows != 0.0f ||
+                                base_p->whites != 0.0f || base_p->blacks != 0.0f ||
+                                base_p->temperature != 0.0f || base_p->tint != 0.0f) {
+                                base_p->enabled_tools |= PC_TOOL_DEVELOP;
+                            }
+                            if (base_p->saturation != 0.0f || base_p->vibrance != 0.0f) {
+                                base_p->enabled_tools |= PC_TOOL_COLOR;
+                            }
+                            pc_image_t *base_dc = NULL;
+                            if (pc_process_core(base, base_p, 0, opts, &base_dc) == PC_OK && base_dc) {
+                                pc_ai_blend_ctx_t bctx = { dev, ai_out, base_dc, amt, 0 };
+                                pc_parallel_rows(h, pc_ai_blend_rows, &bctx);
+                                pc_image_free(base_dc);
+                            }
+                            free(base_p);
                         } else {
                             pc_ai_blend_ctx_t bctx = { dev, ai_out, orig_srgb, amt, 1 };
                             pc_parallel_rows(h, pc_ai_blend_rows, &bctx);
@@ -2258,7 +2777,7 @@ pc_status_t pc_process_image(const pc_image_t *src,
                     }
                     pc_image_free(ai_out);
                 }
-                if (own_orig) pc_image_free(orig_srgb);
+                pc_image_free(own_orig);
             }
         }
     }
@@ -2286,12 +2805,15 @@ pc_status_t pc_process_image(const pc_image_t *src,
                      ctx.use_glow || ctx.use_highkey || ctx.use_matte ||
                      ctx.use_mood || ctx.use_toning || ctx.use_dodge_burn || ctx.use_grain || ctx.use_vignette;
     if (!any_stage2) {
-        pc_image_free(dst);
-        pc_image_free(base);
+        pc_image_free(geom);
+        pc_apply_post_feature_passes(&dev, &p);
         dev->is_linear = 0;
         *out_dst = dev;
         return PC_OK;
     }
+
+    pc_image_free(geom);
+    geom = NULL;
 
     /* ========================================================================
      * Stage 2 Precomputations (from display-referred `dev`)
@@ -2391,27 +2913,21 @@ pc_status_t pc_process_image(const pc_image_t *src,
     }
     if (need_gm && luma_dev) {
         g_med = (float *)malloc(n * sizeof(float));
-        int rm = pc_clampi((int)roundf(0.010f * (float)max_dim), 3, 16);
+        int rm = pc_scaled_radius(0.010f, 3, 16, max_dim, w, h);
         if (g_med) pc_guided_filter_scalar(luma_dev, luma_dev, g_med, w, h, rm, 0.032f);
     }
     if (need_gl && luma_dev) {
         g_large = (float *)malloc(n * sizeof(float));
-        int rl = pc_clampi((int)roundf(0.032f * (float)max_dim), 8, 42);
+        int rl = pc_scaled_radius(0.032f, 8, 42, max_dim, w, h);
         if (g_large) pc_guided_filter_scalar(luma_dev, luma_dev, g_large, w, h, rl, 0.055f);
     }
 
     if (need_glow_lin) {
-        float *lin_rgba = (float *)malloc(n * 4 * sizeof(float));
-        blur_glow_lin = (float *)malloc(n * 3 * sizeof(float));
-        if (lin_rgba && blur_glow_lin) {
-            pc_lin_rgba_ctx_t lrctx = { dev, lin_rgba };
-            pc_parallel_rows(h, pc_lin_rgba_rows, &lrctx);
-            float soft = p.glow_softness;
-            if (soft < 10.0f) soft = 45.0f;
-            int gr = pc_clampi((int)roundf((5.0f + soft * 0.22f) * scale_r), 3, 36);
-            pc_blur_rgb_plane(lin_rgba, blur_glow_lin, w, h, gr, 2);
-        }
-        free(lin_rgba);
+        float soft = p.glow_softness;
+        if (soft < 10.0f) soft = 45.0f;
+        /* fraction is expressed against the same 1200 px base as scale_r */
+        int gr = pc_scaled_radius((5.0f + soft * 0.22f) / 1200.0f, 3, 36, max_dim, w, h);
+        blur_glow_lin = pc_build_glow(dev, gr);
     }
 
     /* Dark Channel Prior Dehaze */
@@ -2422,13 +2938,9 @@ pc_status_t pc_process_image(const pc_image_t *src,
         float *t0 = (float *)malloc(n * sizeof(float));
         dehaze_t = (float *)malloc(n * sizeof(float));
         if (dc && dc_er && t0 && dehaze_t) {
-            for (size_t i = 0; i < n; i++) {
-                float r = pc_srgb_to_linear_fast(dev->pixels[i * 4 + 0]);
-                float g = pc_srgb_to_linear_fast(dev->pixels[i * 4 + 1]);
-                float b = pc_srgb_to_linear_fast(dev->pixels[i * 4 + 2]);
-                dc[i] = fminf(r, fminf(g, b));
-            }
-            int re = pc_clampi((int)roundf(0.008f * (float)max_dim), 3, 12);
+            pc_dark_ctx_t dkc = { dev, dc, 1.0f, 1.0f, 1.0f };
+            pc_parallel_rows(h, pc_dark_channel_rows, &dkc);
+            int re = pc_scaled_radius(0.008f, 3, 12, max_dim, w, h);
             pc_erode_scalar_plane(dc, dc_er, w, h, re);
 
             /* Estimate RGB airlight from top ~0.1% brightest dark-channel pixels */
@@ -2451,17 +2963,12 @@ pc_status_t pc_process_image(const pc_image_t *src,
                 ctx.air_b = pc_clampf((float)(ab / (double)acnt), 0.58f, 1.0f);
             }
             float omega = 0.78f * (p.dehaze / 100.0f);
-            for (size_t i = 0; i < n; i++) {
-                float r = pc_srgb_to_linear_fast(dev->pixels[i * 4 + 0]) / ctx.air_r;
-                float g = pc_srgb_to_linear_fast(dev->pixels[i * 4 + 1]) / ctx.air_g;
-                float b = pc_srgb_to_linear_fast(dev->pixels[i * 4 + 2]) / ctx.air_b;
-                dc[i] = fminf(r, fminf(g, b));
-            }
+            dkc.air_r = ctx.air_r; dkc.air_g = ctx.air_g; dkc.air_b = ctx.air_b;
+            pc_parallel_rows(h, pc_dark_channel_rows, &dkc);
             pc_erode_scalar_plane(dc, dc_er, w, h, re);
-            for (size_t i = 0; i < n; i++) {
-                t0[i] = pc_clampf(1.0f - omega * dc_er[i], 0.12f, 1.0f);
-            }
-            int rg = pc_clampi((int)roundf(0.025f * (float)max_dim), 8, 32);
+            pc_transmission_ctx_t trc = { dc_er, t0, w, omega };
+            pc_parallel_rows(h, pc_transmission_rows, &trc);
+            int rg = pc_scaled_radius(0.025f, 8, 32, max_dim, w, h);
             pc_guided_filter_scalar(luma_dev, t0, dehaze_t, w, h, rg, 0.004f);
         }
         free(dc); free(dc_er); free(t0);
@@ -2472,17 +2979,11 @@ pc_status_t pc_process_image(const pc_image_t *src,
         float *raw_d = (float *)malloc(n * sizeof(float));
         depth_map = (float *)malloc(n * sizeof(float));
         if (raw_d && depth_map) {
-            float inv_h = h > 1 ? 1.0f / (float)(h - 1) : 0.0f;
-            for (int y = 0; y < h; y++) {
-                float vert = 1.0f - (float)y * inv_h;
-                for (int x = 0; x < w; x++) {
-                    size_t i = (size_t)y * (size_t)w + (size_t)x;
-                    raw_d[i] = pc_clampf(vert * 0.68f + luma_dev[i] * 0.32f, 0.0f, 1.0f);
-                }
-            }
+            pc_raw_depth_ctx_t rdc = { luma_dev, raw_d, w, h };
+            pc_parallel_rows(h, pc_raw_depth_rows, &rdc);
             float dehalo = pc_clampf(p.relight_dehalo / 100.0f, 0.0f, 1.0f);
             float eps = 0.005f + (1.0f - dehalo) * 0.055f;
-            int rd = pc_clampi((int)roundf(0.030f * (float)max_dim), 8, 36);
+            int rd = pc_scaled_radius(0.030f, 8, 36, max_dim, w, h);
             pc_guided_filter_scalar(luma_dev, raw_d, depth_map, w, h, rd, eps);
         }
         free(raw_d);
@@ -2494,8 +2995,9 @@ pc_status_t pc_process_image(const pc_image_t *src,
         pc_build_sunrays_buffer(dev, &p, &sun_buf, &sun_w, &sun_h);
     }
 
+    /* Stage 2 only touches the pixel it is computing, so it runs in place */
     ctx.base = dev;
-    ctx.dst = dst;
+    ctx.dst = dev;
     ctx.luma_dev = luma_dev;
     ctx.g_small = g_small;
     ctx.g_med = g_med;
@@ -2507,7 +3009,38 @@ pc_status_t pc_process_image(const pc_image_t *src,
     ctx.sun_w = sun_w;
     ctx.sun_h = sun_h;
 
-    pc_parallel_rows(h, pc_stage2_rows, &ctx);
+    uint32_t s2_flags = 0;
+    if (ctx.use_supercontrast) s2_flags |= PC_GPU_S2_SUPERCONTRAST;
+    if (ctx.use_enhance)       s2_flags |= PC_GPU_S2_ENHANCE;
+    if (ctx.use_structure)     s2_flags |= PC_GPU_S2_STRUCTURE;
+    if (ctx.use_details)       s2_flags |= PC_GPU_S2_DETAILS;
+    if (ctx.use_landscape)     s2_flags |= PC_GPU_S2_LANDSCAPE;
+    if (ctx.use_color)         s2_flags |= PC_GPU_S2_COLOR;
+    if (ctx.use_color_harmony) s2_flags |= PC_GPU_S2_COLOR_HARMONY;
+    if (ctx.use_bw)            s2_flags |= PC_GPU_S2_BW;
+    if (ctx.use_relight)       s2_flags |= PC_GPU_S2_RELIGHT;
+    if (ctx.use_atmo)          s2_flags |= PC_GPU_S2_ATMO;
+    if (ctx.use_sunrays)       s2_flags |= PC_GPU_S2_SUNRAYS;
+    if (ctx.use_dramatic)      s2_flags |= PC_GPU_S2_DRAMATIC;
+    if (ctx.use_glow)          s2_flags |= PC_GPU_S2_GLOW;
+    if (ctx.use_highkey)       s2_flags |= PC_GPU_S2_HIGHKEY;
+    if (ctx.use_matte)         s2_flags |= PC_GPU_S2_MATTE;
+    if (ctx.use_mood)          s2_flags |= PC_GPU_S2_MOOD;
+    if (ctx.use_toning)        s2_flags |= PC_GPU_S2_TONING;
+    if (ctx.use_dodge_burn)    s2_flags |= PC_GPU_S2_DODGE_BURN;
+    if (ctx.use_grain)         s2_flags |= PC_GPU_S2_GRAIN;
+    if (ctx.use_vignette)      s2_flags |= PC_GPU_S2_VIGNETTE;
+    if (ctx.skip_sat_vib)      s2_flags |= PC_GPU_S2_SKIP_SAT_VIB;
+
+    if (!(n >= 48000 && pc_gpu_stage2_filters(dev, dev, &p, ctx.lut,
+                                              g_small, g_med, g_large, blur_glow_lin, dehaze_t, depth_map,
+                                              sun_buf, sun_w, sun_h,
+                                              ctx.accent_p02, ctx.accent_p50, ctx.accent_p98,
+                                              ctx.cast_m, ctx.air_r, ctx.air_g, ctx.air_b,
+                                              ctx.tone_hi_a, ctx.tone_hi_b, ctx.tone_sh_a, ctx.tone_sh_b,
+                                              ctx.matte_tint_a, ctx.matte_tint_b, s2_flags))) {
+        pc_parallel_rows(h, pc_stage2_rows, &ctx);
+    }
 
     free(luma_dev);
     free(g_small);
@@ -2517,13 +3050,29 @@ pc_status_t pc_process_image(const pc_image_t *src,
     free(dehaze_t);
     free(depth_map);
     free(sun_buf);
-    pc_image_free(dev);
     pc_lut_free(loaded_lut);
-    pc_image_free(base);
 
-    dst->is_linear = 0;
-    *out_dst = dst;
+    pc_apply_post_feature_passes(&dev, &p);
+    dev->is_linear = 0;
+    *out_dst = dev;
     return PC_OK;
+    #undef p
+}
+
+static pc_status_t pc_process_core(const pc_image_t *src,
+                                   const pc_edit_params_t *params,
+                                   int apply_crop,
+                                   pc_process_opts_t opts,
+                                   pc_image_t **out_dst) {
+    if (!src || !src->pixels || !out_dst) return PC_ERR_INVALID_ARG;
+    *out_dst = NULL;
+    pc_edit_params_t *pp = (pc_edit_params_t *)malloc(sizeof(*pp));
+    if (!pp) return PC_ERR_MEMORY;
+    if (params) *pp = *params;
+    else pc_edit_params_default(pp);
+    pc_status_t st = pc_process_core_impl(src, pp, apply_crop, opts, out_dst);
+    free(pp);
+    return st;
 }
 
 /* ============================================================================
@@ -2739,7 +3288,13 @@ pc_status_t pc_process_tile(const pc_image_t *full_aligned_src,
     }
 
     /* Prepare tile edit parameters (geometry already applied on full_aligned_src) */
-    pc_edit_params_t tp = *params;
+    pc_edit_params_t *tp_ptr = (pc_edit_params_t *)malloc(sizeof(*tp_ptr));
+    if (!tp_ptr) {
+        pc_image_free(work_in);
+        return PC_ERR_MEMORY;
+    }
+    *tp_ptr = *params;
+    #define tp (*tp_ptr)
     tp.enabled_tools &= ~(uint32_t)PC_TOOL_CROP;
     tp.crop_x = 0.0f; tp.crop_y = 0.0f; tp.crop_w = 1.0f; tp.crop_h = 1.0f;
     tp.straighten = 0.0f;
@@ -2779,8 +3334,11 @@ pc_status_t pc_process_tile(const pc_image_t *full_aligned_src,
         (tp.portrait_skin_smooth > 0.01f || tp.portrait_eye_enhance > 0.01f ||
          tp.portrait_undereye > 0.01f || tp.portrait_face_light > 0.01f);
 
+    int ai_retouch_active = ((tp.enabled_tools & PC_TOOL_AI_RETOUCH) != 0) &&
+                            tp.rsfnet_style >= 1 && tp.rsfnet_style <= 8 && tp.rsfnet_amount > 0.01f;
+
     int has_global_or_spatial =
-        (((tp.enabled_tools & PC_TOOL_AI_RETOUCH) != 0) && tp.rsfnet_style >= 1 && tp.rsfnet_style <= 8 && tp.rsfnet_amount > 0.01f) ||
+        ai_retouch_active ||
         (((tp.enabled_tools & PC_TOOL_VIGNETTE) != 0) && (fabsf(tp.vignette_amount) > 0.01f || tp.vignette_inner_light > 0.01f)) ||
         (((tp.enabled_tools & PC_TOOL_SUNRAYS) != 0) && tp.sun_amount > 0.01f) ||
         (((tp.enabled_tools & PC_TOOL_RELIGHT) != 0) && (fabsf(tp.relight_near) > 0.01f || fabsf(tp.relight_far) > 0.01f || fabsf(tp.relight_warmth_near) > 0.01f || fabsf(tp.relight_warmth_far) > 0.01f)) ||
@@ -2791,6 +3349,9 @@ pc_status_t pc_process_tile(const pc_image_t *full_aligned_src,
         has_portrait_face_tools;
 
     if (has_global_or_spatial && proxy_rendered != NULL) {
+        if (ai_retouch_active) {
+            pc_strip_ai_base_sliders(&tp);
+        }
         tp.enabled_tools &= ~((uint32_t)PC_TOOL_AI_RETOUCH |
                               (uint32_t)PC_TOOL_VIGNETTE |
                               (uint32_t)PC_TOOL_SUNRAYS |
@@ -2808,7 +3369,11 @@ pc_status_t pc_process_tile(const pc_image_t *full_aligned_src,
     }
 
     pc_image_t *proc_padded = NULL;
-    st = pc_process_image(work_in, &tp, 0, &proc_padded);
+    pc_process_opts_t popts = {0, 0};
+    popts.ref_dim = (int)lroundf((float)(fw > fh ? fw : fh) * (float)work_in->width / (float)psw);
+    st = pc_process_core(work_in, tp_ptr, 0, popts, &proc_padded);
+    #undef tp
+    free(tp_ptr);
     pc_image_free(work_in);
     if (st != PC_OK || !proc_padded) return st;
 
@@ -2918,59 +3483,25 @@ static void pc_zoom_sample_proxy_rows(int y0, int y1, void *arg) {
 
 typedef struct {
     float *work_rgba;
-    const float *proxy_rgba;
     const float *low_proxy;
-    const float *low_hi;
+    const float *low_proc;
     int w;
-    int is_bw;
-    float detail_blend;
-    float chroma_weight;
-    float detail_strength;
-} pc_zoom_merge_ctx_t;
+} pc_zoom_lock_ctx_t;
 
-static void pc_zoom_merge_rows(int y0, int y1, void *arg) {
-    pc_zoom_merge_ctx_t *c = (pc_zoom_merge_ctx_t *)arg;
+static void pc_zoom_lock_rows(int y0, int y1, void *arg) {
+    pc_zoom_lock_ctx_t *c = (pc_zoom_lock_ctx_t *)arg;
     int w = c->w;
-    int is_bw = c->is_bw;
-    float blend = c->detail_blend;
-    float cw = c->chroma_weight;
-    float ds = c->detail_strength;
     for (int y = y0; y < y1; y++) {
         size_t row = (size_t)y * (size_t)w;
         for (int x = 0; x < w; x++) {
             size_t i = row + (size_t)x;
             float *dst = c->work_rgba + i * 4;
-            const float *p = c->proxy_rgba + i * 4;
             const float *lp = c->low_proxy + i * 3;
-            const float *lh = c->low_hi + i * 3;
-
-            float dr = dst[0] - lh[0];
-            float dg = dst[1] - lh[1];
-            float db = dst[2] - lh[2];
-            float dl = pc_luma(dr, dg, db);
-            float cr, cg, cb;
-            if (is_bw) {
-                cr = dl; cg = dl; cb = dl;
-            } else {
-                cr = dl + (dr - dl) * cw;
-                cg = dl + (dg - dl) * cw;
-                cb = dl + (db - dl) * cw;
+            const float *lh = c->low_proc + i * 3;
+            for (int ch = 0; ch < 3; ch++) {
+                float ratio = pc_clampf((lp[ch] + 0.04f) / (lh[ch] + 0.04f), 0.35f, 2.60f);
+                dst[ch] = pc_clampf(dst[ch] * ratio, 0.0f, 1.0f);
             }
-
-            float py_l = pc_luma(lp[0], lp[1], lp[2]);
-            float hy_l = pc_luma(lh[0], lh[1], lh[2]);
-            float gain = pc_clampf(py_l / fmaxf(hy_l, 0.12f), 0.65f, 1.12f);
-            float hi_prot = 1.0f - pc_smoothstep(0.86f, 1.0f, py_l) * 0.45f;
-            float sh_prot = 0.75f + 0.25f * pc_smoothstep(0.0f, 0.12f, py_l);
-            gain *= hi_prot * sh_prot * ds;
-
-            float mr = pc_clampf(lp[0] + cr * gain, 0.0f, 1.0f);
-            float mg = pc_clampf(lp[1] + cg * gain, 0.0f, 1.0f);
-            float mb = pc_clampf(lp[2] + cb * gain, 0.0f, 1.0f);
-
-            dst[0] = pc_lerpf(p[0], mr, blend);
-            dst[1] = pc_lerpf(p[1], mg, blend);
-            dst[2] = pc_lerpf(p[2], mb, blend);
             dst[3] = 1.0f;
         }
     }
@@ -2989,106 +3520,128 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
     if (norm_w <= 1e-4f || norm_h <= 1e-4f) return PC_ERR_INVALID_ARG;
 
     pc_init_fast_luts();
-    int w = roi_src->width;
-    int h = roi_src->height;
-    size_t n = (size_t)w * (size_t)h;
-
-    pc_image_t *work = NULL;
-    pc_status_t st = pc_image_clone(roi_src, &work);
-    if (st != PC_OK || !work) return st != PC_OK ? st : PC_ERR_MEMORY;
-
-    if (work->is_linear) {
-        for (size_t i = 0; i < n; i++) {
-            float *p = work->pixels + i * 4;
-            p[0] = pc_linear_to_srgb_fast(pc_clampf(p[0], 0.0f, 1.0f));
-            p[1] = pc_linear_to_srgb_fast(pc_clampf(p[1], 0.0f, 1.0f));
-            p[2] = pc_linear_to_srgb_fast(pc_clampf(p[2], 0.0f, 1.0f));
-            p[3] = 1.0f;
-        }
-        work->is_linear = 0;
+    pc_edit_params_t *tp_ptr = (pc_edit_params_t *)malloc(sizeof(*tp_ptr));
+    if (!tp_ptr) return PC_ERR_MEMORY;
+    if (params) {
+        *tp_ptr = *params;
+    } else {
+        pc_edit_params_default(tp_ptr);
     }
+    #define tp (*tp_ptr)
 
-    /* Apply frequency-separated blemish heal spots at full ROI resolution */
-    if (params && proxy_rendered &&
-        ((params->enabled_tools & PC_TOOL_PORTRAIT) != 0) &&
-        params->heal_spot_count > 0 && params->portrait_blemish_amount > 0.01f) {
-        pc_edit_params_t hp = *params;
-        hp.portrait_face.valid = 0;
-        hp.portrait_skin_smooth = 0.0f;
-        hp.portrait_eye_enhance = 0.0f;
-        hp.portrait_undereye = 0.0f;
-        hp.portrait_face_light = 0.0f;
+    /* roi_src is already cropped to the viewport ROI; clear crop & lens/transform geometry */
+    tp.enabled_tools &= ~(uint32_t)PC_TOOL_CROP;
+    tp.crop_x = 0.0f; tp.crop_y = 0.0f; tp.crop_w = 1.0f; tp.crop_h = 1.0f;
+    tp.straighten = 0.0f;
+    tp.rotate_steps = 0;
+    tp.flip_h = 0;
+    tp.flip_v = 0;
+    tp.optics_distortion = 0.0f;
+    tp.optics_devignette = 0.0f;
+    tp.optics_ca = 0.0f;
+    tp.transform_vertical = 0.0f;
+    tp.transform_horizontal = 0.0f;
+    tp.transform_aspect = 0.0f;
 
+    /* Remap heal_spots into ROI normalized coordinates for native-resolution Poisson healing */
+    if (proxy_rendered && proxy_rendered->width > 1 && proxy_rendered->height > 1 &&
+        ((tp.enabled_tools & PC_TOOL_PORTRAIT) != 0) && tp.heal_spot_count > 0) {
         float pw = (float)proxy_rendered->width;
         float ph = (float)proxy_rendered->height;
         float min_full = pw < ph ? pw : ph;
         float roi_pw = pw * norm_w;
         float roi_ph = ph * norm_h;
         float min_roi = roi_pw < roi_ph ? roi_pw : roi_ph;
-        int hsc = pc_clampi(hp.heal_spot_count, 0, PC_MAX_HEAL_SPOTS);
+        int hsc = pc_clampi(tp.heal_spot_count, 0, PC_MAX_HEAL_SPOTS);
         int out_cnt = 0;
         for (int i = 0; i < hsc; i++) {
-            pc_heal_spot_t sp = hp.heal_spots[i];
+            pc_heal_spot_t sp = tp.heal_spots[i];
             float tx = (sp.x - norm_x) / norm_w;
             float ty = (sp.y - norm_y) / norm_h;
             float tr = (sp.radius * min_full) / fmaxf(1.0f, min_roi);
             if (tx >= -0.06f && tx <= 1.06f && ty >= -0.06f && ty <= 1.06f) {
-                hp.heal_spots[out_cnt].x = tx;
-                hp.heal_spots[out_cnt].y = ty;
-                hp.heal_spots[out_cnt].radius = tr;
-                hp.heal_spots[out_cnt].strength = sp.strength;
+                tp.heal_spots[out_cnt].x = tx;
+                tp.heal_spots[out_cnt].y = ty;
+                tp.heal_spots[out_cnt].radius = tr;
+                tp.heal_spots[out_cnt].strength = sp.strength;
                 out_cnt++;
             }
         }
-        hp.heal_spot_count = out_cnt;
-        if (out_cnt > 0) {
-            pc_portrait_apply_in_place(work, &hp);
-        }
+        tp.heal_spot_count = out_cnt;
     }
 
-    /* Matched-band frequency replacement onto exact sampled region of proxy_rendered */
-    if (proxy_rendered && proxy_rendered->pixels && proxy_rendered->width > 1 && proxy_rendered->height > 1) {
-        float px_per_proxy_x = (float)w / fmaxf(1.0f, (float)proxy_rendered->width * norm_w);
-        float px_per_proxy_y = (float)h / fmaxf(1.0f, (float)proxy_rendered->height * norm_h);
-        float px_per_proxy = fmaxf(px_per_proxy_x, px_per_proxy_y);
-        float detail_blend = pc_smoothstep(1.02f, 1.35f, px_per_proxy);
+    int has_portrait_face_tools =
+        ((tp.enabled_tools & PC_TOOL_PORTRAIT) != 0) &&
+        tp.portrait_face.valid &&
+        (tp.portrait_skin_smooth > 0.01f || tp.portrait_eye_enhance > 0.01f ||
+         tp.portrait_undereye > 0.01f || tp.portrait_face_light > 0.01f);
 
+    int ai_retouch_active = ((tp.enabled_tools & PC_TOOL_AI_RETOUCH) != 0) &&
+                            tp.rsfnet_style >= 1 && tp.rsfnet_style <= 8 && tp.rsfnet_amount > 0.01f;
+
+    int has_global_or_spatial =
+        ai_retouch_active ||
+        (((tp.enabled_tools & PC_TOOL_VIGNETTE) != 0) && (fabsf(tp.vignette_amount) > 0.01f || tp.vignette_inner_light > 0.01f)) ||
+        (((tp.enabled_tools & PC_TOOL_SUNRAYS) != 0) && tp.sun_amount > 0.01f) ||
+        (((tp.enabled_tools & PC_TOOL_RELIGHT) != 0) && (fabsf(tp.relight_near) > 0.01f || fabsf(tp.relight_far) > 0.01f || fabsf(tp.relight_warmth_near) > 0.01f || fabsf(tp.relight_warmth_far) > 0.01f)) ||
+        (((tp.enabled_tools & PC_TOOL_ATMOSPHERE) != 0) && tp.atmosphere_amount > 0.01f) ||
+        (((tp.enabled_tools & PC_TOOL_DODGE_BURN) != 0) && tp.dodge_burn_count > 0 && tp.dodge_burn_amount > 0.01f) ||
+        (((tp.enabled_tools & PC_TOOL_ENHANCE) != 0) && (tp.accent > 0.01f || tp.sky_enhancer > 0.01f)) ||
+        (((tp.enabled_tools & PC_TOOL_COLOR) != 0) && tp.remove_color_cast > 0.01f) ||
+        has_portrait_face_tools;
+
+    if (has_global_or_spatial && proxy_rendered != NULL) {
+        if (ai_retouch_active) {
+            pc_strip_ai_base_sliders(&tp);
+        }
+        tp.enabled_tools &= ~((uint32_t)PC_TOOL_AI_RETOUCH |
+                              (uint32_t)PC_TOOL_VIGNETTE |
+                              (uint32_t)PC_TOOL_SUNRAYS |
+                              (uint32_t)PC_TOOL_RELIGHT |
+                              (uint32_t)PC_TOOL_ATMOSPHERE |
+                              (uint32_t)PC_TOOL_DODGE_BURN |
+                              (uint32_t)PC_TOOL_ENHANCE);
+        tp.remove_color_cast = 0.0f;
+        tp.portrait_face.valid = 0;
+        tp.portrait_skin_smooth = 0.0f;
+        tp.portrait_eye_enhance = 0.0f;
+        tp.portrait_undereye = 0.0f;
+        tp.portrait_face_light = 0.0f;
+    }
+
+    pc_image_t *proc_roi = NULL;
+    pc_process_opts_t popts = {0, 0};
+    popts.ref_dim = (int)lroundf(fmaxf((float)roi_src->width / norm_w, (float)roi_src->height / norm_h));
+    pc_status_t st = pc_process_core(roi_src, tp_ptr, 0, popts, &proc_roi);
+    #undef tp
+    free(tp_ptr);
+    if (st != PC_OK || !proc_roi) return st != PC_OK ? st : PC_ERR_MEMORY;
+
+    /* Smooth multiplicative tone/color lock onto proxy_rendered ONLY when spatial/AI tools are active */
+    if (has_global_or_spatial && proxy_rendered && proxy_rendered->pixels &&
+        proxy_rendered->width > 1 && proxy_rendered->height > 1) {
+        int w = proc_roi->width;
+        int h = proc_roi->height;
+        size_t n = (size_t)w * (size_t)h;
         float *proxy_rgba = (float *)malloc(n * 4 * sizeof(float));
-        if (proxy_rgba) {
+        float *low_proxy = (float *)malloc(n * 3 * sizeof(float));
+        float *low_proc = (float *)malloc(n * 3 * sizeof(float));
+        if (proxy_rgba && low_proxy && low_proc) {
             pc_zoom_sample_ctx_t sctx = { proxy_rendered, proxy_rgba, w, h, norm_x, norm_y, norm_w, norm_h };
             pc_parallel_rows(h, pc_zoom_sample_proxy_rows, &sctx);
-
-            if (detail_blend <= 1e-4f) {
-                memcpy(work->pixels, proxy_rgba, n * 4 * sizeof(float));
-            } else {
-                float *low_proxy = (float *)malloc(n * 3 * sizeof(float));
-                float *low_hi = (float *)malloc(n * 3 * sizeof(float));
-                if (low_proxy && low_hi) {
-                    int blur_r = pc_clampi((int)lroundf(px_per_proxy * 1.05f), 1, 18);
-                    pc_blur_rgb_plane(proxy_rgba, low_proxy, w, h, blur_r, 2);
-                    pc_blur_rgb_plane(work->pixels, low_hi, w, h, blur_r, 2);
-
-                    float zoom_depth = pc_smoothstep(1.5f, 4.5f, px_per_proxy);
-                    float chroma_weight = pc_lerpf(0.25f, 0.60f, zoom_depth);
-                    float detail_strength = pc_lerpf(0.90f, 1.00f, zoom_depth);
-
-                    int is_bw = params && ((params->enabled_tools & PC_TOOL_BW) != 0) && (params->bw_enabled != 0);
-                    pc_zoom_merge_ctx_t mctx = {
-                        work->pixels, proxy_rgba, low_proxy, low_hi,
-                        w, is_bw, detail_blend, chroma_weight, detail_strength
-                    };
-                    pc_parallel_rows(h, pc_zoom_merge_rows, &mctx);
-                } else {
-                    memcpy(work->pixels, proxy_rgba, n * 4 * sizeof(float));
-                }
-                free(low_proxy);
-                free(low_hi);
-            }
-            free(proxy_rgba);
+            int min_side = w < h ? w : h;
+            int blur_r = pc_clampi(min_side / 48, 6, 16);
+            pc_blur_rgb_plane(proxy_rgba, low_proxy, w, h, blur_r, 2);
+            pc_blur_rgb_plane(proc_roi->pixels, low_proc, w, h, blur_r, 2);
+            pc_zoom_lock_ctx_t lctx = { proc_roi->pixels, low_proxy, low_proc, w };
+            pc_parallel_rows(h, pc_zoom_lock_rows, &lctx);
         }
+        free(proxy_rgba);
+        free(low_proxy);
+        free(low_proc);
     }
 
-    st = pc_image_to_rgba8_ex(work, show_clipping ? 1 : 0, show_focus_mask ? 1 : 0, 0.14f, out_rgba);
-    pc_image_free(work);
+    st = pc_image_to_rgba8_ex(proc_roi, show_clipping ? 1 : 0, show_focus_mask ? 1 : 0, 0.14f, out_rgba);
+    pc_image_free(proc_roi);
     return st;
 }

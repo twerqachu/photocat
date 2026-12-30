@@ -32,10 +32,22 @@ open build/PhotoCat.app
 
 You can also click **Load Demo Photos** on the empty Catalog screen to generate 3 sample images immediately.
 
+## Models and licences
+
+Model files are not in this repository. [MODELS.md](MODELS.md) lists each one with its source and licence.
+`./scripts/build_app.sh --open` builds the app without the files that forbid commercial use.
+
+## Catalog backups
+
+PhotoCat copies its catalog once a day and before every bulk clear or removal, and keeps the last 10 copies
+in `~/Library/Application Support/PhotoCat/backups` (File > Show Catalog Backups). To restore one, quit the app,
+delete `catalog.sqlite3-wal` and `catalog.sqlite3-shm`, and put the copy in place of `catalog.sqlite3`.
+
 ## Shortcuts
 
 - `⌘I` / `⇧⌘I`: Import Photos / Folder
 - `⌘E`: Export
+- `⌘F`: Search and filter
 - `⌘1` / `⌘2` / `⌘3`: Catalog / Presets / Edit
 - `\`: Toggle Before / After Split Curtain
 - `J`: Toggle Clipping Overlay

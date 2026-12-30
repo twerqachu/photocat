@@ -119,7 +119,7 @@ struct SyncSettingsSheetView: View {
                 } label: {
                     Text(state.isSyncingEdits ? "Syncing..." : "Sync \(targetCount) Photo\(targetCount == 1 ? "" : "s")")
                         .font(.system(size: 12, weight: .semibold))
-                        .foregroundColor(targetCount == 0 ? PCTheme.textMuted : .black)
+                        .foregroundColor(targetCount == 0 ? PCTheme.textMuted : PCTheme.accentForeground)
                         .padding(.horizontal, 16)
                         .padding(.vertical, 5.5)
                         .background(targetCount == 0 || (!state.syncMask.anySelected && !state.syncMatchExposure) ? PCTheme.elevatedBg : PCTheme.accentWarm)

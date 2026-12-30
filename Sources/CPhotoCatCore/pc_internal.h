@@ -56,6 +56,11 @@ extern float pc_lut_s2l[PC_COLOR_LUT_SIZE + 1];
 extern float pc_lut_l2s[PC_COLOR_LUT_SIZE + 1];
 void pc_init_fast_luts(void);
 
+/* Internal feature passes (pc_masks.c / pc_lens.c) */
+void pc_apply_masks_in_place(pc_image_t *img, const pc_edit_params_t *p);
+void pc_apply_lens_blur_in_place(pc_image_t *img, const pc_edit_params_t *p);
+void pc_apply_gen_erase_in_place(pc_image_t *img, const pc_edit_params_t *p);
+
 static inline float pc_srgb_to_linear_fast(float c) {
     if (c <= 0.0f) return 0.0f;
     if (c >= 1.0f) return 1.0f;
@@ -371,6 +376,76 @@ void pc_guided_filter_scalar(const float *guide, const float *src, float *dst, i
 void pc_erode_scalar_plane(const float *src, float *dst, int w, int h, int radius);
 
 /* ============================================================================
+ * Metal GPU Compute Hooks (each returns 1 on success, 0 to fall back to CPU)
+ * ============================================================================ */
+
+enum {
+    PC_GPU_S2_SUPERCONTRAST = (1u << 0),
+    PC_GPU_S2_ENHANCE       = (1u << 1),
+    PC_GPU_S2_STRUCTURE     = (1u << 2),
+    PC_GPU_S2_DETAILS       = (1u << 3),
+    PC_GPU_S2_LANDSCAPE     = (1u << 4),
+    PC_GPU_S2_COLOR         = (1u << 5),
+    PC_GPU_S2_COLOR_HARMONY = (1u << 6),
+    PC_GPU_S2_BW            = (1u << 7),
+    PC_GPU_S2_RELIGHT       = (1u << 8),
+    PC_GPU_S2_ATMO          = (1u << 9),
+    PC_GPU_S2_SUNRAYS       = (1u << 10),
+    PC_GPU_S2_DRAMATIC      = (1u << 11),
+    PC_GPU_S2_GLOW          = (1u << 12),
+    PC_GPU_S2_HIGHKEY       = (1u << 13),
+    PC_GPU_S2_MATTE         = (1u << 14),
+    PC_GPU_S2_MOOD          = (1u << 15),
+    PC_GPU_S2_TONING        = (1u << 16),
+    PC_GPU_S2_DODGE_BURN    = (1u << 17),
+    PC_GPU_S2_GRAIN         = (1u << 18),
+    PC_GPU_S2_VIGNETTE      = (1u << 19),
+    PC_GPU_S2_SKIP_SAT_VIB  = (1u << 20),
+};
+
+int pc_gpu_guided_filter_scalar(const float *guide, const float *src, float *dst,
+                                int w, int h, int radius, float eps);
+int pc_gpu_blur_rgb_plane(const float *src_rgba, float *dst_rgb,
+                          int w, int h, int radius, int passes);
+int pc_gpu_resize(const pc_image_t *src, pc_image_t *dst);
+int pc_gpu_to_rgba8(const pc_image_t *src, int highlight_clip,
+                    int focus_mask, float focus_threshold, uint8_t *dst_rgba8);
+int pc_gpu_stage1_develop(const pc_image_t *base, pc_image_t *dst,
+                          const pc_edit_params_t *p,
+                          const float *lin_buf_opt,
+                          const float *tone_logY_opt,
+                          const float *tone_base_opt,
+                          const float wb_m[9],
+                          float pivot_lin,
+                          int use_develop,
+                          int has_curve_rgb, int has_curve_r, int has_curve_g, int has_curve_b,
+                          const float lut_rgb[1024], const float lut_r[1024],
+                          const float lut_g[1024], const float lut_b[1024]);
+int pc_gpu_stage2_filters(const pc_image_t *dev, pc_image_t *dst,
+                          const pc_edit_params_t *p,
+                          const pc_lut3d_t *lut,
+                          const float *g_small, const float *g_med, const float *g_large,
+                          const float *blur_glow_lin, const float *dehaze_t,
+                          const float *depth_map, const float *sun_buf,
+                          int sun_w, int sun_h,
+                          float accent_p02, float accent_p50, float accent_p98,
+                          const float cast_m[9],
+                          float air_r, float air_g, float air_b,
+                          float tone_hi_a, float tone_hi_b,
+                          float tone_sh_a, float tone_sh_b,
+                          float matte_tint_a, float matte_tint_b,
+                          uint32_t stage2_flags);
+int pc_gpu_apply_rsfnet(const pc_image_t *src, pc_image_t *dst,
+                        const float *pix_masks, int k_ch, int hm, int wm,
+                        int ww, int hh, int pad_left, int pad_top,
+                        int eff_w, int eff_h, const float shift[3],
+                        float mean_val, float amount);
+int pc_gpu_apply_lut_retouch(const pc_image_t *src, pc_image_t *dst,
+                             int is_adaint, int d1, int d3,
+                             const float *aux, const float *lut3d,
+                             float amount);
+
+/* ============================================================================
  * Internal I/O helpers shared between pc_io_raw.c and pc_io_formats.c
  * ============================================================================ */
 
@@ -397,7 +472,22 @@ pc_status_t pc_raw_extract_jpeg_thumb_bytes(const char *path,
                                             unsigned char **out_bytes,
                                             size_t *out_len,
                                             int *out_libraw_flip);
+typedef struct pc_raw_zoom_meta {
+    char path[1024];
+    int cleft, ctop, cwidth, cheight;
+    int flip;
+    int display_w, display_h;
+    float total_scale;
+} pc_raw_zoom_meta_t;
+
 pc_status_t pc_raw_load_image(const char *path, int max_dim, int half_size, pc_image_t **out_img);
+pc_status_t pc_raw_load_image_ex(const char *path, int max_dim, int half_size,
+                                 pc_image_t **out_img, pc_raw_zoom_meta_t *out_meta);
+pc_status_t pc_raw_load_roi_fullres(const pc_raw_zoom_meta_t *meta,
+                                    float norm_x, float norm_y,
+                                    float norm_w, float norm_h,
+                                    int out_max_dim,
+                                    pc_image_t **out_img);
 
 /* Internal LUT definition */
 struct pc_lut3d {
@@ -410,6 +500,11 @@ struct pc_lut3d {
 /* Internal AI retouch helper (returns fitted Develop/Color sliders alongside output) */
 pc_status_t pc_ai_apply_retouch_with_fit(const pc_image_t *src, int style, float amount_01,
                                          pc_image_t **out_dst, pc_edit_params_t *out_fitted);
+
+/* Same without the fit. drag_base (may be NULL) is the unedited source: when given, masks predicted for
+ * an earlier frame of the same photo may be reused, which keeps slider drags real-time. */
+pc_status_t pc_ai_apply_retouch_ex(const pc_image_t *src, int style, float amount_01,
+                                   const pc_image_t *drag_base, pc_image_t **out_dst);
 
 /* Internal JSON string helpers */
 pc_status_t pc_preset_json_serialize(const pc_preset_record_t *preset, char **out_json);

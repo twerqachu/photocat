@@ -1,27 +1,230 @@
 import AppKit
+import Observation
+import QuartzCore
 import SwiftUI
 
+/// Native macOS Force Touch trackpad haptic feedback helper.
+@MainActor
+enum PCHaptics {
+    private static var lastDetentTime: CFTimeInterval = 0
+
+    static func alignment() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    static func tap() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    static func level() {
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+    }
+
+    /// Rate-limited alignment tick for continuous drags crossing a snap detent.
+    static func detent() {
+        let now = CACurrentMediaTime()
+        guard now - lastDetentTime >= 0.08 else { return }
+        lastDetentTime = now
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+}
+
+struct PCThemePalette: Equatable {
+    let canvasRGB: (Double, Double, Double)
+    let stageRGB: (Double, Double, Double)
+    let panelRGB: (Double, Double, Double)
+    let cardRGB: (Double, Double, Double)
+    let elevatedRGB: (Double, Double, Double)
+    let glassRGB: (Double, Double, Double)
+    let glassOpacity: Double
+    let accentWarmRGB: (Double, Double, Double)
+    let accentForegroundIsWhite: Bool
+    let accentBlueRGB: (Double, Double, Double)
+    let pickGreenRGB: (Double, Double, Double)
+    let rejectRedRGB: (Double, Double, Double)
+
+    var canvasBg: Color { Color(red: canvasRGB.0, green: canvasRGB.1, blue: canvasRGB.2) }
+    var stageBg: Color { Color(red: stageRGB.0, green: stageRGB.1, blue: stageRGB.2) }
+    var panelBg: Color { Color(red: panelRGB.0, green: panelRGB.1, blue: panelRGB.2) }
+    var cardBg: Color { Color(red: cardRGB.0, green: cardRGB.1, blue: cardRGB.2) }
+    var elevatedBg: Color { Color(red: elevatedRGB.0, green: elevatedRGB.1, blue: elevatedRGB.2) }
+    var glassTint: Color { Color(red: glassRGB.0, green: glassRGB.1, blue: glassRGB.2).opacity(glassOpacity) }
+    var accentWarm: Color { Color(red: accentWarmRGB.0, green: accentWarmRGB.1, blue: accentWarmRGB.2) }
+    var accentWarmSoft: Color { accentWarm.opacity(0.16) }
+    var accentForeground: Color { accentForegroundIsWhite ? .white : .black }
+    var accentBlue: Color { Color(red: accentBlueRGB.0, green: accentBlueRGB.1, blue: accentBlueRGB.2) }
+    var pickGreen: Color { Color(red: pickGreenRGB.0, green: pickGreenRGB.1, blue: pickGreenRGB.2) }
+    var rejectRed: Color { Color(red: rejectRedRGB.0, green: rejectRedRGB.1, blue: rejectRedRGB.2) }
+
+    var canvasNSColor: NSColor {
+        NSColor(srgbRed: canvasRGB.0, green: canvasRGB.1, blue: canvasRGB.2, alpha: 1.0)
+    }
+
+    static func == (lhs: PCThemePalette, rhs: PCThemePalette) -> Bool {
+        lhs.canvasRGB == rhs.canvasRGB
+            && lhs.stageRGB == rhs.stageRGB
+            && lhs.panelRGB == rhs.panelRGB
+            && lhs.cardRGB == rhs.cardRGB
+            && lhs.elevatedRGB == rhs.elevatedRGB
+            && lhs.glassRGB == rhs.glassRGB
+            && lhs.glassOpacity == rhs.glassOpacity
+            && lhs.accentWarmRGB == rhs.accentWarmRGB
+            && lhs.accentForegroundIsWhite == rhs.accentForegroundIsWhite
+            && lhs.accentBlueRGB == rhs.accentBlueRGB
+            && lhs.pickGreenRGB == rhs.pickGreenRGB
+            && lhs.rejectRedRGB == rhs.rejectRedRGB
+    }
+}
+
+enum PCColorScheme: String, CaseIterable, Identifiable, Sendable {
+    case obsidianBrass
+    case appleProGraphite
+    case studioSafelight
+    case classicDarkroom
+
+    var id: String { rawValue }
+
+    var displayName: String {
+        switch self {
+        case .obsidianBrass: return "Obsidian Brass"
+        case .appleProGraphite: return "Apple Pro Graphite"
+        case .studioSafelight: return "Studio Safelight"
+        case .classicDarkroom: return "Darkroom Classic"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .obsidianBrass: return "Leica · Neutral Charcoal & Brass"
+        case .appleProGraphite: return "Final Cut · Native macOS Graphite"
+        case .studioSafelight: return "Capture One · Neutral Gray & Safelight"
+        case .classicDarkroom: return "Original Cool Slate & Amber"
+        }
+    }
+
+    var palette: PCThemePalette {
+        switch self {
+        case .obsidianBrass:
+            return PCThemePalette(
+                canvasRGB: (0.059, 0.059, 0.059),       // #0F0F0F
+                stageRGB: (0.086, 0.086, 0.086),        // #161616
+                panelRGB: (0.110, 0.110, 0.114),        // #1C1C1D
+                cardRGB: (0.141, 0.141, 0.149),         // #242426
+                elevatedRGB: (0.180, 0.180, 0.188),     // #2E2E30
+                glassRGB: (0.098, 0.098, 0.102),
+                glassOpacity: 0.76,
+                accentWarmRGB: (0.831, 0.639, 0.349),   // #D4A359
+                accentForegroundIsWhite: false,
+                accentBlueRGB: (0.369, 0.620, 1.000),   // #5E9EFF
+                pickGreenRGB: (0.204, 0.780, 0.349),    // #34C759
+                rejectRedRGB: (1.000, 0.271, 0.227)     // #FF453A
+            )
+        case .appleProGraphite:
+            return PCThemePalette(
+                canvasRGB: (0.078, 0.078, 0.078),       // #141414
+                stageRGB: (0.118, 0.118, 0.118),        // #1E1E1E
+                panelRGB: (0.137, 0.137, 0.145),        // #232325
+                cardRGB: (0.173, 0.173, 0.180),         // #2C2C2E
+                elevatedRGB: (0.227, 0.227, 0.235),     // #3A3A3C
+                glassRGB: (0.137, 0.137, 0.145),
+                glassOpacity: 0.78,
+                accentWarmRGB: (0.039, 0.518, 1.000),   // #0A84FF
+                accentForegroundIsWhite: true,
+                accentBlueRGB: (0.204, 0.471, 0.965),   // #3478F6
+                pickGreenRGB: (0.188, 0.820, 0.345),    // #30D158
+                rejectRedRGB: (1.000, 0.271, 0.227)     // #FF453A
+            )
+        case .studioSafelight:
+            return PCThemePalette(
+                canvasRGB: (0.102, 0.102, 0.102),       // #1A1A1A
+                stageRGB: (0.149, 0.149, 0.149),        // #262626
+                panelRGB: (0.118, 0.118, 0.118),        // #1E1E1E
+                cardRGB: (0.165, 0.165, 0.165),         // #2A2A2A
+                elevatedRGB: (0.212, 0.212, 0.212),     // #363636
+                glassRGB: (0.118, 0.118, 0.118),
+                glassOpacity: 0.78,
+                accentWarmRGB: (0.851, 0.365, 0.282),   // #D95D48
+                accentForegroundIsWhite: true,
+                accentBlueRGB: (0.302, 0.651, 1.000),   // #4DA6FF
+                pickGreenRGB: (0.196, 0.843, 0.294),    // #32D74B
+                rejectRedRGB: (1.000, 0.271, 0.227)     // #FF453A
+            )
+        case .classicDarkroom:
+            return PCThemePalette(
+                canvasRGB: (0.063, 0.063, 0.071),       // #101012
+                stageRGB: (0.080, 0.080, 0.092),        // #141417
+                panelRGB: (0.098, 0.098, 0.110),        // #19191C
+                cardRGB: (0.133, 0.133, 0.153),         // #222227
+                elevatedRGB: (0.173, 0.173, 0.200),     // #2C2C33
+                glassRGB: (0.090, 0.090, 0.110),
+                glassOpacity: 0.72,
+                accentWarmRGB: (0.910, 0.659, 0.286),   // #E8A849
+                accentForegroundIsWhite: false,
+                accentBlueRGB: (0.298, 0.651, 1.000),   // #4CA6FF
+                pickGreenRGB: (0.30, 0.80, 0.45),
+                rejectRedRGB: (0.92, 0.32, 0.32)
+            )
+        }
+    }
+}
+
+@Observable
+final class PCThemeStore {
+    static let userDefaultsKey = "photocat.colorScheme"
+    static let shared = PCThemeStore()
+
+    var scheme: PCColorScheme
+    var palette: PCThemePalette
+
+    init() {
+        let initial: PCColorScheme
+        if let raw = UserDefaults.standard.string(forKey: Self.userDefaultsKey),
+           let parsed = PCColorScheme(rawValue: raw) {
+            initial = parsed
+        } else {
+            initial = .obsidianBrass
+        }
+        self.scheme = initial
+        self.palette = initial.palette
+    }
+
+    func select(_ newScheme: PCColorScheme, persist: Bool = true) {
+        scheme = newScheme
+        palette = newScheme.palette
+        if persist {
+            UserDefaults.standard.set(newScheme.rawValue, forKey: Self.userDefaultsKey)
+        }
+        let bg = newScheme.palette.canvasNSColor
+        if NSApp != nil {
+            DispatchQueue.main.async {
+                NSApp?.windows.forEach { $0.backgroundColor = bg }
+            }
+        }
+    }
+}
+
 enum PCTheme {
-    // Darkroom neutral surfaces (color-neutral so photos judge accurately)
-    static let canvasBg = Color(red: 0.063, green: 0.063, blue: 0.071)      // #101012
-    static let stageBg = Color(red: 0.080, green: 0.080, blue: 0.092)       // #141417 photo mat
-    static let panelBg = Color(red: 0.098, green: 0.098, blue: 0.110)       // #19191C
-    static let cardBg = Color(red: 0.133, green: 0.133, blue: 0.153)        // #222227
-    static let elevatedBg = Color(red: 0.173, green: 0.173, blue: 0.200)    // #2C2C33
-    static let glassTint = Color(red: 0.090, green: 0.090, blue: 0.110).opacity(0.72)
+    // Live-switchable darkroom surfaces (color-neutral so photos judge accurately)
+    static var canvasBg: Color { PCThemeStore.shared.palette.canvasBg }
+    static var stageBg: Color { PCThemeStore.shared.palette.stageBg }
+    static var panelBg: Color { PCThemeStore.shared.palette.panelBg }
+    static var cardBg: Color { PCThemeStore.shared.palette.cardBg }
+    static var elevatedBg: Color { PCThemeStore.shared.palette.elevatedBg }
+    static var glassTint: Color { PCThemeStore.shared.palette.glassTint }
     static let hoverBg = Color.white.opacity(0.07)
     static let borderSubtle = Color.white.opacity(0.08)
     static let borderStrong = Color.white.opacity(0.16)
     static let textPrimary = Color.white.opacity(0.93)
     static let textSecondary = Color.white.opacity(0.62)
-    static let textMuted = Color.white.opacity(0.40)
+    static let textMuted = Color.white.opacity(0.52)  // 4.5:1 or better on every panel colour above
 
-    // Accents
-    static let accentWarm = Color(red: 0.910, green: 0.659, blue: 0.286)    // #E8A849
-    static let accentWarmSoft = Color(red: 0.910, green: 0.659, blue: 0.286).opacity(0.16)
-    static let accentBlue = Color(red: 0.298, green: 0.651, blue: 1.000)    // #4CA6FF
-    static let pickGreen = Color(red: 0.30, green: 0.80, blue: 0.45)
-    static let rejectRed = Color(red: 0.92, green: 0.32, blue: 0.32)
+    // Live-switchable accents
+    static var accentWarm: Color { PCThemeStore.shared.palette.accentWarm }
+    static var accentWarmSoft: Color { PCThemeStore.shared.palette.accentWarmSoft }
+    static var accentForeground: Color { PCThemeStore.shared.palette.accentForeground }
+    static var accentBlue: Color { PCThemeStore.shared.palette.accentBlue }
+    static var pickGreen: Color { PCThemeStore.shared.palette.pickGreen }
+    static var rejectRed: Color { PCThemeStore.shared.palette.rejectRed }
 
     // Perceptual studio slider gradients
     static let tempGradient = LinearGradient(
@@ -96,6 +299,113 @@ struct PCHairline: View {
     }
 }
 
+/// Zero-shift native macOS split resize handle with balanced cursor push/pop and double-click reset.
+struct PanelResizeHandle: View {
+    let axis: Axis
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let defaultValue: Double
+    /// +1 when dragging right/down grows the panel; -1 when dragging left/up grows it.
+    let direction: Double
+    var onCommit: (() -> Void)? = nil
+
+    @State private var isHovering = false
+    @State private var isDragging = false
+    @State private var isCursorPushed = false
+    @State private var dragStartValue: Double?
+    @State private var hitLimit = false
+
+    private var isActive: Bool { isHovering || isDragging }
+
+    private func syncCursor(forceOff: Bool = false) {
+        let shouldPush = !forceOff && (isHovering || isDragging)
+        if shouldPush && !isCursorPushed {
+            (axis == .horizontal ? NSCursor.resizeLeftRight : NSCursor.resizeUpDown).push()
+            isCursorPushed = true
+        } else if !shouldPush && isCursorPushed {
+            NSCursor.pop()
+            isCursorPushed = false
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(PCTheme.borderSubtle)
+                .frame(
+                    width: axis == .horizontal ? 1 : nil,
+                    height: axis == .vertical ? 1 : nil
+                )
+        }
+        .overlay {
+            ZStack {
+                Color.clear
+                if isActive {
+                    Rectangle()
+                        .fill(PCTheme.accentWarm.opacity(isDragging ? 0.9 : 0.55))
+                        .frame(
+                            width: axis == .horizontal ? 2 : nil,
+                            height: axis == .vertical ? 2 : nil
+                        )
+                    Capsule()
+                        .fill(PCTheme.accentWarm)
+                        .frame(
+                            width: axis == .horizontal ? 3 : 36,
+                            height: axis == .vertical ? 3 : 28
+                        )
+                }
+            }
+            .frame(
+                width: axis == .horizontal ? 9 : nil,
+                height: axis == .vertical ? 9 : nil
+            )
+            .contentShape(Rectangle())
+            .onHover { hovering in
+                isHovering = hovering
+                syncCursor()
+            }
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .onChanged { g in
+                        let base = dragStartValue ?? value
+                        dragStartValue = base
+                        isDragging = true
+                        let delta = (axis == .horizontal ? Double(g.translation.width) : Double(g.translation.height)) * direction
+                        let raw = base + delta
+                        let clamped = min(max(raw, range.lowerBound), range.upperBound)
+                        value = clamped
+                        let atBound = (raw <= range.lowerBound || raw >= range.upperBound)
+                        if atBound && !hitLimit {
+                            PCHaptics.alignment()
+                            hitLimit = true
+                        } else if !atBound {
+                            hitLimit = false
+                        }
+                        syncCursor()
+                    }
+                    .onEnded { _ in
+                        dragStartValue = nil
+                        isDragging = false
+                        hitLimit = false
+                        syncCursor()
+                        onCommit?()
+                    }
+            )
+            .onTapGesture(count: 2) {
+                PCHaptics.alignment()
+                withAnimation(.easeOut(duration: 0.16)) {
+                    value = min(max(defaultValue, range.lowerBound), range.upperBound)
+                }
+                onCommit?()
+            }
+        }
+        .onDisappear {
+            syncCursor(forceOff: true)
+        }
+        .help("Drag to resize · Double-click to reset")
+    }
+}
+
 /// Ref-counted pointing-hand hover cursor manager (prevents stack imbalance & flicker across adjacent buttons).
 @MainActor
 enum PointingHandCursorManager {
@@ -164,7 +474,10 @@ struct PCIconButton: View {
     @State private var isHovering = false
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            PCHaptics.tap()
+            action()
+        } label: {
             Image(systemName: icon)
                 .font(.system(size: 12, weight: isActive ? .semibold : .regular))
                 .foregroundColor(
@@ -183,6 +496,8 @@ struct PCIconButton: View {
         .pointingHand(!isDisabled)
         .onHover { isHovering = $0 }
         .help(helpText)
+        .accessibilityLabel(helpText.isEmpty ? icon : (helpText.components(separatedBy: " (").first ?? helpText))
+        .accessibilityAddTraits(isActive ? .isSelected : [])
     }
 }
 
@@ -246,6 +561,7 @@ struct StudioSlider: View {
             }
             .contentShape(Rectangle())
             .onTapGesture(count: 2) {
+                PCHaptics.alignment()
                 withAnimation(.easeOut(duration: 0.12)) {
                     value = defaultValue
                 }
@@ -333,8 +649,13 @@ struct StudioSlider: View {
                                 dragStartValue = v
                                 dragStartX = g.location.x
                             }
+                            let prev = value
                             if isBipolar && abs(v) < span * 0.014 {
                                 v = 0
+                            }
+                            if (isBipolar && v == 0 && prev != 0) ||
+                                ((prev - defaultValue) * (v - defaultValue) < 0) {
+                                PCHaptics.detent()
                             }
                             value = v
                         }
@@ -353,6 +674,7 @@ struct StudioSlider: View {
         .help("Double-click to reset · Hold ⌥ for fine control")
         .contextMenu {
             Button("Reset \(label)") {
+                PCHaptics.alignment()
                 value = defaultValue
                 onCommit?()
             }
@@ -396,7 +718,10 @@ struct ToolCard<Content: View>: View {
 
                     if isModified || !isEnabled || isHoveringHeader {
                         if isModified {
-                            Button(action: onReset) {
+                            Button {
+                                PCHaptics.alignment()
+                                onReset()
+                            } label: {
                                 Image(systemName: "arrow.counterclockwise")
                                     .font(.system(size: 10, weight: .semibold))
                                     .foregroundColor(isHoveringHeader ? PCTheme.accentWarm : PCTheme.textSecondary)
@@ -404,11 +729,15 @@ struct ToolCard<Content: View>: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .pointingHand()
                             .help("Reset \(title)")
                         }
 
                         if isModified || !isEnabled {
-                            Button(action: onToggleEnabled) {
+                            Button {
+                                PCHaptics.alignment()
+                                onToggleEnabled()
+                            } label: {
                                 Image(systemName: isEnabled ? "eye.fill" : "eye.slash")
                                     .font(.system(size: 11))
                                     .foregroundColor(isEnabled ? PCTheme.textSecondary : PCTheme.accentWarm)
@@ -416,6 +745,7 @@ struct ToolCard<Content: View>: View {
                                     .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .pointingHand()
                             .help(isEnabled ? "Disable \(title)" : "Enable \(title)")
                         }
                     }
@@ -425,13 +755,17 @@ struct ToolCard<Content: View>: View {
                         .foregroundColor(isHoveringHeader ? PCTheme.textSecondary : PCTheme.textMuted)
                         .frame(width: 12)
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(minHeight: 22)
                 .padding(.leading, 9)
                 .padding(.trailing, 10)
                 .padding(.vertical, 8.5)
                 .background(isHoveringHeader ? PCTheme.hoverBg : Color.clear)
                 .contentShape(Rectangle())
+                .pointingHand()
                 .onHover { isHoveringHeader = $0 }
                 .onTapGesture {
+                    PCHaptics.tap()
                     withAnimation(.easeInOut(duration: 0.16)) {
                         isExpanded.toggle()
                     }

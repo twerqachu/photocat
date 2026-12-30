@@ -164,7 +164,10 @@ enum PortraitAdvisor {
         }
 
         if analysis.eye_dimness > 0.22 {
-            let eyeAnchor = geom.lex >= geom.rex ? (geom.lex, geom.ley) : (geom.rex, geom.rey)
+            let useLeftEye = geom.lex >= geom.rex
+            let eyeAnchor = useLeftEye
+                ? (min(0.98, geom.lex + geom.lerx * 1.15), geom.ley)
+                : (min(0.98, geom.rex + geom.rerx * 1.15), geom.rey)
             suggestions.append(PortraitSuggestion(
                 kind: .eyes,
                 title: "Brighten eyes",
@@ -236,11 +239,34 @@ struct PortraitHUDTogglePill: View {
     var activeFaceIndex: Int = 0
     var onZoomToFace: (() -> Void)? = nil
 
+    private var revertCapsuleButton: some View {
+        Button {
+            state.resetPortraitSuggestions()
+        } label: {
+            HStack(spacing: 3.5) {
+                Image(systemName: "arrow.counterclockwise")
+                    .font(.system(size: 9.5, weight: .semibold))
+                Text("Revert")
+                    .font(.system(size: 10, weight: .semibold))
+            }
+            .foregroundColor(PCTheme.rejectRed)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2.5)
+            .background(PCTheme.rejectRed.opacity(0.16))
+            .clipShape(Capsule())
+            .overlay(Capsule().strokeBorder(PCTheme.rejectRed.opacity(0.38), lineWidth: 1))
+        }
+        .buttonStyle(.plain)
+        .pointingHand()
+        .help("Revert Portrait Retouch")
+    }
+
     var body: some View {
         if let report = state.portraitReport {
             let hasSuggestions = !report.suggestions.isEmpty
             let appliedCount = report.suggestions.filter { state.isPortraitSuggestionApplied($0) }.count
             let allApplied = hasSuggestions && appliedCount == report.suggestions.count
+            let hasAnyApplied = appliedCount > 0 || state.editParams.isToolModified(UInt32(PC_TOOL_PORTRAIT))
             let faceCount = max(1, report.faces.count)
             let clampedIdx = activeFaceIndex % faceCount
 
@@ -253,7 +279,7 @@ struct PortraitHUDTogglePill: View {
                             Text(faceCount > 1 ? "Face \(clampedIdx + 1)/\(faceCount)" : "Face")
                                 .font(.system(size: 10.5, weight: .semibold))
                         }
-                        .foregroundColor(isZoomedOnFace ? .black : PCTheme.accentWarm)
+                        .foregroundColor(isZoomedOnFace ? PCTheme.accentForeground : PCTheme.accentWarm)
                         .padding(.horizontal, 7)
                         .padding(.vertical, 2.5)
                         .background(isZoomedOnFace ? PCTheme.accentWarm : PCTheme.accentWarmSoft)
@@ -285,7 +311,7 @@ struct PortraitHUDTogglePill: View {
                         } label: {
                             Text("Apply All")
                                 .font(.system(size: 10, weight: .bold))
-                                .foregroundColor(.black)
+                                .foregroundColor(PCTheme.accentForeground)
                                 .padding(.horizontal, 7)
                                 .padding(.vertical, 2.5)
                                 .background(PCTheme.accentWarm)
@@ -293,10 +319,28 @@ struct PortraitHUDTogglePill: View {
                         }
                         .buttonStyle(.plain)
                         .pointingHand()
+
+                        if hasAnyApplied {
+                            Button {
+                                state.resetPortraitSuggestions()
+                            } label: {
+                                Image(systemName: "arrow.counterclockwise")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundColor(PCTheme.rejectRed)
+                                    .frame(width: 20, height: 20)
+                                    .background(Circle().fill(PCTheme.rejectRed.opacity(0.16)))
+                                    .overlay(Circle().strokeBorder(PCTheme.rejectRed.opacity(0.38), lineWidth: 1))
+                            }
+                            .buttonStyle(.plain)
+                            .pointingHand()
+                            .help("Revert Portrait Retouch")
+                        }
                     } else {
                         Text("Applied")
                             .font(.system(size: 10, weight: .semibold))
                             .foregroundColor(PCTheme.pickGreen)
+
+                        revertCapsuleButton
                     }
 
                     Button {
@@ -313,58 +357,102 @@ struct PortraitHUDTogglePill: View {
                     .buttonStyle(.plain)
                     .pointingHand()
                     .help(state.showPortraitAnnotations ? "Hide Portrait Annotations" : "Show Portrait Annotations")
+                } else if hasAnyApplied {
+                    if onZoomToFace != nil {
+                        PCHairline(vertical: true).frame(height: 12)
+                    }
+                    revertCapsuleButton
                 }
             }
+            .frame(height: 20)
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(Capsule().fill(.ultraThinMaterial))
             .background(Capsule().fill(Color.black.opacity(0.55)))
-            .overlay(Capsule().stroke(PCTheme.accentWarm.opacity(0.35), lineWidth: 1))
+            .overlay(Capsule().strokeBorder(PCTheme.accentWarm.opacity(0.35), lineWidth: 1))
             .shadow(color: .black.opacity(0.42), radius: 8, y: 2)
         }
     }
 }
 
-// MARK: - Canvas Callout Annotations Overlay
+// MARK: - Screen-Space Canvas Callout Annotations Overlay
 
 struct PortraitAnnotationsOverlay: View {
     @EnvironmentObject var state: AppState
-    let frameSize: CGSize
+    let canvasSize: CGSize
+    let fitSize: CGSize
+    let scale: CGFloat
+    let offset: CGSize
+
+    static func imageToScreen(
+        nx: CGFloat,
+        ny: CGFloat,
+        canvasSize: CGSize,
+        fitSize: CGSize,
+        scale: CGFloat,
+        offset: CGSize
+    ) -> CGPoint {
+        let scaledW = fitSize.width * scale
+        let scaledH = fitSize.height * scale
+        let imgLeft = (canvasSize.width - scaledW) * 0.5 + offset.width
+        let imgTop = (canvasSize.height - scaledH) * 0.5 + offset.height
+        return CGPoint(x: imgLeft + nx * scaledW, y: imgTop + ny * scaledH)
+    }
+
+    static func pillWidth(for title: String) -> CGFloat {
+        let font = NSFont.systemFont(ofSize: 10.5, weight: .semibold)
+        let textWidth = (title as NSString).size(withAttributes: [.font: font]).width
+        return min(190, max(88, ceil(textWidth + 44)))
+    }
 
     private struct LaidOutPill: Identifiable {
         let suggestion: PortraitSuggestion
         let anchorPoint: CGPoint
         let pillCenter: CGPoint
         let edgePoint: CGPoint
+        let pillWidth: CGFloat
+        let onLeft: Bool
         var id: String { suggestion.id }
     }
 
     private func layoutPills(for report: PortraitReport) -> [LaidOutPill] {
         let f = report.face
-        let w = frameSize.width
-        let h = frameSize.height
-        guard w > 80, h > 80 else { return [] }
+        let cw = canvasSize.width
+        let ch = canvasSize.height
+        guard cw > 80, ch > 80, fitSize.width > 1, fitSize.height > 1 else { return [] }
 
-        let faceLeft = CGFloat(f.fx) * w
-        let faceRight = CGFloat(f.fx + f.fw) * w
+        let faceTL = Self.imageToScreen(
+            nx: CGFloat(f.fx), ny: CGFloat(f.fy),
+            canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset
+        )
+        let faceBR = Self.imageToScreen(
+            nx: CGFloat(f.fx + f.fw), ny: CGFloat(f.fy + f.fh),
+            canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset
+        )
+        let faceLeft = faceTL.x
+        let faceRight = faceBR.x
         let faceMidX = (faceLeft + faceRight) * 0.5
 
-        let pillW: CGFloat = 148
-        let pillHalfW: CGFloat = pillW * 0.5
-        let minSpacingY: CGFloat = 34
-        let topBound: CGFloat = 46
-        let botBound: CGFloat = max(topBound + 20, h - 54)
+        let minSpacingY: CGFloat = 32
+        let topBound: CGFloat = 56
+        let botBound: CGFloat = max(topBound + 24, ch - 68)
 
         var leftItems: [(PortraitSuggestion, CGPoint)] = []
         var rightItems: [(PortraitSuggestion, CGPoint)] = []
 
         for s in report.suggestions {
-            let ax = s.anchorX * w
-            let ay = s.anchorY * h
-            if ax <= faceMidX {
-                leftItems.append((s, CGPoint(x: ax, y: ay)))
+            let pt = Self.imageToScreen(
+                nx: s.anchorX, ny: s.anchorY,
+                canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset
+            )
+            // Skip anchors scrolled outside the visible canvas
+            if pt.x < -12 || pt.x > cw + 12 || pt.y < -12 || pt.y > ch + 12 {
+                continue
+            }
+            if pt.x <= faceMidX {
+                leftItems.append((s, pt))
             } else {
-                rightItems.append((s, CGPoint(x: ax, y: ay)))
+                rightItems.append((s, pt))
             }
         }
 
@@ -392,23 +480,28 @@ struct PortraitAnnotationsOverlay: View {
                 ys = ys.map { max(topBound, $0 - shift) }
             }
 
-            let targetX: CGFloat
-            if onLeft {
-                let ideal = faceLeft - 18 - pillHalfW
-                targetX = max(pillHalfW + 8, min(ideal, w - pillHalfW - 8))
-            } else {
-                let ideal = faceRight + 18 + pillHalfW
-                targetX = min(w - pillHalfW - 8, max(ideal, pillHalfW + 8))
-            }
-
             return sorted.enumerated().map { idx, pair in
+                let pw = Self.pillWidth(for: pair.0.title)
+                let halfW = pw * 0.5
+                let minX = halfW + 14
+                let maxX = max(minX, cw - halfW - 14)
+                let targetX: CGFloat
+                if onLeft {
+                    let ideal = faceLeft - 20 - halfW
+                    targetX = max(minX, min(ideal, maxX))
+                } else {
+                    let ideal = faceRight + 20 + halfW
+                    targetX = min(maxX, max(ideal, minX))
+                }
                 let center = CGPoint(x: targetX, y: ys[idx])
-                let edgeX = onLeft ? (center.x + pillHalfW - 2) : (center.x - pillHalfW + 2)
+                let edgeX = onLeft ? (center.x + halfW) : (center.x - halfW)
                 return LaidOutPill(
                     suggestion: pair.0,
                     anchorPoint: pair.1,
                     pillCenter: center,
-                    edgePoint: CGPoint(x: edgeX, y: center.y)
+                    edgePoint: CGPoint(x: edgeX, y: center.y),
+                    pillWidth: pw,
+                    onLeft: onLeft
                 )
             }
         }
@@ -419,73 +512,116 @@ struct PortraitAnnotationsOverlay: View {
     var body: some View {
         if state.showPortraitAnnotations, let report = state.portraitReport, !report.suggestions.isEmpty {
             let laidOut = layoutPills(for: report)
-            let blemishesApplied = state.isPortraitSuggestionApplied(report.suggestions.first(where: { $0.kind == .blemishes }) ?? PortraitSuggestion(kind: .blemishes, title: "", anchorX: 0, anchorY: 0, suggestedAmount: 0, spotCount: 0))
+            let blemishesApplied = state.isPortraitSuggestionApplied(
+                report.suggestions.first(where: { $0.kind == .blemishes })
+                    ?? PortraitSuggestion(kind: .blemishes, title: "", anchorX: 0, anchorY: 0, suggestedAmount: 0, spotCount: 0)
+            )
             let hovered = state.hoveredPortraitSuggestion
-            let minDim = min(frameSize.width, frameSize.height)
+            let zoomed = scale > 1.35
+            let cw = canvasSize.width
+            let ch = canvasSize.height
+            let minScaledDim = min(fitSize.width, fitSize.height) * scale
 
             ZStack {
-                // Hover zone highlight ellipses for non-spot tools
+                // Screen-space crisp hover zone highlight ellipses for non-spot tools
                 if let hKind = hovered, hKind != .blemishes {
                     zoneHighlight(for: hKind, face: report.face)
                 }
 
-                // Hairline leader lines connecting callout pills to anchors
+                // Hairline leader lines with dark backing and hollow reticle rings
                 Canvas { ctx, _ in
                     for item in laidOut {
                         let applied = state.isPortraitSuggestionApplied(item.suggestion)
                         let isHot = (hovered == item.suggestion.kind)
+                        let ringR: CGFloat = isHot ? 4.0 : 3.0
+                        let stopDist = ringR + 0.5
+
+                        let dx = item.anchorPoint.x - item.edgePoint.x
+                        let stub = min(16, abs(dx) * 0.4) * (dx >= 0 ? 1 : -1)
+                        let elbow = CGPoint(x: item.edgePoint.x + stub, y: item.edgePoint.y)
+                        let vx = item.anchorPoint.x - elbow.x
+                        let vy = item.anchorPoint.y - elbow.y
+                        let dist = hypot(vx, vy)
+                        let lineEnd: CGPoint = dist > stopDist
+                            ? CGPoint(
+                                x: item.anchorPoint.x - (vx / dist) * stopDist,
+                                y: item.anchorPoint.y - (vy / dist) * stopDist
+                            )
+                            : item.anchorPoint
+
                         var path = Path()
                         path.move(to: item.edgePoint)
-                        let midX = (item.edgePoint.x + item.anchorPoint.x) * 0.5
-                        path.addLine(to: CGPoint(x: midX, y: item.edgePoint.y))
-                        path.addLine(to: item.anchorPoint)
+                        path.addLine(to: elbow)
+                        if dist > stopDist {
+                            path.addLine(to: lineEnd)
+                        }
 
-                        let strokeColor: Color = applied
-                            ? PCTheme.pickGreen.opacity(isHot ? 0.95 : 0.65)
-                            : PCTheme.accentWarm.opacity(isHot ? 0.95 : 0.60)
-                        ctx.stroke(path, with: .color(strokeColor), lineWidth: isHot ? 1.5 : 1.0)
-
-                        let dotR: CGFloat = isHot ? 3.5 : 2.5
-                        let dotRect = CGRect(
-                            x: item.anchorPoint.x - dotR,
-                            y: item.anchorPoint.y - dotR,
-                            width: dotR * 2,
-                            height: dotR * 2
+                        let strokeStyle = StrokeStyle(
+                            lineWidth: isHot ? 1.4 : 1.0,
+                            lineCap: .round,
+                            lineJoin: .round
                         )
-                        ctx.fill(Path(ellipseIn: dotRect), with: .color(strokeColor))
+                        let shadowStyle = StrokeStyle(
+                            lineWidth: isHot ? 2.6 : 2.0,
+                            lineCap: .round,
+                            lineJoin: .round
+                        )
+                        let baseOpacity: Double = isHot ? 0.95 : (zoomed ? 0.45 : 0.65)
+                        let strokeColor: Color = applied
+                            ? PCTheme.pickGreen.opacity(baseOpacity)
+                            : PCTheme.accentWarm.opacity(baseOpacity)
+                        let shadowColor = Color.black.opacity(zoomed ? 0.38 : 0.45)
+
+                        ctx.stroke(path, with: .color(shadowColor), style: shadowStyle)
+                        ctx.stroke(path, with: .color(strokeColor), style: strokeStyle)
+
+                        let ringRect = CGRect(
+                            x: item.anchorPoint.x - ringR,
+                            y: item.anchorPoint.y - ringR,
+                            width: ringR * 2,
+                            height: ringR * 2
+                        )
+                        let ringPath = Path(ellipseIn: ringRect)
+                        ctx.stroke(ringPath, with: .color(shadowColor), lineWidth: 2.2)
+                        ctx.stroke(ringPath, with: .color(strokeColor), lineWidth: isHot ? 1.4 : 1.15)
                     }
                 }
                 .allowsHitTesting(false)
 
-                // Individual blemish rings (clickable to toggle each spot)
+                // Individual blemish rings (screen-space crisp 1.1pt stroke, clickable to toggle each spot)
                 ForEach(Array(report.blemishSpots.enumerated()), id: \.offset) { idx, spot in
                     let isHot = (hovered == .blemishes)
                     let active = state.isBlemishSpotApplied(spot)
-                    let r = max(6, CGFloat(spot.radius) * minDim * 1.15)
-                    let px = CGFloat(spot.x) * frameSize.width
-                    let py = CGFloat(spot.y) * frameSize.height
+                    let pt = Self.imageToScreen(
+                        nx: CGFloat(spot.x), ny: CGFloat(spot.y),
+                        canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset
+                    )
+                    let inBounds = pt.x >= -40 && pt.x <= cw + 40 && pt.y >= -40 && pt.y <= ch + 40
+                    let r = max(6, min(52, CGFloat(spot.radius) * minScaledDim * 1.15))
 
-                    if !blemishesApplied || !active || isHot {
+                    if inBounds && (!blemishesApplied || !active || isHot) {
+                        let ringOpacity: Double = isHot ? 0.95 : (zoomed ? 0.55 : 0.75)
                         Button {
                             state.toggleBlemishSpot(spot)
                         } label: {
                             Circle()
                                 .strokeBorder(
-                                    active ? PCTheme.pickGreen.opacity(0.85) : PCTheme.accentWarm.opacity(isHot ? 0.95 : 0.72),
-                                    style: StrokeStyle(lineWidth: isHot ? 1.6 : 1.1, dash: active ? [] : [2.5, 2])
+                                    active ? PCTheme.pickGreen.opacity(ringOpacity) : PCTheme.accentWarm.opacity(ringOpacity),
+                                    style: StrokeStyle(lineWidth: isHot ? 1.5 : 1.1, dash: active ? [] : [3, 2])
                                 )
-                                .background(Circle().fill(isHot ? PCTheme.accentWarm.opacity(0.14) : Color.clear))
+                                .background(Circle().fill(isHot ? PCTheme.accentWarm.opacity(0.12) : Color.clear))
                                 .frame(width: r * 2, height: r * 2)
+                                .shadow(color: .black.opacity(0.42), radius: 1.5)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                         .pointingHand()
-                        .position(x: px, y: py)
+                        .position(pt)
                         .help(active ? "Blemish healed — click to undo" : "Click to remove blemish #\(idx + 1)")
                     }
                 }
 
-                // Callout pills outside face bounding box
+                // Callout pills positioned in screen space with constant Retina sharpness
                 ForEach(laidOut) { item in
                     let applied = state.isPortraitSuggestionApplied(item.suggestion)
                     let isHot = (hovered == item.suggestion.kind)
@@ -497,24 +633,25 @@ struct PortraitAnnotationsOverlay: View {
                                 .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(applied ? PCTheme.pickGreen : PCTheme.accentWarm)
                             Text(item.suggestion.title)
-                                .font(.system(size: 10, weight: .semibold))
+                                .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundColor(.white)
                                 .lineLimit(1)
                         }
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4.5)
+                        .padding(.horizontal, 9)
+                        .frame(width: item.pillWidth, height: 24)
                         .background(Capsule().fill(.ultraThinMaterial))
-                        .background(Capsule().fill(Color.black.opacity(isHot ? 0.78 : 0.60)))
+                        .background(Capsule().fill(Color.black.opacity(isHot ? 0.78 : 0.62)))
                         .overlay(
                             Capsule().stroke(
-                                applied ? PCTheme.pickGreen.opacity(0.65) : PCTheme.accentWarm.opacity(isHot ? 0.9 : 0.45),
+                                applied ? PCTheme.pickGreen.opacity(0.70) : PCTheme.accentWarm.opacity(isHot ? 0.92 : 0.48),
                                 lineWidth: 1
                             )
                         )
-                        .shadow(color: .black.opacity(0.45), radius: 6, y: 2)
+                        .shadow(color: .black.opacity(0.42), radius: 5, y: 2)
                     }
                     .buttonStyle(.plain)
                     .pointingHand()
+                    .opacity(isHot || !zoomed ? 1.0 : 0.86)
                     .position(item.pillCenter)
                     .onHover { inside in
                         if inside {
@@ -525,44 +662,49 @@ struct PortraitAnnotationsOverlay: View {
                     }
                 }
             }
-            .frame(width: frameSize.width, height: frameSize.height)
+            .frame(width: cw, height: ch)
+            .clipped()
         }
     }
 
     @ViewBuilder
     private func zoneHighlight(for kind: PortraitSuggestionKind, face f: pc_face_geom_t) -> some View {
-        let w = frameSize.width
-        let h = frameSize.height
+        let scaledW = fitSize.width * scale
+        let scaledH = fitSize.height * scale
+        let strokeStyle = StrokeStyle(lineWidth: 1.1, dash: [4, 3])
         switch kind {
         case .eyes:
             Group {
                 Ellipse()
-                    .stroke(PCTheme.accentWarm.opacity(0.65), lineWidth: 1.2)
-                    .frame(width: CGFloat(f.lerx * 2.5) * w, height: CGFloat(f.lery * 2.7) * h)
-                    .position(x: CGFloat(f.lex) * w, y: CGFloat(f.ley) * h)
+                    .stroke(PCTheme.accentWarm.opacity(0.70), style: strokeStyle)
+                    .frame(width: CGFloat(f.lerx * 2.5) * scaledW, height: CGFloat(f.lery * 2.7) * scaledH)
+                    .position(Self.imageToScreen(nx: CGFloat(f.lex), ny: CGFloat(f.ley), canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset))
                 Ellipse()
-                    .stroke(PCTheme.accentWarm.opacity(0.65), lineWidth: 1.2)
-                    .frame(width: CGFloat(f.rerx * 2.5) * w, height: CGFloat(f.rery * 2.7) * h)
-                    .position(x: CGFloat(f.rex) * w, y: CGFloat(f.rey) * h)
+                    .stroke(PCTheme.accentWarm.opacity(0.70), style: strokeStyle)
+                    .frame(width: CGFloat(f.rerx * 2.5) * scaledW, height: CGFloat(f.rery * 2.7) * scaledH)
+                    .position(Self.imageToScreen(nx: CGFloat(f.rex), ny: CGFloat(f.rey), canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset))
             }
+            .shadow(color: .black.opacity(0.45), radius: 1.5)
             .allowsHitTesting(false)
         case .undereye:
             Group {
                 Ellipse()
-                    .stroke(PCTheme.accentWarm.opacity(0.55), style: StrokeStyle(lineWidth: 1.1, dash: [3, 2]))
-                    .frame(width: CGFloat(f.lerx * 2.35) * w, height: CGFloat(f.lery * 1.8) * h)
-                    .position(x: CGFloat(f.lex) * w, y: CGFloat(f.ley + f.lery * 1.9) * h)
+                    .stroke(PCTheme.accentWarm.opacity(0.62), style: strokeStyle)
+                    .frame(width: CGFloat(f.lerx * 2.35) * scaledW, height: CGFloat(f.lery * 1.8) * scaledH)
+                    .position(Self.imageToScreen(nx: CGFloat(f.lex), ny: CGFloat(f.ley + f.lery * 1.9), canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset))
                 Ellipse()
-                    .stroke(PCTheme.accentWarm.opacity(0.55), style: StrokeStyle(lineWidth: 1.1, dash: [3, 2]))
-                    .frame(width: CGFloat(f.rerx * 2.35) * w, height: CGFloat(f.rery * 1.8) * h)
-                    .position(x: CGFloat(f.rex) * w, y: CGFloat(f.rey + f.rery * 1.9) * h)
+                    .stroke(PCTheme.accentWarm.opacity(0.62), style: strokeStyle)
+                    .frame(width: CGFloat(f.rerx * 2.35) * scaledW, height: CGFloat(f.rery * 1.8) * scaledH)
+                    .position(Self.imageToScreen(nx: CGFloat(f.rex), ny: CGFloat(f.rey + f.rery * 1.9), canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset))
             }
+            .shadow(color: .black.opacity(0.45), radius: 1.5)
             .allowsHitTesting(false)
         case .skin, .faceLight:
             Ellipse()
-                .stroke(PCTheme.accentWarm.opacity(0.45), style: StrokeStyle(lineWidth: 1.2, dash: [4, 3]))
-                .frame(width: CGFloat(f.fw * 0.92) * w, height: CGFloat(f.fh * 1.02) * h)
-                .position(x: CGFloat(f.fx + f.fw * 0.5) * w, y: CGFloat(f.fy + f.fh * 0.5) * h)
+                .stroke(PCTheme.accentWarm.opacity(0.55), style: strokeStyle)
+                .frame(width: CGFloat(f.fw * 0.92) * scaledW, height: CGFloat(f.fh * 1.02) * scaledH)
+                .position(Self.imageToScreen(nx: CGFloat(f.fx + f.fw * 0.5), ny: CGFloat(f.fy + f.fh * 0.5), canvasSize: canvasSize, fitSize: fitSize, scale: scale, offset: offset))
+                .shadow(color: .black.opacity(0.45), radius: 1.5)
                 .allowsHitTesting(false)
         case .blemishes:
             EmptyView()

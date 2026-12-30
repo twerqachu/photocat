@@ -10,6 +10,10 @@
 #include <tiffio.h>
 #include <webp/decode.h>
 #include <webp/encode.h>
+#include <webp/mux.h>
+#include <errno.h>
+#include <unistd.h>
+#include <zlib.h>
 #ifdef __APPLE__
 #include <CoreFoundation/CoreFoundation.h>
 #include <CoreGraphics/CoreGraphics.h>
@@ -48,6 +52,21 @@ static void pc_upper_format(const char *path, char *out, size_t cap) {
  * Color Management via LittleCMS2 (lcms2)
  * ============================================================================ */
 
+typedef struct {
+    cmsHTRANSFORM xform;
+    float *rgba;
+    int w;
+} pc_icc_rows_ctx_t;
+
+static void pc_icc_rows(int y0, int y1, void *arg) {
+    pc_icc_rows_ctx_t *c = (pc_icc_rows_ctx_t *)arg;
+    float *p = c->rgba + (size_t)y0 * (size_t)c->w * 4;
+    cmsDoTransform(c->xform, p, p, (cmsUInt32Number)((size_t)(y1 - y0) * (size_t)c->w));
+}
+
+/* cmsFLAGS_NOCACHE makes the transform safe to share between threads */
+#define PC_ICC_FLAGS (cmsFLAGS_COPY_ALPHA | cmsFLAGS_NOCACHE)
+
 void pc_icc_apply_to_srgb(float *rgba, int w, int h, const void *icc_data, size_t icc_len) {
     if (!rgba || !icc_data || icc_len == 0 || w <= 0 || h <= 0) return;
 
@@ -64,10 +83,10 @@ void pc_icc_apply_to_srgb(float *rgba, int w, int h, const void *icc_data, size_
     }
 
     cmsHTRANSFORM xform = cmsCreateTransform(src_prof, TYPE_RGBA_FLT, srgb_prof, TYPE_RGBA_FLT,
-                                            INTENT_PERCEPTUAL, cmsFLAGS_COPY_ALPHA);
+                                            INTENT_PERCEPTUAL, PC_ICC_FLAGS);
     if (xform) {
-        size_t n = (size_t)w * (size_t)h;
-        cmsDoTransform(xform, rgba, rgba, (cmsUInt32Number)n);
+        pc_icc_rows_ctx_t c = { xform, rgba, w };
+        pc_parallel_rows(h, pc_icc_rows, &c);
         cmsDeleteTransform(xform);
     }
     cmsCloseProfile(srgb_prof);
@@ -115,13 +134,194 @@ void pc_icc_convert_from_srgb(float *rgba, int w, int h, int target_cs) {
         return;
     }
     cmsHTRANSFORM xform = cmsCreateTransform(src_prof, TYPE_RGBA_FLT, dst_prof, TYPE_RGBA_FLT,
-                                            INTENT_PERCEPTUAL, cmsFLAGS_COPY_ALPHA);
+                                            INTENT_PERCEPTUAL, PC_ICC_FLAGS);
     if (xform) {
-        cmsDoTransform(xform, rgba, rgba, (cmsUInt32Number)((size_t)w * (size_t)h));
+        pc_icc_rows_ctx_t c = { xform, rgba, w };
+        pc_parallel_rows(h, pc_icc_rows, &c);
         cmsDeleteTransform(xform);
     }
     cmsCloseProfile(dst_prof);
     cmsCloseProfile(src_prof);
+}
+
+/* Serialized ICC profile of an export color space (malloc'ed) */
+static unsigned char *pc_icc_profile_bytes(int target_cs, unsigned int *out_len) {
+    *out_len = 0;
+    cmsHPROFILE prof = pc_create_target_profile(target_cs);
+    if (!prof) return NULL;
+    const wchar_t *name = target_cs == PC_CS_DISPLAY_P3 ? L"Display P3"
+                        : target_cs == PC_CS_ADOBE_RGB ? L"Adobe RGB (1998) compatible" : L"sRGB";
+    cmsMLU *mlu = cmsMLUalloc(NULL, 1);
+    if (mlu) {
+        cmsMLUsetWide(mlu, "en", "US", name);
+        cmsWriteTag(prof, cmsSigProfileDescriptionTag, mlu);
+        cmsMLUfree(mlu);
+    }
+    cmsUInt32Number len = 0;
+    unsigned char *buf = NULL;
+    if (cmsSaveProfileToMem(prof, NULL, &len) && len > 0) {
+        buf = (unsigned char *)malloc(len);
+        if (buf && !cmsSaveProfileToMem(prof, buf, &len)) {
+            free(buf);
+            buf = NULL;
+        }
+    }
+    cmsCloseProfile(prof);
+    if (buf) *out_len = len;
+    return buf;
+}
+
+/* ============================================================================
+ * EXIF writer: little-endian TIFF block (IFD0 + Exif IFD + GPS IFD)
+ * ============================================================================ */
+
+typedef struct {
+    uint8_t *b;
+    size_t len, cap;
+} pc_exif_buf_t;
+
+static void pc_eb_u16(uint8_t *p, uint32_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
+static void pc_eb_u32(uint8_t *p, uint32_t v) { pc_eb_u16(p, v); pc_eb_u16(p + 2, v >> 16); }
+
+static size_t pc_eb_alloc(pc_exif_buf_t *e, size_t n) {
+    size_t at = (e->len + 1) & ~(size_t)1;
+    if (at + n > e->cap) return 0;
+    e->len = at + n;
+    return at;
+}
+
+typedef struct {
+    size_t base; /* offset of the entry count */
+    int count;
+} pc_eb_ifd_t;
+
+static uint8_t *pc_eb_entry(pc_exif_buf_t *e, pc_eb_ifd_t *d, int tag, int type, uint32_t cnt) {
+    uint8_t *p = e->b + d->base + 2 + (size_t)d->count * 12;
+    d->count++;
+    pc_eb_u16(e->b + d->base, (uint32_t)d->count);
+    pc_eb_u16(p, (uint32_t)tag);
+    pc_eb_u16(p + 2, (uint32_t)type);
+    pc_eb_u32(p + 4, cnt);
+    return p + 8;
+}
+
+static void pc_eb_ascii(pc_exif_buf_t *e, pc_eb_ifd_t *d, int tag, const char *str) {
+    size_t n = str ? strlen(str) : 0;
+    if (n == 0) return;
+    n++;
+    if (n <= 4) {
+        memcpy(pc_eb_entry(e, d, tag, 2, (uint32_t)n), str, n);
+        return;
+    }
+    size_t at = pc_eb_alloc(e, n);
+    if (!at) return;
+    memcpy(e->b + at, str, n);
+    pc_eb_u32(pc_eb_entry(e, d, tag, 2, (uint32_t)n), (uint32_t)at);
+}
+
+static void pc_eb_rationals(pc_exif_buf_t *e, pc_eb_ifd_t *d, int tag, const uint32_t (*v)[2], int n) {
+    size_t at = pc_eb_alloc(e, (size_t)n * 8);
+    if (!at) return;
+    for (int i = 0; i < n; i++) {
+        pc_eb_u32(e->b + at + (size_t)i * 8, v[i][0]);
+        pc_eb_u32(e->b + at + (size_t)i * 8 + 4, v[i][1]);
+    }
+    pc_eb_u32(pc_eb_entry(e, d, tag, 5, (uint32_t)n), (uint32_t)at);
+}
+
+static void pc_exposure_rational(double t, uint32_t out[2]) {
+    if (t > 0.0 && t < 0.5) {
+        double inv = 1.0 / t;
+        double r = round(inv);
+        if (fabs(inv - r) < 0.02 * inv) { out[0] = 1; out[1] = (uint32_t)r; return; }
+    }
+    out[0] = (uint32_t)llround(t * 10000.0);
+    out[1] = 10000;
+}
+
+/* "YYYY-MM-DD HH:MM:SS" (catalog form) -> "YYYY:MM:DD HH:MM:SS" (EXIF form); 0 if not a date */
+static int pc_exif_date(const char *src, char out[20]) {
+    int y, mo, d, h = 0, mi = 0, se = 0;
+    if (!src || sscanf(src, "%4d%*1[-:]%2d%*1[-:]%2d%*1[ T]%2d:%2d:%2d", &y, &mo, &d, &h, &mi, &se) < 3) return 0;
+    if (y < 1000 || y > 9999 || mo < 1 || mo > 12 || d < 1 || d > 31 ||
+        h < 0 || h > 23 || mi < 0 || mi > 59 || se < 0 || se > 60) return 0;
+    snprintf(out, 20, "%04d:%02d:%02d %02d:%02d:%02d", y, mo, d, h, mi, se);
+    return 1;
+}
+
+static void pc_gps_dms(double v, uint32_t out[3][2]) {
+    uint64_t total = (uint64_t)llround(fabs(v) * 3600.0 * 10000.0);
+    out[0][0] = (uint32_t)(total / 36000000ULL); out[0][1] = 1;
+    out[1][0] = (uint32_t)((total / 600000ULL) % 60ULL); out[1][1] = 1;
+    out[2][0] = (uint32_t)(total % 600000ULL); out[2][1] = 10000;
+}
+
+static uint8_t *pc_build_exif_tiff(const pc_exif_t *ex, size_t *out_len) {
+    *out_len = 0;
+    if (!ex) return NULL;
+    pc_exif_buf_t e = { (uint8_t *)calloc(1, 4096), 8, 4096 };
+    if (!e.b) return NULL;
+    memcpy(e.b, "II\x2A\0\x08\0\0\0", 8);
+
+    /* Tags inside each IFD must be ascending. Room for the maximum number of entries is reserved up front. */
+    pc_eb_ifd_t ifd0 = { pc_eb_alloc(&e, 2 + 8 * 12 + 4), 0 };
+    pc_eb_ascii(&e, &ifd0, 0x010F, ex->camera_make);
+    pc_eb_ascii(&e, &ifd0, 0x0110, ex->camera_model);
+    pc_eb_u16(pc_eb_entry(&e, &ifd0, 0x0112, 3, 1), 1); /* pixels are already upright */
+    pc_eb_ascii(&e, &ifd0, 0x0131, "PhotoCat");
+    char date[20];
+    int has_date = pc_exif_date(ex->date_taken, date);
+
+    pc_eb_ifd_t sub = { pc_eb_alloc(&e, 2 + 8 * 12 + 4), 0 };
+    pc_eb_u32(pc_eb_entry(&e, &ifd0, 0x8769, 4, 1), (uint32_t)sub.base);
+    uint32_t r[3][2];
+    if (ex->exposure_time > 0.0 && ex->exposure_time < 100000.0) {
+        pc_exposure_rational(ex->exposure_time, r[0]);
+        pc_eb_rationals(&e, &sub, 0x829A, (const uint32_t (*)[2])r, 1);
+    }
+    if (ex->aperture > 0.0 && ex->aperture < 1000.0) {
+        r[0][0] = (uint32_t)llround(ex->aperture * 100.0); r[0][1] = 100;
+        pc_eb_rationals(&e, &sub, 0x829D, (const uint32_t (*)[2])r, 1);
+    }
+    if (ex->iso > 0 && ex->iso <= 65535) pc_eb_u16(pc_eb_entry(&e, &sub, 0x8827, 3, 1), (uint32_t)ex->iso);
+    memcpy(pc_eb_entry(&e, &sub, 0x9000, 7, 4), "0232", 4);
+    if (has_date) pc_eb_ascii(&e, &sub, 0x9003, date);
+    if (ex->focal_length > 0.0 && ex->focal_length < 100000.0) {
+        r[0][0] = (uint32_t)llround(ex->focal_length * 100.0); r[0][1] = 100;
+        pc_eb_rationals(&e, &sub, 0x920A, (const uint32_t (*)[2])r, 1);
+    }
+    pc_eb_ascii(&e, &sub, 0xA434, ex->lens_model);
+
+    if (ex->has_gps) {
+        pc_eb_ifd_t gps = { pc_eb_alloc(&e, 2 + 5 * 12 + 4), 0 };
+        pc_eb_u32(pc_eb_entry(&e, &ifd0, 0x8825, 4, 1), (uint32_t)gps.base);
+        memcpy(pc_eb_entry(&e, &gps, 0x0000, 1, 4), "\x02\x03\0\0", 4);
+        pc_eb_ascii(&e, &gps, 0x0001, ex->gps_lat < 0.0 ? "S" : "N");
+        pc_gps_dms(ex->gps_lat, r);
+        pc_eb_rationals(&e, &gps, 0x0002, (const uint32_t (*)[2])r, 3);
+        pc_eb_ascii(&e, &gps, 0x0003, ex->gps_lon < 0.0 ? "W" : "E");
+        pc_gps_dms(ex->gps_lon, r);
+        pc_eb_rationals(&e, &gps, 0x0004, (const uint32_t (*)[2])r, 3);
+    }
+    *out_len = e.len;
+    return e.b;
+}
+
+/* Metadata embedded into an exported file; any part may be absent */
+typedef struct {
+    const unsigned char *icc;
+    unsigned int icc_len;
+    const uint8_t *exif_tiff; /* TIFF block without the "Exif\0\0" prefix */
+    size_t exif_len;
+    const pc_exif_t *exif;
+} pc_file_meta_t;
+
+static int pc_image_is_opaque(const pc_image_t *img) {
+    size_t n = (size_t)img->width * (size_t)img->height;
+    for (size_t i = 0; i < n; i++) {
+        if (img->pixels[i * 4 + 3] < 0.9999f) return 0;
+    }
+    return 1;
 }
 
 /* ============================================================================
@@ -545,7 +745,7 @@ static pc_status_t pc_load_jpeg_file(const char *path, pc_exif_t *opt_exif, int 
     return st;
 }
 
-pc_status_t pc_encode_jpeg_file(const pc_image_t *img, const char *path, int quality) {
+static pc_status_t pc_encode_jpeg_meta(const pc_image_t *img, const char *path, int quality, const pc_file_meta_t *meta) {
     if (!img || !img->pixels || !path) return PC_ERR_INVALID_ARG;
     FILE *fp = fopen(path, "wb");
     if (!fp) return PC_ERR_IO;
@@ -572,6 +772,12 @@ pc_status_t pc_encode_jpeg_file(const pc_image_t *img, const char *path, int qua
     jpeg_set_defaults(&cinfo);
     jpeg_set_quality(&cinfo, pc_clampi(quality, 1, 100), TRUE);
     jpeg_start_compress(&cinfo, TRUE);
+    if (meta && meta->exif_tiff && meta->exif_len + 6 <= 65533) {
+        jpeg_write_m_header(&cinfo, JPEG_APP0 + 1, (unsigned int)(meta->exif_len + 6));
+        for (int i = 0; i < 6; i++) jpeg_write_m_byte(&cinfo, "Exif\0\0"[i]);
+        for (size_t i = 0; i < meta->exif_len; i++) jpeg_write_m_byte(&cinfo, meta->exif_tiff[i]);
+    }
+    if (meta && meta->icc && meta->icc_len > 0) jpeg_write_icc_profile(&cinfo, meta->icc, meta->icc_len);
 
     unsigned char *row = (unsigned char *)malloc((size_t)img->width * 3);
     if (!row) {
@@ -594,8 +800,11 @@ pc_status_t pc_encode_jpeg_file(const pc_image_t *img, const char *path, int qua
     free(row);
     jpeg_finish_compress(&cinfo);
     jpeg_destroy_compress(&cinfo);
-    fclose(fp);
-    return PC_OK;
+    return fclose(fp) == 0 ? PC_OK : PC_ERR_IO;
+}
+
+pc_status_t pc_encode_jpeg_file(const pc_image_t *img, const char *path, int quality) {
+    return pc_encode_jpeg_meta(img, path, quality, NULL);
 }
 
 /* ============================================================================
@@ -688,7 +897,7 @@ static pc_status_t pc_load_png_file(const char *path, pc_exif_t *opt_exif, pc_im
     return PC_OK;
 }
 
-static pc_status_t pc_encode_png_file(const pc_image_t *img, const char *path, int bit_depth) {
+static pc_status_t pc_encode_png_file(const pc_image_t *img, const char *path, int bit_depth, const pc_file_meta_t *meta) {
     FILE *fp = fopen(path, "wb");
     if (!fp) return PC_ERR_IO;
 
@@ -704,13 +913,23 @@ static pc_status_t pc_encode_png_file(const pc_image_t *img, const char *path, i
     }
 
     int bd = (bit_depth == 16) ? 16 : 8;
+    int ch = pc_image_is_opaque(img) ? 3 : 4;
     png_init_io(png, fp);
+    /* Photos gain ~1% from higher levels and the adaptive filter search, at 5-10x the time */
+    png_set_compression_level(png, 2);
+    png_set_filter(png, PNG_FILTER_TYPE_BASE, bd == 16 ? PNG_FILTER_UP : PNG_FILTER_SUB);
     png_set_IHDR(png, info, (png_uint_32)img->width, (png_uint_32)img->height,
-                 bd, PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
+                 bd, ch == 3 ? PNG_COLOR_TYPE_RGB : PNG_COLOR_TYPE_RGBA, PNG_INTERLACE_NONE,
                  PNG_COMPRESSION_TYPE_DEFAULT, PNG_FILTER_TYPE_DEFAULT);
+    if (meta && meta->icc && meta->icc_len > 0) {
+        png_set_iCCP(png, info, "ICC Profile", PNG_COMPRESSION_TYPE_BASE, meta->icc, meta->icc_len);
+    }
+    if (meta && meta->exif_tiff && meta->exif_len > 0) {
+        png_set_eXIf_1(png, info, (png_uint_32)meta->exif_len, (png_bytep)meta->exif_tiff);
+    }
     png_write_info(png, info);
 
-    size_t rowbytes = (size_t)img->width * 4 * (size_t)(bd == 16 ? 2 : 1);
+    size_t rowbytes = (size_t)img->width * (size_t)ch * (size_t)(bd == 16 ? 2 : 1);
     png_bytep row = (png_bytep)malloc(rowbytes);
     if (!row) {
         png_destroy_write_struct(&png, &info);
@@ -720,18 +939,17 @@ static pc_status_t pc_encode_png_file(const pc_image_t *img, const char *path, i
 
     for (int y = 0; y < img->height; y++) {
         const float *s = img->pixels + (size_t)y * (size_t)img->width * 4;
-        if (bd == 16) {
-            uint8_t *d = row;
-            for (int x = 0; x < img->width * 4; x++) {
-                uint16_t v = (uint16_t)(pc_clampf(s[x], 0.0f, 1.0f) * 65535.0f + 0.5f);
-                /* PNG stores 16-bit samples big-endian */
-                d[x * 2 + 0] = (uint8_t)(v >> 8);
-                d[x * 2 + 1] = (uint8_t)(v & 0xFF);
-            }
-        } else {
-            uint8_t *d = row;
-            for (int x = 0; x < img->width * 4; x++) {
-                d[x] = (uint8_t)(pc_clampf(s[x], 0.0f, 1.0f) * 255.0f + 0.5f);
+        uint8_t *d = row;
+        for (int x = 0; x < img->width; x++) {
+            for (int k = 0; k < ch; k++) {
+                float f = pc_clampf(s[x * 4 + k], 0.0f, 1.0f);
+                if (bd == 16) {
+                    uint16_t v = (uint16_t)(f * 65535.0f + 0.5f);
+                    *d++ = (uint8_t)(v >> 8); /* PNG stores 16-bit samples big-endian */
+                    *d++ = (uint8_t)(v & 0xFF);
+                } else {
+                    *d++ = (uint8_t)(f * 255.0f + 0.5f);
+                }
             }
         }
         png_write_row(png, row);
@@ -740,8 +958,7 @@ static pc_status_t pc_encode_png_file(const pc_image_t *img, const char *path, i
     free(row);
     png_write_end(png, NULL);
     png_destroy_write_struct(&png, &info);
-    fclose(fp);
-    return PC_OK;
+    return fclose(fp) == 0 ? PC_OK : PC_ERR_IO;
 }
 
 /* ============================================================================
@@ -805,55 +1022,160 @@ static pc_status_t pc_load_tiff_file(const char *path, pc_exif_t *opt_exif, pc_i
     }
 
     free(raster);
+    uint32_t icc_len = 0;
+    void *icc_data = NULL;
+    if (TIFFGetField(tif, TIFFTAG_ICCPROFILE, &icc_len, &icc_data) && icc_data && icc_len > 0) {
+        pc_icc_apply_to_srgb(img->pixels, (int)w, (int)h, icc_data, (size_t)icc_len);
+    }
     TIFFClose(tif);
     *out_img = img;
     return PC_OK;
 }
 
-static pc_status_t pc_encode_tiff_file(const pc_image_t *img, const char *path, int bit_depth) {
+/* Strips are deflated in parallel, then written in order */
+typedef struct {
+    const pc_image_t *img;
+    int bd, ch, rps;
+    int first;       /* strip number of out[0] */
+    uint8_t **out;   /* stays NULL for a strip that failed */
+    uLongf *out_len;
+} pc_tiff_strips_ctx_t;
+
+static void pc_tiff_strip(pc_tiff_strips_ctx_t *c, int slot) {
+    int w = c->img->width, h = c->img->height, ch = c->ch;
+    int y0 = (c->first + slot) * c->rps;
+    int y1 = y0 + c->rps < h ? y0 + c->rps : h;
+    size_t bps = c->bd == 16 ? 2 : 1;
+    size_t rowbytes = (size_t)w * (size_t)ch * bps;
+    size_t raw_len = rowbytes * (size_t)(y1 - y0);
+    uint8_t *raw = (uint8_t *)malloc(raw_len);
+    uLongf cap = compressBound((uLong)raw_len);
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (!raw || !out) { free(raw); free(out); return; }
+    for (int y = y0; y < y1; y++) {
+        const float *s = c->img->pixels + (size_t)y * (size_t)w * 4;
+        uint8_t *row = raw + (size_t)(y - y0) * rowbytes;
+        /* Horizontal differencing (PREDICTOR_HORIZONTAL) */
+        uint32_t prev[4] = {0, 0, 0, 0};
+        for (int x = 0; x < w; x++) {
+            for (int k = 0; k < ch; k++) {
+                float f = pc_clampf(s[x * 4 + k], 0.0f, 1.0f);
+                size_t i = (size_t)x * (size_t)ch + (size_t)k;
+                if (c->bd == 16) {
+                    uint32_t v = (uint32_t)(f * 65535.0f + 0.5f);
+                    ((uint16_t *)row)[i] = (uint16_t)(v - prev[k]);
+                    prev[k] = v;
+                } else {
+                    uint32_t v = (uint32_t)(f * 255.0f + 0.5f);
+                    row[i] = (uint8_t)(v - prev[k]);
+                    prev[k] = v;
+                }
+            }
+        }
+    }
+    if (compress2(out, &cap, raw, (uLong)raw_len, 3) == Z_OK) {
+        c->out[slot] = out;
+        c->out_len[slot] = cap;
+    } else {
+        free(out);
+    }
+    free(raw);
+}
+
+/* pc_parallel_rows runs short ranges on one thread, so each strip is presented as many "rows" */
+#define PC_TIFF_STRIP_UNITS 12
+static void pc_tiff_strip_units(int u0, int u1, void *arg) {
+    pc_tiff_strips_ctx_t *c = (pc_tiff_strips_ctx_t *)arg;
+    for (int u = u0; u < u1; u++) {
+        if (u % PC_TIFF_STRIP_UNITS == 0) pc_tiff_strip(c, u / PC_TIFF_STRIP_UNITS);
+    }
+}
+
+static void pc_tiff_set_exif(TIFF *tif, const pc_exif_t *ex) {
+    char date[20];
+    uint64_t exif_off = 0, gps_off = 0;
+    /* The main directory goes first in the file; it is rewritten at the end with the two offsets */
+    if (!TIFFWriteDirectory(tif)) return;
+
+    TIFFCreateEXIFDirectory(tif);
+    if (pc_exif_date(ex->date_taken, date)) TIFFSetField(tif, EXIFTAG_DATETIMEORIGINAL, date);
+    if (ex->exposure_time > 0.0) TIFFSetField(tif, EXIFTAG_EXPOSURETIME, ex->exposure_time);
+    if (ex->aperture > 0.0) TIFFSetField(tif, EXIFTAG_FNUMBER, ex->aperture);
+    if (ex->focal_length > 0.0) TIFFSetField(tif, EXIFTAG_FOCALLENGTH, ex->focal_length);
+    if (ex->iso > 0 && ex->iso <= 65535) {
+        uint16_t iso = (uint16_t)ex->iso;
+        TIFFSetField(tif, EXIFTAG_ISOSPEEDRATINGS, 1, &iso);
+    }
+    if (ex->lens_model[0]) TIFFSetField(tif, EXIFTAG_LENSMODEL, ex->lens_model);
+    TIFFWriteCustomDirectory(tif, &exif_off);
+
+    if (ex->has_gps) {
+        TIFFCreateGPSDirectory(tif);
+        double lat = fabs(ex->gps_lat), lon = fabs(ex->gps_lon);
+        double dlat[3] = { floor(lat), floor(fmod(lat * 60.0, 60.0)), fmod(lat * 3600.0, 60.0) };
+        double dlon[3] = { floor(lon), floor(fmod(lon * 60.0, 60.0)), fmod(lon * 3600.0, 60.0) };
+        TIFFSetField(tif, GPSTAG_VERSIONID, "\2\3\0\0");
+        TIFFSetField(tif, GPSTAG_LATITUDEREF, ex->gps_lat < 0.0 ? "S" : "N");
+        TIFFSetField(tif, GPSTAG_LATITUDE, dlat);
+        TIFFSetField(tif, GPSTAG_LONGITUDEREF, ex->gps_lon < 0.0 ? "W" : "E");
+        TIFFSetField(tif, GPSTAG_LONGITUDE, dlon);
+        TIFFWriteCustomDirectory(tif, &gps_off);
+    }
+
+    if (TIFFSetDirectory(tif, 0)) {
+        if (exif_off) TIFFSetField(tif, TIFFTAG_EXIFIFD, exif_off);
+        if (gps_off) TIFFSetField(tif, TIFFTAG_GPSIFD, gps_off);
+        TIFFRewriteDirectory(tif);
+    }
+}
+
+static pc_status_t pc_encode_tiff_file(const pc_image_t *img, const char *path, int bit_depth, const pc_file_meta_t *meta) {
     TIFF *tif = TIFFOpen(path, "w");
     if (!tif) return PC_ERR_IO;
 
     int bd = (bit_depth == 16) ? 16 : 8;
+    int ch = pc_image_is_opaque(img) ? 3 : 4;
+    int rps = 64;
     TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)img->width);
     TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)img->height);
-    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 4);
+    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, ch);
     TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, bd);
     TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
     TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
     TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
-    uint16_t extra = EXTRASAMPLE_UNASSALPHA;
-    TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, 1, &extra);
-    TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_DEFLATE);
-
-    size_t rowbytes = (size_t)img->width * 4 * (size_t)(bd == 16 ? 2 : 1);
-    unsigned char *row = (unsigned char *)malloc(rowbytes);
-    if (!row) {
-        TIFFClose(tif);
-        return PC_ERR_MEMORY;
+    TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, (uint32_t)rps);
+    if (ch == 4) {
+        uint16_t extra = EXTRASAMPLE_UNASSALPHA;
+        TIFFSetField(tif, TIFFTAG_EXTRASAMPLES, 1, &extra);
+    }
+    TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+    TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
+    if (meta && meta->icc && meta->icc_len > 0) TIFFSetField(tif, TIFFTAG_ICCPROFILE, (uint32_t)meta->icc_len, meta->icc);
+    if (meta && meta->exif) {
+        TIFFSetField(tif, TIFFTAG_SOFTWARE, "PhotoCat");
+        if (meta->exif->camera_make[0]) TIFFSetField(tif, TIFFTAG_MAKE, meta->exif->camera_make);
+        if (meta->exif->camera_model[0]) TIFFSetField(tif, TIFFTAG_MODEL, meta->exif->camera_model);
     }
 
+    enum { BATCH = 32 };
+    int strips = (img->height + rps - 1) / rps;
     pc_status_t st = PC_OK;
-    for (int y = 0; y < img->height; y++) {
-        const float *s = img->pixels + (size_t)y * (size_t)img->width * 4;
-        if (bd == 16) {
-            uint16_t *d = (uint16_t *)row;
-            for (int x = 0; x < img->width * 4; x++) {
-                d[x] = (uint16_t)(pc_clampf(s[x], 0.0f, 1.0f) * 65535.0f + 0.5f);
+    for (int first = 0; first < strips && st == PC_OK; first += BATCH) {
+        uint8_t *out[BATCH] = {0};
+        uLongf out_len[BATCH] = {0};
+        int cnt = strips - first < BATCH ? strips - first : BATCH;
+        pc_tiff_strips_ctx_t c = { img, bd, ch, rps, first, out, out_len };
+        pc_parallel_rows(cnt * PC_TIFF_STRIP_UNITS, pc_tiff_strip_units, &c);
+        for (int i = 0; i < cnt; i++) {
+            if (st == PC_OK && (!out[i] ||
+                TIFFWriteRawStrip(tif, (uint32_t)(first + i), out[i], (tmsize_t)out_len[i]) < 0)) {
+                st = PC_ERR_ENCODE;
             }
-        } else {
-            uint8_t *d = (uint8_t *)row;
-            for (int x = 0; x < img->width * 4; x++) {
-                d[x] = (uint8_t)(pc_clampf(s[x], 0.0f, 1.0f) * 255.0f + 0.5f);
-            }
-        }
-        if (TIFFWriteScanline(tif, row, (uint32_t)y, 0) < 0) {
-            st = PC_ERR_ENCODE;
-            break;
+            free(out[i]);
         }
     }
 
-    free(row);
+    if (st == PC_OK && meta && meta->exif) pc_tiff_set_exif(tif, meta->exif);
     TIFFClose(tif);
     return st;
 }
@@ -875,6 +1197,9 @@ typedef struct {
     struct heif_error (*decode_image)(const struct heif_image_handle *, struct heif_image **, enum heif_colorspace, enum heif_chroma, const struct heif_decoding_options *);
     const uint8_t *(*image_get_plane_readonly)(const struct heif_image *, enum heif_channel, int *);
     void (*image_release)(const struct heif_image *);
+    /* Optional: absent symbols only mean the file is treated as sRGB */
+    size_t (*get_icc_size)(const struct heif_image_handle *);
+    struct heif_error (*get_icc)(const struct heif_image_handle *, void *);
 } pc_heif_api_t;
 
 static pc_heif_api_t g_heif = {0};
@@ -904,6 +1229,10 @@ static int pc_heif_ensure_loaded(void) {
     LOAD_SYM(image_get_plane_readonly, "heif_image_get_plane_readonly");
     LOAD_SYM(image_release, "heif_image_release");
     #undef LOAD_SYM
+    void *opt = dlsym(lib, "heif_image_handle_get_raw_color_profile_size");
+    memcpy(&g_heif.get_icc_size, &opt, sizeof(opt));
+    opt = dlsym(lib, "heif_image_handle_get_raw_color_profile");
+    memcpy(&g_heif.get_icc, &opt, sizeof(opt));
 
     g_heif.available = 1;
     return 1;
@@ -1084,6 +1413,12 @@ static pc_status_t pc_load_heif_file(const char *path, pc_exif_t *opt_exif, pc_i
                     drow[x] = (float)srow[x] * inv;
                 }
             }
+            size_t icc_len = (g_heif.get_icc_size && g_heif.get_icc) ? g_heif.get_icc_size(handle) : 0;
+            void *icc = icc_len > 0 ? malloc(icc_len) : NULL;
+            if (icc && g_heif.get_icc(handle, icc).code == heif_error_Ok) {
+                pc_icc_apply_to_srgb(img->pixels, w, h, icc, icc_len);
+            }
+            free(icc);
             *out_img = img;
         }
 
@@ -1140,8 +1475,7 @@ static pc_status_t pc_load_webp_file(const char *path, pc_exif_t *opt_exif, pc_i
     }
 
     uint8_t *rgba = WebPDecodeRGBA(buf, len, &w, &h);
-    free(buf);
-    if (!rgba) return PC_ERR_DECODE;
+    if (!rgba) { free(buf); return PC_ERR_DECODE; }
 
     pc_image_t *img = NULL;
     pc_status_t st = pc_image_create(w, h, &img);
@@ -1149,13 +1483,22 @@ static pc_status_t pc_load_webp_file(const char *path, pc_exif_t *opt_exif, pc_i
         size_t n = (size_t)w * (size_t)h * 4;
         const float inv = 1.0f / 255.0f;
         for (size_t i = 0; i < n; i++) img->pixels[i] = (float)rgba[i] * inv;
+        WebPData file = { buf, len }, icc = { NULL, 0 };
+        WebPMux *mux = WebPMuxCreate(&file, 0);
+        if (mux) {
+            if (WebPMuxGetChunk(mux, "ICCP", &icc) == WEBP_MUX_OK && icc.size > 0) {
+                pc_icc_apply_to_srgb(img->pixels, w, h, icc.bytes, icc.size);
+            }
+            WebPMuxDelete(mux);
+        }
         *out_img = img;
     }
+    free(buf);
     WebPFree(rgba);
     return st;
 }
 
-static pc_status_t pc_encode_webp_file(const pc_image_t *img, const char *path, int quality) {
+static pc_status_t pc_encode_webp_file(const pc_image_t *img, const char *path, int quality, const pc_file_meta_t *meta) {
     pc_rgba8_t *u8 = NULL;
     pc_status_t st = pc_image_to_rgba8(img, &u8);
     if (st != PC_OK) return st;
@@ -1165,6 +1508,22 @@ static pc_status_t pc_encode_webp_file(const pc_image_t *img, const char *path, 
                                      u8->width * 4, (float)pc_clampi(quality, 1, 100), &out_buf);
     pc_rgba8_free(u8);
     if (out_size == 0 || !out_buf) return PC_ERR_ENCODE;
+
+    if (meta && (meta->icc_len > 0 || meta->exif_len > 0)) {
+        WebPData raw = { out_buf, out_size }, muxed = { NULL, 0 };
+        WebPMux *mux = WebPMuxCreate(&raw, 0);
+        if (mux) {
+            WebPData icc = { meta->icc, meta->icc_len }, exif = { meta->exif_tiff, meta->exif_len };
+            if (icc.size > 0) WebPMuxSetChunk(mux, "ICCP", &icc, 0);
+            if (exif.size > 0) WebPMuxSetChunk(mux, "EXIF", &exif, 0);
+            if (WebPMuxAssemble(mux, &muxed) == WEBP_MUX_OK && muxed.size > 0) {
+                WebPFree(out_buf);
+                out_buf = (uint8_t *)muxed.bytes;
+                out_size = muxed.size;
+            }
+            WebPMuxDelete(mux);
+        }
+    }
 
     FILE *fp = fopen(path, "wb");
     if (!fp) {
@@ -1282,6 +1641,11 @@ pc_status_t pc_image_load_thumbnail(const char *path, int max_dim, pc_image_t **
 }
 
 pc_status_t pc_image_export(const pc_image_t *img, const char *dst_path, const pc_export_options_t *opts) {
+    return pc_image_export_ex(img, dst_path, opts, NULL);
+}
+
+pc_status_t pc_image_export_ex(const pc_image_t *img, const char *dst_path,
+                               const pc_export_options_t *opts, const pc_exif_t *exif) {
     if (!img || !img->pixels || !dst_path || !opts) return PC_ERR_INVALID_ARG;
 
     pc_image_t *work = NULL;
@@ -1312,34 +1676,89 @@ pc_status_t pc_image_export(const pc_image_t *img, const char *dst_path, const p
 
     if (dw != img->width || dh != img->height) {
         st = pc_image_resize(img, dw, dh, &work);
-    } else {
-        st = pc_image_clone(img, &work);
+    } else if (opts->color_space != PC_CS_SRGB) {
+        st = pc_image_clone(img, &work); /* converted in place below */
     }
     if (st != PC_OK) return st;
+    const pc_image_t *final = work ? work : img;
 
     if (opts->color_space != PC_CS_SRGB) {
         pc_icc_convert_from_srgb(work->pixels, work->width, work->height, opts->color_space);
     }
 
+    pc_file_meta_t meta;
+    memset(&meta, 0, sizeof(meta));
+    unsigned char *icc = pc_icc_profile_bytes(opts->color_space, &meta.icc_len);
+    meta.icc = icc;
+    uint8_t *exif_tiff = pc_build_exif_tiff(exif, &meta.exif_len);
+    meta.exif_tiff = exif_tiff;
+    meta.exif = exif;
+
+    /* Encode next to the destination and rename, so a failed export never leaves or replaces a file */
+    size_t plen = strlen(dst_path) + 32;
+    char *tmp_path = (char *)malloc(plen);
+    if (!tmp_path) {
+        free(icc); free(exif_tiff);
+        pc_image_free(work);
+        return PC_ERR_MEMORY;
+    }
+    snprintf(tmp_path, plen, "%s.%d.part", dst_path, (int)getpid());
+
     int quality = opts->quality > 0 ? opts->quality : 92;
     switch (opts->format) {
-        case PC_EXPORT_JPEG:
-            st = pc_encode_jpeg_file(work, dst_path, quality);
-            break;
-        case PC_EXPORT_PNG:
-            st = pc_encode_png_file(work, dst_path, opts->bit_depth);
-            break;
-        case PC_EXPORT_TIFF:
-            st = pc_encode_tiff_file(work, dst_path, opts->bit_depth);
-            break;
-        case PC_EXPORT_WEBP:
-            st = pc_encode_webp_file(work, dst_path, quality);
-            break;
-        default:
+        case PC_EXPORT_JPEG: st = pc_encode_jpeg_meta(final, tmp_path, quality, &meta); break;
+        case PC_EXPORT_PNG:  st = pc_encode_png_file(final, tmp_path, opts->bit_depth, &meta); break;
+        case PC_EXPORT_TIFF: st = pc_encode_tiff_file(final, tmp_path, opts->bit_depth, &meta); break;
+        case PC_EXPORT_WEBP: st = pc_encode_webp_file(final, tmp_path, quality, &meta); break;
+        case PC_EXPORT_HEIC_HDR: {
+#ifdef __APPLE__
+            uint16_t *f16 = NULL;
+            int hw = 0, hh = 0;
+            st = pc_image_to_rgba16f(final, &f16, &hw, &hh);
+            if (st == PC_OK && f16) {
+                size_t bytes = (size_t)hw * (size_t)hh * 8;
+                CFDataRef data = CFDataCreate(kCFAllocatorDefault, (const UInt8 *)f16, (CFIndex)bytes);
+                CGDataProviderRef prov = data ? CGDataProviderCreateWithCFData(data) : NULL;
+                CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceExtendedLinearDisplayP3);
+                CGBitmapInfo bi = (CGBitmapInfo)kCGBitmapFloatComponents | (CGBitmapInfo)kCGBitmapByteOrder16Little | (CGBitmapInfo)kCGImageAlphaPremultipliedLast;
+                CGImageRef cg = (prov && cs) ? CGImageCreate((size_t)hw, (size_t)hh, 16, 64, (size_t)hw * 8, cs, bi, prov, NULL, false, kCGRenderingIntentDefault) : NULL;
+                CFStringRef url_str = CFStringCreateWithCString(kCFAllocatorDefault, tmp_path, kCFStringEncodingUTF8);
+                CFURLRef url = url_str ? CFURLCreateWithFileSystemPath(kCFAllocatorDefault, url_str, kCFURLPOSIXPathStyle, false) : NULL;
+                CGImageDestinationRef dest = url ? CGImageDestinationCreateWithURL(url, CFSTR("public.heic"), 1, NULL) : NULL;
+                if (cg && dest) {
+                    float qf = (float)quality / 100.0f;
+                    CFNumberRef qn = CFNumberCreate(kCFAllocatorDefault, kCFNumberFloatType, &qf);
+                    CFMutableDictionaryRef props = CFDictionaryCreateMutable(kCFAllocatorDefault, 1, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+                    if (qn && props) CFDictionarySetValue(props, kCGImageDestinationLossyCompressionQuality, qn);
+                    CGImageDestinationAddImage(dest, cg, props);
+                    st = CGImageDestinationFinalize(dest) ? PC_OK : PC_ERR_ENCODE;
+                    if (props) CFRelease(props);
+                    if (qn) CFRelease(qn);
+                } else {
+                    st = PC_ERR_ENCODE;
+                }
+                if (dest) CFRelease(dest);
+                if (url) CFRelease(url);
+                if (url_str) CFRelease(url_str);
+                if (cg) CGImageRelease(cg);
+                if (cs) CGColorSpaceRelease(cs);
+                if (prov) CGDataProviderRelease(prov);
+                if (data) CFRelease(data);
+                free(f16);
+            }
+#else
             st = PC_ERR_UNSUPPORTED;
+#endif
             break;
+        }
+        default:             st = PC_ERR_UNSUPPORTED; break;
     }
+    if (st == PC_OK && rename(tmp_path, dst_path) != 0) st = PC_ERR_IO;
+    if (st != PC_OK) unlink(tmp_path);
 
+    free(tmp_path);
+    free(icc);
+    free(exif_tiff);
     pc_image_free(work);
     return st;
 }
@@ -1602,6 +2021,8 @@ struct pc_zoom_source {
     int orientation;
     int display_w;
     int display_h;
+    int has_raw_meta;
+    pc_raw_zoom_meta_t raw_meta;
     pc_image_t *fallback_img;
 };
 
@@ -1614,45 +2035,17 @@ pc_status_t pc_zoom_source_open(const char *path, pc_zoom_source_t **out_src) {
     s->orientation = 1;
 
     if (pc_is_raw_extension(path)) {
-        unsigned char *bytes = NULL;
-        size_t len = 0;
-        int flip = 0;
-        if (pc_raw_extract_jpeg_thumb_bytes(path, &bytes, &len, &flip) == PC_OK && bytes && len > 0) {
-            int rw = 0, rh = 0, ori = 1;
-            if (pc_jpeg_probe_mem_header(bytes, len, &rw, &rh, &ori) == PC_OK) {
-                if (ori <= 1) {
-                    if (flip == 3) ori = 3;
-                    else if (flip == 5) ori = 6;
-                    else if (flip == 6) ori = 8;
-                }
-                int longest = rw > rh ? rw : rh;
-                if (longest >= 2400) {
-                    s->is_jpeg_mem = 1;
-                    s->jpeg_bytes = bytes;
-                    s->jpeg_len = len;
-                    s->raw_w = rw;
-                    s->raw_h = rh;
-                    s->orientation = ori;
-                    int swap = (ori >= 5 && ori <= 8);
-                    s->display_w = swap ? rh : rw;
-                    s->display_h = swap ? rw : rh;
-                    *out_src = s;
-                    return PC_OK;
-                }
-            }
-            free(bytes);
-        }
-
-        /* Fallback when RAW lacks a high-res embedded JPEG preview */
+        /* Always use true 16-bit linear LibRaw (matches Develop RAW geometry exactly, no camera JPEG warp) */
         pc_image_t *fb = NULL;
-        pc_status_t st = pc_raw_load_image(path, 3600, 1, &fb);
+        pc_status_t st = pc_raw_load_image_ex(path, 0, 1, &fb, &s->raw_meta);
         if (st != PC_OK || !fb) {
             free(s);
             return st != PC_OK ? st : PC_ERR_DECODE;
         }
         s->fallback_img = fb;
-        s->display_w = fb->width;
-        s->display_h = fb->height;
+        s->has_raw_meta = 1;
+        s->display_w = s->raw_meta.display_w > 0 ? s->raw_meta.display_w : fb->width;
+        s->display_h = s->raw_meta.display_h > 0 ? s->raw_meta.display_h : fb->height;
         *out_src = s;
         return PC_OK;
     }
@@ -1732,6 +2125,21 @@ pc_status_t pc_zoom_source_decode_roi(const pc_zoom_source_t *src,
     if (!src->fallback_img || !src->fallback_img->pixels) return PC_ERR_DECODE;
     const pc_image_t *fb = src->fallback_img;
     int fw = fb->width, fh = fb->height;
+
+    /* For deep zoom on high-MP RAW, demosaic exact full-resolution 16-bit Bayer cropbox on demand */
+    if (src->has_raw_meta && out_max_dim > 0 && src->display_w > fw + fw / 2) {
+        float half_roi_w = (x1 - x0) * (float)fw;
+        float half_roi_h = (y1 - y0) * (float)fh;
+        float half_roi_long = half_roi_w > half_roi_h ? half_roi_w : half_roi_h;
+        if (half_roi_long < (float)out_max_dim * 0.85f) {
+            pc_image_t *full_roi = NULL;
+            if (pc_raw_load_roi_fullres(&src->raw_meta, x0, y0, x1 - x0, y1 - y0, out_max_dim, &full_roi) == PC_OK && full_roi) {
+                *out_img = full_roi;
+                return PC_OK;
+            }
+        }
+    }
+
     int sx0 = pc_clampi((int)floorf(x0 * (float)fw), 0, fw - 1);
     int sy0 = pc_clampi((int)floorf(y0 * (float)fh), 0, fh - 1);
     int sx1 = pc_clampi((int)ceilf(x1 * (float)fw), sx0 + 1, fw);

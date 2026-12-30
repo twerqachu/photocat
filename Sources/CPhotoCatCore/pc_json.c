@@ -282,6 +282,83 @@ static void sb_write_params_fields(pc_strbuf_t *sb, const pc_edit_params_t *p) {
     sb_appendf(sb, "\"portrait_undereye\":%.5f,", (double)p->portrait_undereye);
     sb_appendf(sb, "\"portrait_face_light\":%.5f,", (double)p->portrait_face_light);
 
+    sb_appendf(sb, "\"cal_shadow_tint\":%.5f,", (double)p->cal_shadow_tint);
+    sb_appendf(sb, "\"cal_red_hue\":%.5f,", (double)p->cal_red_hue);
+    sb_appendf(sb, "\"cal_red_sat\":%.5f,", (double)p->cal_red_sat);
+    sb_appendf(sb, "\"cal_green_hue\":%.5f,", (double)p->cal_green_hue);
+    sb_appendf(sb, "\"cal_green_sat\":%.5f,", (double)p->cal_green_sat);
+    sb_appendf(sb, "\"cal_blue_hue\":%.5f,", (double)p->cal_blue_hue);
+    sb_appendf(sb, "\"cal_blue_sat\":%.5f,", (double)p->cal_blue_sat);
+
+    sb_appendf(sb, "\"point_colors\":[");
+    for (int i = 0; i < PC_MAX_POINT_COLORS; i++) {
+        const pc_point_color_t *pc = &p->point_colors[i];
+        sb_appendf(sb, "%s[%d,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f,%.4f]", i > 0 ? "," : "",
+                   pc->enabled, (double)pc->src_h, (double)pc->src_s, (double)pc->src_l,
+                   (double)pc->range, (double)pc->shift_h, (double)pc->shift_s, (double)pc->shift_l);
+    }
+    sb_appendf(sb, "],");
+
+    sb_appendf(sb, "\"masks\":[");
+    int mcnt = pc_clampi(p->mask_count, 0, PC_MAX_MASKS);
+    for (int i = 0; i < mcnt; i++) {
+        const pc_mask_layer_t *m = &p->masks[i];
+        sb_appendf(sb, "%s{\"id\":%u,\"enabled\":%d,\"type\":%d,\"inverted\":%d,\"combine_op\":%d,"
+                   "\"opacity\":%.3f,\"feather\":%.3f,\"x0\":%.4f,\"y0\":%.4f,\"x1\":%.4f,\"y1\":%.4f,"
+                   "\"rx\":%.4f,\"ry\":%.4f,\"range_min\":%.4f,\"range_max\":%.4f,"
+                   "\"range_hue\":%.3f,\"range_hue_width\":%.3f,"
+                   "\"exposure\":%.4f,\"contrast\":%.3f,\"highlights\":%.3f,\"shadows\":%.3f,"
+                   "\"temperature\":%.3f,\"tint\":%.3f,\"saturation\":%.3f,\"structure\":%.3f,"
+                   "\"sharpen\":%.3f,\"denoise\":%.3f,\"name\":",
+                   i > 0 ? "," : "", m->id, m->enabled, m->type, m->inverted, m->combine_op,
+                   (double)m->opacity, (double)m->feather, (double)m->x0, (double)m->y0,
+                   (double)m->x1, (double)m->y1, (double)m->rx, (double)m->ry,
+                   (double)m->range_min, (double)m->range_max, (double)m->range_hue, (double)m->range_hue_width,
+                   (double)m->exposure, (double)m->contrast, (double)m->highlights, (double)m->shadows,
+                   (double)m->temperature, (double)m->tint, (double)m->saturation, (double)m->structure,
+                   (double)m->sharpen, (double)m->denoise);
+        sb_append_json_str(sb, m->name);
+        sb_appendf(sb, ",\"strokes\":[");
+        int scnt = pc_clampi(m->stroke_count, 0, PC_MAX_MASK_STROKES);
+        for (int j = 0; j < scnt; j++) {
+            const pc_mask_stroke_t *ms = &m->strokes[j];
+            sb_appendf(sb, "%s[%.4f,%.4f,%.4f,%.3f,%d]", j > 0 ? "," : "",
+                       (double)ms->x, (double)ms->y, (double)ms->radius, (double)ms->feather, ms->erase);
+        }
+        sb_appendf(sb, "]}");
+    }
+    sb_appendf(sb, "],");
+
+    sb_appendf(sb, "\"lens_blur_amount\":%.4f,", (double)p->lens_blur_amount);
+    sb_appendf(sb, "\"lens_blur_focus_x\":%.4f,", (double)p->lens_blur_focus_x);
+    sb_appendf(sb, "\"lens_blur_focus_y\":%.4f,", (double)p->lens_blur_focus_y);
+    sb_appendf(sb, "\"lens_blur_focus_depth\":%.4f,", (double)p->lens_blur_focus_depth);
+    sb_appendf(sb, "\"lens_blur_focus_range\":%.4f,", (double)p->lens_blur_focus_range);
+    sb_appendf(sb, "\"lens_blur_bokeh_boost\":%.4f,", (double)p->lens_blur_bokeh_boost);
+
+    sb_appendf(sb, "\"erase_strokes\":[");
+    int ecnt = pc_clampi(p->erase_stroke_count, 0, PC_MAX_ERASE_STROKES);
+    for (int i = 0; i < ecnt; i++) {
+        const pc_erase_stroke_t *es = &p->erase_strokes[i];
+        sb_appendf(sb, "%s[%.4f,%.4f,%.4f]", i > 0 ? "," : "",
+                   (double)es->x, (double)es->y, (double)es->radius);
+    }
+    sb_appendf(sb, "],");
+
+    sb_appendf(sb, "\"ai_denoise_amount\":%.4f,", (double)p->ai_denoise_amount);
+    sb_appendf(sb, "\"optics_auto_profile\":%d,", p->optics_auto_profile);
+    sb_appendf(sb, "\"optics_profile_a\":%.6f,", (double)p->optics_profile_a);
+    sb_appendf(sb, "\"optics_profile_b\":%.6f,", (double)p->optics_profile_b);
+    sb_appendf(sb, "\"optics_profile_c\":%.6f,", (double)p->optics_profile_c);
+    sb_appendf(sb, "\"optics_profile_k1\":%.6f,", (double)p->optics_profile_k1);
+    sb_appendf(sb, "\"optics_profile_k2\":%.6f,", (double)p->optics_profile_k2);
+    sb_appendf(sb, "\"optics_profile_k3\":%.6f,", (double)p->optics_profile_k3);
+    sb_appendf(sb, "\"optics_profile_vr\":%.6f,", (double)p->optics_profile_vr);
+    sb_appendf(sb, "\"optics_profile_vb\":%.6f,", (double)p->optics_profile_vb);
+    sb_appendf(sb, "\"optics_profile_name\":");
+    sb_append_json_str(sb, p->optics_profile_name);
+    sb_appendf(sb, ",");
+
     sb_appendf(sb, "\"preset_amount\":%.5f", (double)p->preset_amount);
 }
 
@@ -486,6 +563,147 @@ static int parse_params_object(const char **p, pc_edit_params_t *out) {
                 out->heal_spot_count = idx;
             }
         } else if (strcmp(key, "lut_path") == 0) { parse_json_str(p, out->lut_path, sizeof(out->lut_path));
+        } else if (strcmp(key, "optics_profile_name") == 0) { parse_json_str(p, out->optics_profile_name, sizeof(out->optics_profile_name));
+        } else if (strcmp(key, "point_colors") == 0) {
+            skip_ws(p);
+            if (**p == '[') {
+                (*p)++;
+                int idx = 0;
+                while (**p) {
+                    skip_ws(p);
+                    if (**p == ']') { (*p)++; break; }
+                    float vals[8] = {0};
+                    if (parse_json_farr(p, vals, 8) && idx < PC_MAX_POINT_COLORS) {
+                        out->point_colors[idx].enabled = vals[0] != 0.0f ? 1 : 0;
+                        out->point_colors[idx].src_h = vals[1];
+                        out->point_colors[idx].src_s = vals[2];
+                        out->point_colors[idx].src_l = vals[3];
+                        out->point_colors[idx].range = vals[4] > 0.1f ? vals[4] : 45.0f;
+                        out->point_colors[idx].shift_h = vals[5];
+                        out->point_colors[idx].shift_s = vals[6];
+                        out->point_colors[idx].shift_l = vals[7];
+                        idx++;
+                    }
+                    skip_ws(p);
+                    if (**p == ',') (*p)++;
+                }
+            }
+        } else if (strcmp(key, "erase_strokes") == 0) {
+            skip_ws(p);
+            if (**p == '[') {
+                (*p)++;
+                int idx = 0;
+                while (**p) {
+                    skip_ws(p);
+                    if (**p == ']') { (*p)++; break; }
+                    float vals[3] = {0};
+                    if (parse_json_farr(p, vals, 3) && idx < PC_MAX_ERASE_STROKES) {
+                        out->erase_strokes[idx].x = vals[0];
+                        out->erase_strokes[idx].y = vals[1];
+                        out->erase_strokes[idx].radius = vals[2];
+                        idx++;
+                    }
+                    skip_ws(p);
+                    if (**p == ',') (*p)++;
+                }
+                out->erase_stroke_count = idx;
+            }
+        } else if (strcmp(key, "masks") == 0) {
+            skip_ws(p);
+            if (**p == '[') {
+                (*p)++;
+                int midx = 0;
+                while (**p) {
+                    skip_ws(p);
+                    if (**p == ']') { (*p)++; break; }
+                    if (**p == '{' && midx < PC_MAX_MASKS) {
+                        pc_mask_layer_t *m = &out->masks[midx];
+                        memset(m, 0, sizeof(*m));
+                        m->enabled = 1;
+                        m->opacity = 100.0f;
+                        m->feather = 40.0f;
+                        m->range_max = 1.0f;
+                        m->range_hue_width = 35.0f;
+                        (*p)++;
+                        while (**p) {
+                            skip_ws(p);
+                            if (**p == '}') { (*p)++; break; }
+                            char mkey[48];
+                            if (!parse_json_str(p, mkey, sizeof(mkey))) break;
+                            skip_ws(p);
+                            if (**p != ':') break;
+                            (*p)++;
+                            skip_ws(p);
+                            double mdv = 0;
+                            if (strcmp(mkey, "name") == 0) {
+                                parse_json_str(p, m->name, sizeof(m->name));
+                            } else if (strcmp(mkey, "strokes") == 0) {
+                                if (**p == '[') {
+                                    (*p)++;
+                                    int sidx = 0;
+                                    while (**p) {
+                                        skip_ws(p);
+                                        if (**p == ']') { (*p)++; break; }
+                                        float sv[5] = {0};
+                                        if (parse_json_farr(p, sv, 5) && sidx < PC_MAX_MASK_STROKES) {
+                                            m->strokes[sidx].x = sv[0];
+                                            m->strokes[sidx].y = sv[1];
+                                            m->strokes[sidx].radius = sv[2];
+                                            m->strokes[sidx].feather = sv[3];
+                                            m->strokes[sidx].erase = sv[4] != 0.0f ? 1 : 0;
+                                            sidx++;
+                                        }
+                                        skip_ws(p);
+                                        if (**p == ',') (*p)++;
+                                    }
+                                    m->stroke_count = sidx;
+                                } else {
+                                    skip_json_value(p);
+                                }
+                            } else if (parse_json_double(p, &mdv)) {
+                                float mv = (float)mdv;
+                                if (strcmp(mkey, "id") == 0) m->id = (uint32_t)mdv;
+                                else if (strcmp(mkey, "enabled") == 0) m->enabled = (int)mdv;
+                                else if (strcmp(mkey, "type") == 0) m->type = (int)mdv;
+                                else if (strcmp(mkey, "inverted") == 0) m->inverted = (int)mdv;
+                                else if (strcmp(mkey, "combine_op") == 0) m->combine_op = (int)mdv;
+                                else if (strcmp(mkey, "opacity") == 0) m->opacity = mv;
+                                else if (strcmp(mkey, "feather") == 0) m->feather = mv;
+                                else if (strcmp(mkey, "x0") == 0) m->x0 = mv;
+                                else if (strcmp(mkey, "y0") == 0) m->y0 = mv;
+                                else if (strcmp(mkey, "x1") == 0) m->x1 = mv;
+                                else if (strcmp(mkey, "y1") == 0) m->y1 = mv;
+                                else if (strcmp(mkey, "rx") == 0) m->rx = mv;
+                                else if (strcmp(mkey, "ry") == 0) m->ry = mv;
+                                else if (strcmp(mkey, "range_min") == 0) m->range_min = mv;
+                                else if (strcmp(mkey, "range_max") == 0) m->range_max = mv;
+                                else if (strcmp(mkey, "range_hue") == 0) m->range_hue = mv;
+                                else if (strcmp(mkey, "range_hue_width") == 0) m->range_hue_width = mv;
+                                else if (strcmp(mkey, "exposure") == 0) m->exposure = mv;
+                                else if (strcmp(mkey, "contrast") == 0) m->contrast = mv;
+                                else if (strcmp(mkey, "highlights") == 0) m->highlights = mv;
+                                else if (strcmp(mkey, "shadows") == 0) m->shadows = mv;
+                                else if (strcmp(mkey, "temperature") == 0) m->temperature = mv;
+                                else if (strcmp(mkey, "tint") == 0) m->tint = mv;
+                                else if (strcmp(mkey, "saturation") == 0) m->saturation = mv;
+                                else if (strcmp(mkey, "structure") == 0) m->structure = mv;
+                                else if (strcmp(mkey, "sharpen") == 0) m->sharpen = mv;
+                                else if (strcmp(mkey, "denoise") == 0) m->denoise = mv;
+                            } else {
+                                skip_json_value(p);
+                            }
+                            skip_ws(p);
+                            if (**p == ',') (*p)++;
+                        }
+                        midx++;
+                    } else {
+                        skip_json_value(p);
+                    }
+                    skip_ws(p);
+                    if (**p == ',') (*p)++;
+                }
+                out->mask_count = midx;
+            }
         } else if (parse_json_double(p, &dv)) {
             float v = (float)dv;
             if (strcmp(key, "exposure") == 0) out->exposure = v;
@@ -629,6 +847,29 @@ static int parse_params_object(const char **p, pc_edit_params_t *out) {
             else if (strcmp(key, "rsfnet_style") == 0) out->rsfnet_style = (int)dv;
             else if (strcmp(key, "rsfnet_amount") == 0) out->rsfnet_amount = v;
             else if (strcmp(key, "ai_sliders_applied") == 0) out->ai_sliders_applied = ((int)dv != 0) ? 1 : 0;
+            else if (strcmp(key, "cal_shadow_tint") == 0) out->cal_shadow_tint = v;
+            else if (strcmp(key, "cal_red_hue") == 0) out->cal_red_hue = v;
+            else if (strcmp(key, "cal_red_sat") == 0) out->cal_red_sat = v;
+            else if (strcmp(key, "cal_green_hue") == 0) out->cal_green_hue = v;
+            else if (strcmp(key, "cal_green_sat") == 0) out->cal_green_sat = v;
+            else if (strcmp(key, "cal_blue_hue") == 0) out->cal_blue_hue = v;
+            else if (strcmp(key, "cal_blue_sat") == 0) out->cal_blue_sat = v;
+            else if (strcmp(key, "lens_blur_amount") == 0) out->lens_blur_amount = v;
+            else if (strcmp(key, "lens_blur_focus_x") == 0) out->lens_blur_focus_x = v;
+            else if (strcmp(key, "lens_blur_focus_y") == 0) out->lens_blur_focus_y = v;
+            else if (strcmp(key, "lens_blur_focus_depth") == 0) out->lens_blur_focus_depth = v;
+            else if (strcmp(key, "lens_blur_focus_range") == 0) out->lens_blur_focus_range = v;
+            else if (strcmp(key, "lens_blur_bokeh_boost") == 0) out->lens_blur_bokeh_boost = v;
+            else if (strcmp(key, "ai_denoise_amount") == 0) out->ai_denoise_amount = v;
+            else if (strcmp(key, "optics_auto_profile") == 0) out->optics_auto_profile = (int)dv;
+            else if (strcmp(key, "optics_profile_a") == 0) out->optics_profile_a = v;
+            else if (strcmp(key, "optics_profile_b") == 0) out->optics_profile_b = v;
+            else if (strcmp(key, "optics_profile_c") == 0) out->optics_profile_c = v;
+            else if (strcmp(key, "optics_profile_k1") == 0) out->optics_profile_k1 = v;
+            else if (strcmp(key, "optics_profile_k2") == 0) out->optics_profile_k2 = v;
+            else if (strcmp(key, "optics_profile_k3") == 0) out->optics_profile_k3 = v;
+            else if (strcmp(key, "optics_profile_vr") == 0) out->optics_profile_vr = v;
+            else if (strcmp(key, "optics_profile_vb") == 0) out->optics_profile_vb = v;
             else if (strcmp(key, "preset_amount") == 0) out->preset_amount = v;
         } else {
             skip_json_value(p);

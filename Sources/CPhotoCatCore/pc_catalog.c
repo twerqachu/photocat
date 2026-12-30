@@ -224,6 +224,116 @@ static void pc_ensure_ai_columns(sqlite3 *db) {
     pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_ai_quality ON photos(ai_quality_bucket);");
 }
 
+static void pc_ensure_virtual_copy_columns(sqlite3 *db) {
+    /* Rebuild photos table once if path has a single-column UNIQUE constraint so virtual copies share path */
+    int needs_rebuild = 0;
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(db, "SELECT sql FROM sqlite_master WHERE type='table' AND name='photos';", -1, &stmt, NULL) == SQLITE_OK) {
+        if (sqlite3_step(stmt) == SQLITE_ROW) {
+            const char *ddl = (const char *)sqlite3_column_text(stmt, 0);
+            if (ddl && strstr(ddl, "path TEXT UNIQUE") != NULL) {
+                needs_rebuild = 1;
+            }
+        }
+        sqlite3_finalize(stmt);
+    }
+
+    if (needs_rebuild) {
+        pc_exec_sql(db, "PRAGMA foreign_keys=OFF; BEGIN TRANSACTION;");
+        const char *new_ddl =
+            "CREATE TABLE photos_v2 ("
+            "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+            "  path TEXT NOT NULL,"
+            "  folder_path TEXT NOT NULL,"
+            "  filename TEXT NOT NULL,"
+            "  format_name TEXT NOT NULL,"
+            "  is_raw INTEGER DEFAULT 0,"
+            "  width INTEGER DEFAULT 0,"
+            "  height INTEGER DEFAULT 0,"
+            "  file_size INTEGER DEFAULT 0,"
+            "  mtime INTEGER DEFAULT 0,"
+            "  camera_make TEXT DEFAULT '',"
+            "  camera_model TEXT DEFAULT '',"
+            "  lens_model TEXT DEFAULT '',"
+            "  iso INTEGER DEFAULT 0,"
+            "  exposure_time REAL DEFAULT 0,"
+            "  aperture REAL DEFAULT 0,"
+            "  focal_length REAL DEFAULT 0,"
+            "  date_taken TEXT DEFAULT '',"
+            "  rating INTEGER DEFAULT 0,"
+            "  flag INTEGER DEFAULT 0,"
+            "  is_favorite INTEGER DEFAULT 0,"
+            "  is_edited INTEGER DEFAULT 0,"
+            "  active_preset_id INTEGER DEFAULT 0,"
+            "  preset_amount REAL DEFAULT 1.0,"
+            "  edits_json TEXT DEFAULT '',"
+            "  thumb_path TEXT DEFAULT '',"
+            "  added_at INTEGER DEFAULT 0,"
+            "  has_gps INTEGER DEFAULT 0,"
+            "  gps_lat REAL DEFAULT 0,"
+            "  gps_lon REAL DEFAULT 0,"
+            "  geo_source INTEGER DEFAULT 0,"
+            "  geo_confidence REAL DEFAULT 0,"
+            "  location_country TEXT DEFAULT '',"
+            "  location_city TEXT DEFAULT '',"
+            "  location_label TEXT DEFAULT '',"
+            "  ai_analyzed INTEGER DEFAULT 0,"
+            "  ai_category TEXT DEFAULT '',"
+            "  ai_tags TEXT DEFAULT '',"
+            "  ai_lighting TEXT DEFAULT '',"
+            "  ai_face_count INTEGER DEFAULT 0,"
+            "  ai_eyes_closed INTEGER DEFAULT 0,"
+            "  ai_sharpness REAL DEFAULT 0,"
+            "  ai_aesthetic REAL DEFAULT 0,"
+            "  ai_quality_bucket TEXT DEFAULT '',"
+            "  ai_burst_group INTEGER DEFAULT 0,"
+            "  ai_is_burst_best INTEGER DEFAULT 0,"
+            "  parent_photo_id INTEGER DEFAULT 0,"
+            "  copy_name TEXT DEFAULT '',"
+            "  UNIQUE(path, copy_name)"
+            ");";
+        if (pc_exec_sql(db, new_ddl) == PC_OK) {
+            const char *copy_sql =
+                "INSERT INTO photos_v2 ("
+                "  id, path, folder_path, filename, format_name, is_raw, width, height, file_size, mtime,"
+                "  camera_make, camera_model, lens_model, iso, exposure_time, aperture, focal_length, date_taken,"
+                "  rating, flag, is_favorite, is_edited, active_preset_id, preset_amount, edits_json, thumb_path, added_at,"
+                "  has_gps, gps_lat, gps_lon, geo_source, geo_confidence, location_country, location_city, location_label,"
+                "  ai_analyzed, ai_category, ai_tags, ai_lighting, ai_face_count, ai_eyes_closed,"
+                "  ai_sharpness, ai_aesthetic, ai_quality_bucket, ai_burst_group, ai_is_burst_best"
+                ") SELECT "
+                "  id, path, folder_path, filename, format_name, is_raw, width, height, file_size, mtime,"
+                "  camera_make, camera_model, lens_model, iso, exposure_time, aperture, focal_length, date_taken,"
+                "  rating, flag, is_favorite, is_edited, active_preset_id, preset_amount, edits_json, thumb_path, added_at,"
+                "  has_gps, gps_lat, gps_lon, geo_source, geo_confidence, location_country, location_city, location_label,"
+                "  ai_analyzed, ai_category, ai_tags, ai_lighting, ai_face_count, ai_eyes_closed,"
+                "  ai_sharpness, ai_aesthetic, ai_quality_bucket, ai_burst_group, ai_is_burst_best"
+                " FROM photos;";
+            if (pc_exec_sql(db, copy_sql) == PC_OK) {
+                pc_exec_sql(db, "DROP TABLE photos; ALTER TABLE photos_v2 RENAME TO photos;");
+                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder_path);");
+                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_added ON photos(added_at DESC);");
+                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_location ON photos(location_label);");
+                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_ai_category ON photos(ai_category);");
+                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_ai_quality ON photos(ai_quality_bucket);");
+                pc_exec_sql(db, "COMMIT;");
+            } else {
+                pc_exec_sql(db, "ROLLBACK;");
+            }
+        } else {
+            pc_exec_sql(db, "ROLLBACK;");
+        }
+        pc_exec_sql(db, "PRAGMA foreign_keys=ON;");
+    }
+
+    if (!pc_table_has_column(db, "photos", "parent_photo_id")) {
+        pc_exec_sql(db, "ALTER TABLE photos ADD COLUMN parent_photo_id INTEGER DEFAULT 0;");
+    }
+    if (!pc_table_has_column(db, "photos", "copy_name")) {
+        pc_exec_sql(db, "ALTER TABLE photos ADD COLUMN copy_name TEXT DEFAULT '';");
+    }
+}
+
 /* ============================================================================
  * Seed 24 Luminar Neo-style Built-in Presets across 6 collections
  * ============================================================================ */
@@ -418,6 +528,7 @@ pc_status_t pc_catalog_open(const char *db_path, const char *thumb_dir, pc_catal
     }
     pc_ensure_geo_columns(cat->db);
     pc_ensure_ai_columns(cat->db);
+    pc_ensure_virtual_copy_columns(cat->db);
     pc_seed_builtin_presets(cat);
     *out_cat = cat;
     return PC_OK;
@@ -453,8 +564,10 @@ pc_status_t pc_prepare_import(const char *path,
     if (!pc_is_supported_extension(path)) return PC_ERR_UNSUPPORTED;
 
     pc_make_thumb_path_in(thumb_dir, path, out_thumb_path, thumb_path_cap);
-    int64_t tsz = 0;
-    int need_thumb = (pc_file_stat(out_thumb_path, &tsz, NULL) != 0 || tsz == 0);
+    /* Regenerate when the source file changed after the thumbnail was made */
+    int64_t tsz = 0, tmt = 0, smt = 0;
+    int need_thumb = (pc_file_stat(out_thumb_path, &tsz, &tmt) != 0 || tsz == 0 ||
+                      (pc_file_stat(path, NULL, &smt) == 0 && smt > tmt));
 
     pc_image_t *thumb = NULL;
     pc_status_t st = PC_OK;
@@ -493,10 +606,13 @@ pc_status_t pc_catalog_upsert_prepared(pc_catalog_t *cat,
     const char *sql =
         "INSERT INTO photos (path, folder_path, filename, format_name, is_raw, width, height, file_size, mtime,"
         " camera_make, camera_model, lens_model, iso, exposure_time, aperture, focal_length, date_taken,"
-        " thumb_path, added_at, has_gps, gps_lat, gps_lon, geo_source, geo_confidence)"
-        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
-        " ON CONFLICT(path) DO UPDATE SET"
+        " thumb_path, added_at, has_gps, gps_lat, gps_lon, geo_source, geo_confidence, copy_name)"
+        " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')"
+        " ON CONFLICT(path, copy_name) DO UPDATE SET"
         " width=excluded.width, height=excluded.height, file_size=excluded.file_size, mtime=excluded.mtime,"
+        " format_name=excluded.format_name, camera_make=excluded.camera_make, camera_model=excluded.camera_model,"
+        " lens_model=excluded.lens_model, iso=excluded.iso, exposure_time=excluded.exposure_time,"
+        " aperture=excluded.aperture, focal_length=excluded.focal_length, date_taken=excluded.date_taken,"
         " thumb_path=excluded.thumb_path,"
         " has_gps=CASE WHEN excluded.has_gps=1 THEN 1 ELSE photos.has_gps END,"
         " gps_lat=CASE WHEN excluded.has_gps=1 THEN excluded.gps_lat ELSE photos.gps_lat END,"
@@ -538,7 +654,7 @@ pc_status_t pc_catalog_upsert_prepared(pc_catalog_t *cat,
 
     if (out_photo_id) {
         sqlite3_stmt *qs = NULL;
-        if (sqlite3_prepare_v2(cat->db, "SELECT id FROM photos WHERE path=?;", -1, &qs, NULL) == SQLITE_OK) {
+        if (sqlite3_prepare_v2(cat->db, "SELECT id FROM photos WHERE path=? AND copy_name='';", -1, &qs, NULL) == SQLITE_OK) {
             sqlite3_bind_text(qs, 1, path, -1, SQLITE_TRANSIENT);
             if (sqlite3_step(qs) == SQLITE_ROW) {
                 *out_photo_id = sqlite3_column_int64(qs, 0);
@@ -672,6 +788,8 @@ static void pc_read_photo_row(sqlite3_stmt *stmt, pc_photo_record_t *r) {
     pc_copy_str(r->ai_quality_bucket, sizeof(r->ai_quality_bucket), (const char *)sqlite3_column_text(stmt, 42));
     r->ai_burst_group = sqlite3_column_int(stmt, 43);
     r->ai_is_burst_best = sqlite3_column_int(stmt, 44);
+    r->parent_photo_id = sqlite3_column_int64(stmt, 45);
+    pc_copy_str(r->copy_name, sizeof(r->copy_name), (const char *)sqlite3_column_text(stmt, 46));
 }
 
 #define PHOTO_SELECT_COLS \
@@ -680,7 +798,8 @@ static void pc_read_photo_row(sqlite3_stmt *stmt, pc_photo_record_t *r) {
     " p.rating, p.flag, p.is_favorite, p.is_edited, p.active_preset_id, p.preset_amount, p.thumb_path, p.added_at," \
     " p.has_gps, p.gps_lat, p.gps_lon, p.geo_source, p.geo_confidence, p.location_country, p.location_city, p.location_label," \
     " p.ai_analyzed, p.ai_category, p.ai_tags, p.ai_lighting, p.ai_face_count, p.ai_eyes_closed," \
-    " p.ai_sharpness, p.ai_aesthetic, p.ai_quality_bucket, p.ai_burst_group, p.ai_is_burst_best"
+    " p.ai_sharpness, p.ai_aesthetic, p.ai_quality_bucket, p.ai_burst_group, p.ai_is_burst_best," \
+    " p.parent_photo_id, p.copy_name"
 
 pc_status_t pc_catalog_query_photos(pc_catalog_t *cat,
                                     const pc_photo_query_t *q,
@@ -753,25 +872,48 @@ pc_status_t pc_catalog_query_photos(pc_catalog_t *cat,
         }
     }
 
+    if (q->view == PC_VIEW_RECENT) {
+        /* The 40 newest imports, whatever order they are then shown in */
+        len += (size_t)snprintf(sql + len, sizeof(sql) - len,
+                                " AND p.id IN (SELECT id FROM photos ORDER BY added_at DESC, id DESC LIMIT 40)");
+    }
+
     if (dup_order) {
         len += (size_t)snprintf(sql + len, sizeof(sql) - len,
                                 " ORDER BY p.ai_burst_group ASC, p.ai_is_burst_best DESC, p.ai_aesthetic DESC, p.id DESC");
     } else {
-        const char *order_col = "p.added_at";
+        const char *dir = q->sort_desc ? "DESC" : "ASC";
         switch (q->sort_field) {
-            case PC_SORT_DATE_TAKEN: order_col = "CASE WHEN p.date_taken='' THEN '0' ELSE p.date_taken END"; break;
-            case PC_SORT_NAME: order_col = "p.filename COLLATE NOCASE"; break;
-            case PC_SORT_RATING: order_col = "p.rating"; break;
-            case PC_SORT_SIZE: order_col = "p.file_size"; break;
-            default: order_col = "p.added_at"; break;
+            case PC_SORT_DATE_TAKEN:
+                len += (size_t)snprintf(sql + len, sizeof(sql) - len,
+                    " ORDER BY CASE WHEN p.date_taken='' THEN 1 ELSE 0 END ASC,"
+                    " p.date_taken %s, p.filename COLLATE NOCASE %s, p.id %s",
+                    dir, dir, dir);
+                break;
+            case PC_SORT_NAME:
+                len += (size_t)snprintf(sql + len, sizeof(sql) - len,
+                    " ORDER BY p.filename COLLATE NOCASE %s, p.date_taken %s, p.id %s",
+                    dir, dir, dir);
+                break;
+            case PC_SORT_RATING:
+                len += (size_t)snprintf(sql + len, sizeof(sql) - len,
+                    " ORDER BY p.rating %s, CASE WHEN p.date_taken='' THEN 1 ELSE 0 END ASC,"
+                    " p.date_taken DESC, p.filename COLLATE NOCASE ASC, p.id DESC",
+                    dir);
+                break;
+            case PC_SORT_SIZE:
+                len += (size_t)snprintf(sql + len, sizeof(sql) - len,
+                    " ORDER BY p.file_size %s, p.filename COLLATE NOCASE ASC, p.id %s",
+                    dir, dir);
+                break;
+            default: /* PC_SORT_ADDED */
+                len += (size_t)snprintf(sql + len, sizeof(sql) - len,
+                    " ORDER BY p.added_at %s, CASE WHEN p.date_taken='' THEN 1 ELSE 0 END ASC,"
+                    " p.date_taken %s, p.filename COLLATE NOCASE %s, p.id %s",
+                    dir, dir, dir, dir);
+                break;
         }
-        len += (size_t)snprintf(sql + len, sizeof(sql) - len, " ORDER BY %s %s, p.id DESC",
-                                order_col, q->sort_desc ? "DESC" : "ASC");
     }
-    if (q->view == PC_VIEW_RECENT) {
-        snprintf(sql + len, sizeof(sql) - len, " LIMIT 40");
-    }
-
     sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(cat->db, sql, -1, &stmt, NULL) != SQLITE_OK) return PC_ERR_DB;
 
@@ -1721,5 +1863,147 @@ pc_status_t pc_catalog_get_ai_summary(pc_catalog_t *cat, pc_ai_summary_t *out_su
         out_summary->burst_groups_count = sqlite3_column_int(stmt, 5);
     }
     sqlite3_finalize(stmt);
+    return PC_OK;
+}
+
+/* Consistent copy of the live database, WAL included. Written beside the target, then renamed. */
+pc_status_t pc_catalog_backup(pc_catalog_t *cat, const char *dst_path) {
+    if (!cat || !cat->db || !dst_path) return PC_ERR_INVALID_ARG;
+    char tmp[1200];
+    if (snprintf(tmp, sizeof(tmp), "%s.partial", dst_path) >= (int)sizeof(tmp)) return PC_ERR_INVALID_ARG;
+    remove(tmp);
+    sqlite3 *dst = NULL;
+    int ok = sqlite3_open(tmp, &dst) == SQLITE_OK;
+    if (ok) {
+        sqlite3_backup *b = sqlite3_backup_init(dst, "main", cat->db, "main");
+        ok = b != NULL && sqlite3_backup_step(b, -1) == SQLITE_DONE;
+        if (b && sqlite3_backup_finish(b) != SQLITE_OK) ok = 0;
+    }
+    if (sqlite3_close(dst) != SQLITE_OK) ok = 0;
+    if (ok && rename(tmp, dst_path) == 0) return PC_OK;
+    remove(tmp);
+    return PC_ERR_IO;
+}
+
+pc_status_t pc_catalog_create_virtual_copy(pc_catalog_t *cat, int64_t photo_id,
+                                           const char *copy_name, int64_t *out_copy_id) {
+    if (!cat || !cat->db || photo_id <= 0) return PC_ERR_INVALID_ARG;
+    if (out_copy_id) *out_copy_id = 0;
+
+    pc_photo_record_t src;
+    memset(&src, 0, sizeof(src));
+    pc_status_t st = pc_catalog_get_photo(cat, photo_id, &src);
+    if (st != PC_OK) return st;
+
+    int64_t root_id = src.parent_photo_id > 0 ? src.parent_photo_id : src.id;
+    int existing_copies = 0;
+    sqlite3_stmt *cs = NULL;
+    if (sqlite3_prepare_v2(cat->db, "SELECT COUNT(*) FROM photos WHERE path=? AND copy_name!='';", -1, &cs, NULL) == SQLITE_OK) {
+        sqlite3_bind_text(cs, 1, src.path, -1, SQLITE_TRANSIENT);
+        if (sqlite3_step(cs) == SQLITE_ROW) existing_copies = sqlite3_column_int(cs, 0);
+        sqlite3_finalize(cs);
+    }
+
+    char name_buf[64];
+    if (copy_name && copy_name[0] != '\0') {
+        pc_copy_str(name_buf, sizeof(name_buf), copy_name);
+    } else {
+        snprintf(name_buf, sizeof(name_buf), "Copy %d", existing_copies + 1);
+    }
+
+    /* Copy edits_json and active preset state from source row */
+    char *edits_copy = NULL;
+    sqlite3_stmt *es = NULL;
+    if (sqlite3_prepare_v2(cat->db, "SELECT edits_json FROM photos WHERE id=?;", -1, &es, NULL) == SQLITE_OK) {
+        sqlite3_bind_int64(es, 1, photo_id);
+        if (sqlite3_step(es) == SQLITE_ROW) {
+            const char *ej = (const char *)sqlite3_column_text(es, 0);
+            if (ej) {
+                size_t len = strlen(ej);
+                edits_copy = (char *)malloc(len + 1);
+                if (edits_copy) memcpy(edits_copy, ej, len + 1);
+            }
+        }
+        sqlite3_finalize(es);
+    }
+
+    const char *ins =
+        "INSERT INTO photos ("
+        "  path, folder_path, filename, format_name, is_raw, width, height, file_size, mtime,"
+        "  camera_make, camera_model, lens_model, iso, exposure_time, aperture, focal_length, date_taken,"
+        "  rating, flag, is_favorite, is_edited, active_preset_id, preset_amount, edits_json, thumb_path, added_at,"
+        "  has_gps, gps_lat, gps_lon, geo_source, geo_confidence, location_country, location_city, location_label,"
+        "  ai_analyzed, ai_category, ai_tags, ai_lighting, ai_face_count, ai_eyes_closed,"
+        "  ai_sharpness, ai_aesthetic, ai_quality_bucket, ai_burst_group, ai_is_burst_best,"
+        "  parent_photo_id, copy_name"
+        ") VALUES ("
+        "  ?,?,?,?,?,?,?,?,?,"
+        "  ?,?,?,?,?,?,?,?,"
+        "  ?,?,?,?,?,?,?,?,?,"
+        "  ?,?,?,?,?,?,?,?,"
+        "  ?,?,?,?,?,?,"
+        "  ?,?,?,?,?,"
+        "  ?,?"
+        ");";
+
+    sqlite3_stmt *stmt = NULL;
+    if (sqlite3_prepare_v2(cat->db, ins, -1, &stmt, NULL) != SQLITE_OK) {
+        free(edits_copy);
+        return PC_ERR_DB;
+    }
+
+    sqlite3_bind_text(stmt, 1, src.path, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 2, src.folder_path, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 3, src.filename, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 4, src.format_name, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 5, src.is_raw);
+    sqlite3_bind_int(stmt, 6, src.width);
+    sqlite3_bind_int(stmt, 7, src.height);
+    sqlite3_bind_int64(stmt, 8, src.file_size);
+    sqlite3_bind_int64(stmt, 9, src.mtime);
+    sqlite3_bind_text(stmt, 10, src.camera_make, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 11, src.camera_model, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 12, src.lens_model, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 13, src.iso);
+    sqlite3_bind_double(stmt, 14, src.exposure_time);
+    sqlite3_bind_double(stmt, 15, src.aperture);
+    sqlite3_bind_double(stmt, 16, src.focal_length);
+    sqlite3_bind_text(stmt, 17, src.date_taken, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 18, src.rating);
+    sqlite3_bind_int(stmt, 19, src.flag);
+    sqlite3_bind_int(stmt, 20, src.is_favorite);
+    sqlite3_bind_int(stmt, 21, src.is_edited);
+    sqlite3_bind_int64(stmt, 22, src.active_preset_id);
+    sqlite3_bind_double(stmt, 23, (double)src.preset_amount);
+    sqlite3_bind_text(stmt, 24, edits_copy ? edits_copy : "", -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 25, src.thumb_path, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int64(stmt, 26, (int64_t)time(NULL));
+    sqlite3_bind_int(stmt, 27, src.has_gps);
+    sqlite3_bind_double(stmt, 28, src.gps_lat);
+    sqlite3_bind_double(stmt, 29, src.gps_lon);
+    sqlite3_bind_int(stmt, 30, src.geo_source);
+    sqlite3_bind_double(stmt, 31, (double)src.geo_confidence);
+    sqlite3_bind_text(stmt, 32, src.location_country, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 33, src.location_city, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 34, src.location_label, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 35, src.ai_analyzed);
+    sqlite3_bind_text(stmt, 36, src.ai_category, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 37, src.ai_tags, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_text(stmt, 38, src.ai_lighting, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 39, src.ai_face_count);
+    sqlite3_bind_int(stmt, 40, src.ai_eyes_closed);
+    sqlite3_bind_double(stmt, 41, (double)src.ai_sharpness);
+    sqlite3_bind_double(stmt, 42, (double)src.ai_aesthetic);
+    sqlite3_bind_text(stmt, 43, src.ai_quality_bucket, -1, SQLITE_TRANSIENT);
+    sqlite3_bind_int(stmt, 44, src.ai_burst_group);
+    sqlite3_bind_int(stmt, 45, src.ai_is_burst_best);
+    sqlite3_bind_int64(stmt, 46, root_id);
+    sqlite3_bind_text(stmt, 47, name_buf, -1, SQLITE_TRANSIENT);
+
+    int rc = sqlite3_step(stmt);
+    sqlite3_finalize(stmt);
+    free(edits_copy);
+    if (rc != SQLITE_DONE) return PC_ERR_DB;
+    if (out_copy_id) *out_copy_id = sqlite3_last_insert_rowid(cat->db);
     return PC_OK;
 }

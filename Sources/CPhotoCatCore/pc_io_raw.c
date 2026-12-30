@@ -339,8 +339,14 @@ static void pc_percentiles_linear_luma(const pc_image_t *img, int is_linear_scal
 }
 
 pc_status_t pc_raw_load_image(const char *path, int max_dim, int half_size, pc_image_t **out_img) {
+    return pc_raw_load_image_ex(path, max_dim, half_size, out_img, NULL);
+}
+
+pc_status_t pc_raw_load_image_ex(const char *path, int max_dim, int half_size,
+                                 pc_image_t **out_img, pc_raw_zoom_meta_t *out_meta) {
     if (!path || !out_img) return PC_ERR_INVALID_ARG;
     *out_img = NULL;
+    if (out_meta) memset(out_meta, 0, sizeof(*out_meta));
 
     libraw_data_t *lr = libraw_init(0);
     if (!lr) return PC_ERR_MEMORY;
@@ -369,20 +375,25 @@ pc_status_t pc_raw_load_image(const char *path, int max_dim, int half_size, pc_i
 
     /* Apply camera inset cropbox to remove optical-black sensor border (e.g. Sony A7CR) */
     const libraw_image_sizes_t *sz = &lr->sizes;
+    int cleft = 0, ctop = 0;
+    int cw = sz->iwidth > 0 ? (int)sz->iwidth : (int)sz->width;
+    int ch = sz->iheight > 0 ? (int)sz->iheight : (int)sz->height;
     if (sz->raw_inset_crops[0].cwidth > 0 && sz->raw_inset_crops[0].cheight > 0) {
-        int cleft = (int)sz->raw_inset_crops[0].cleft;
-        int ctop = (int)sz->raw_inset_crops[0].ctop;
-        int cw = (int)sz->raw_inset_crops[0].cwidth;
-        int ch = (int)sz->raw_inset_crops[0].cheight;
-        if (cleft >= 0 && ctop >= 0 &&
-            (sz->raw_width == 0 || cleft + cw <= sz->raw_width) &&
-            (sz->raw_height == 0 || ctop + ch <= sz->raw_height)) {
+        int il = (int)sz->raw_inset_crops[0].cleft;
+        int it = (int)sz->raw_inset_crops[0].ctop;
+        int iw = (int)sz->raw_inset_crops[0].cwidth;
+        int ih = (int)sz->raw_inset_crops[0].cheight;
+        if (il >= 0 && it >= 0 &&
+            (sz->raw_width == 0 || il + iw <= sz->raw_width) &&
+            (sz->raw_height == 0 || it + ih <= sz->raw_height)) {
+            cleft = il; ctop = it; cw = iw; ch = ih;
             lr->params.cropbox[0] = (unsigned int)cleft;
             lr->params.cropbox[1] = (unsigned int)ctop;
             lr->params.cropbox[2] = (unsigned int)cw;
             lr->params.cropbox[3] = (unsigned int)ch;
         }
     }
+    int flip = sz->flip;
 
     /* Extract embedded camera JPEG p50/p92 linear luma to match neutral preview exposure */
     float p50_jpg = 0.0f, p92_jpg = 0.0f;
@@ -449,7 +460,142 @@ pc_status_t pc_raw_load_image(const char *path, int max_dim, int half_size, pc_i
     pc_parallel_rows(img->height, pc_raw_scale_rows, &sctx);
     img->is_linear = 1;
 
+    if (out_meta) {
+        pc_copy_str(out_meta->path, sizeof(out_meta->path), path);
+        out_meta->cleft = cleft;
+        out_meta->ctop = ctop;
+        out_meta->cwidth = cw;
+        out_meta->cheight = ch;
+        out_meta->flip = flip;
+        int swap = (flip == 5 || flip == 6);
+        out_meta->display_w = swap ? ch : cw;
+        out_meta->display_h = swap ? cw : ch;
+        out_meta->total_scale = total_scale;
+    }
+
     st = pc_scale_if_needed(&img, max_dim);
+    if (st != PC_OK) {
+        pc_image_free(img);
+        return st;
+    }
+
+    *out_img = img;
+    return PC_OK;
+}
+
+static void pc_inv_libraw_flip_uv(int flip, float u, float v, float *ru, float *rv) {
+    switch (flip) {
+        case 3: *ru = 1.0f - u; *rv = 1.0f - v; break;
+        case 5: *ru = 1.0f - v; *rv = u; break;        /* 90 deg CCW */
+        case 6: *ru = v; *rv = 1.0f - u; break;        /* 90 deg CW */
+        default: *ru = u; *rv = v; break;
+    }
+}
+
+pc_status_t pc_raw_load_roi_fullres(const pc_raw_zoom_meta_t *meta,
+                                    float norm_x, float norm_y,
+                                    float norm_w, float norm_h,
+                                    int out_max_dim,
+                                    pc_image_t **out_img) {
+    if (!meta || meta->path[0] == '\0' || meta->cwidth < 16 || meta->cheight < 16 || !out_img) {
+        return PC_ERR_INVALID_ARG;
+    }
+    *out_img = NULL;
+
+    float u0 = pc_clampf(norm_x, 0.0f, 1.0f);
+    float v0 = pc_clampf(norm_y, 0.0f, 1.0f);
+    float u1 = pc_clampf(norm_x + norm_w, 0.0f, 1.0f);
+    float v1 = pc_clampf(norm_y + norm_h, 0.0f, 1.0f);
+    if (u1 <= u0 + 1e-5f || v1 <= v0 + 1e-5f) return PC_ERR_INVALID_ARG;
+
+    float cu[4] = { u0, u1, u0, u1 };
+    float cv[4] = { v0, v0, v1, v1 };
+    float ru0 = 1.0f, rv0 = 1.0f, ru1 = 0.0f, rv1 = 0.0f;
+    for (int i = 0; i < 4; i++) {
+        float rx = 0.0f, ry = 0.0f;
+        pc_inv_libraw_flip_uv(meta->flip, cu[i], cv[i], &rx, &ry);
+        if (rx < ru0) ru0 = rx;
+        if (rx > ru1) ru1 = rx;
+        if (ry < rv0) rv0 = ry;
+        if (ry > rv1) rv1 = ry;
+    }
+    ru0 = pc_clampf(ru0, 0.0f, 1.0f);
+    rv0 = pc_clampf(rv0, 0.0f, 1.0f);
+    ru1 = pc_clampf(ru1, 0.0f, 1.0f);
+    rv1 = pc_clampf(rv1, 0.0f, 1.0f);
+
+    int max_rx = meta->cleft + meta->cwidth;
+    int max_ry = meta->ctop + meta->cheight;
+    int rx0 = meta->cleft + (int)floorf(ru0 * (float)meta->cwidth);
+    int ry0 = meta->ctop + (int)floorf(rv0 * (float)meta->cheight);
+    int rx1 = meta->cleft + (int)ceilf(ru1 * (float)meta->cwidth);
+    int ry1 = meta->ctop + (int)ceilf(rv1 * (float)meta->cheight);
+
+    /* Align strictly to 2x2 Bayer mosaic phase boundaries */
+    rx0 = (rx0 & ~1);
+    ry0 = (ry0 & ~1);
+    rx1 = ((rx1 + 1) & ~1);
+    ry1 = ((ry1 + 1) & ~1);
+
+    rx0 = pc_clampi(rx0, meta->cleft, max_rx - 16);
+    ry0 = pc_clampi(ry0, meta->ctop, max_ry - 16);
+    rx1 = pc_clampi(rx1, rx0 + 16, max_rx);
+    ry1 = pc_clampi(ry1, ry0 + 16, max_ry);
+
+    libraw_data_t *lr = libraw_init(0);
+    if (!lr) return PC_ERR_MEMORY;
+
+    if (libraw_open_file(lr, meta->path) != LIBRAW_SUCCESS) {
+        libraw_close(lr);
+        return PC_ERR_DECODE;
+    }
+
+    lr->params.use_camera_wb = 1;
+    lr->params.use_camera_matrix = 1;
+    lr->params.output_color = 1;
+    lr->params.output_bps = 16;
+    lr->params.gamm[0] = 1.0;
+    lr->params.gamm[1] = 1.0;
+    lr->params.no_auto_bright = 1;
+    lr->params.highlight = 5;
+    lr->params.exp_correc = 1;
+    lr->params.exp_shift = 0.5f;
+    lr->params.exp_preser = 1.0f;
+    lr->params.half_size = 0;
+    lr->params.user_qual = 2;          /* PPG demosaic: crisp & fast on cropbox */
+    lr->params.cropbox[0] = (unsigned int)rx0;
+    lr->params.cropbox[1] = (unsigned int)ry0;
+    lr->params.cropbox[2] = (unsigned int)(rx1 - rx0);
+    lr->params.cropbox[3] = (unsigned int)(ry1 - ry0);
+
+    if (libraw_unpack(lr) != LIBRAW_SUCCESS) {
+        libraw_close(lr);
+        return PC_ERR_DECODE;
+    }
+    if (libraw_dcraw_process(lr) != LIBRAW_SUCCESS) {
+        libraw_close(lr);
+        return PC_ERR_DECODE;
+    }
+
+    int errc = 0;
+    libraw_processed_image_t *mem = libraw_dcraw_make_mem_image(lr, &errc);
+    if (!mem || errc != LIBRAW_SUCCESS) {
+        if (mem) libraw_dcraw_clear_mem(mem);
+        libraw_close(lr);
+        return PC_ERR_DECODE;
+    }
+
+    pc_image_t *img = NULL;
+    pc_status_t st = pc_convert_libraw_mem_image(mem, &img);
+    libraw_dcraw_clear_mem(mem);
+    libraw_close(lr);
+    if (st != PC_OK) return st;
+
+    pc_raw_scale_ctx_t sctx = { img, meta->total_scale };
+    pc_parallel_rows(img->height, pc_raw_scale_rows, &sctx);
+    img->is_linear = 1;
+
+    st = pc_scale_if_needed(&img, out_max_dim);
     if (st != PC_OK) {
         pc_image_free(img);
         return st;

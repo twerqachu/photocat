@@ -14,11 +14,13 @@ struct EditPanelView: View {
     @State private var devNoiseOpen = false
     @State private var devOpticsOpen = false
     @State private var devTransformOpen = false
+    @State private var showMoreTools = false
     @State private var showSnapshotsPopover = false
+    @State private var showPhotoInfoPopover = false
     @State private var newSnapshotName = ""
 
     enum PanelTab: String, CaseIterable {
-        case tools = "Tools"
+        case tools = "Adjust"
         case edits = "Edits"
     }
 
@@ -35,13 +37,16 @@ struct EditPanelView: View {
 
     private let allToolFlags: [UInt32] = [
         UInt32(PC_TOOL_AI_RETOUCH),
-        UInt32(PC_TOOL_DEVELOP), UInt32(PC_TOOL_CROP), UInt32(PC_TOOL_STRUCTURE),
-        UInt32(PC_TOOL_COLOR), UInt32(PC_TOOL_BW), UInt32(PC_TOOL_DETAILS),
-        UInt32(PC_TOOL_DENOISE), UInt32(PC_TOOL_LANDSCAPE), UInt32(PC_TOOL_VIGNETTE),
+        UInt32(PC_TOOL_DEVELOP), UInt32(PC_TOOL_MASKS), UInt32(PC_TOOL_ERASE),
+        UInt32(PC_TOOL_LENS_BLUR), UInt32(PC_TOOL_PORTRAIT),
+        UInt32(PC_TOOL_COLOR), UInt32(PC_TOOL_POINT_COLOR), UInt32(PC_TOOL_CALIBRATION),
+        UInt32(PC_TOOL_BW), UInt32(PC_TOOL_CROP), UInt32(PC_TOOL_STRUCTURE),
+        UInt32(PC_TOOL_DETAILS), UInt32(PC_TOOL_DENOISE), UInt32(PC_TOOL_AI_DENOISE),
+        UInt32(PC_TOOL_LANDSCAPE), UInt32(PC_TOOL_VIGNETTE),
         UInt32(PC_TOOL_SUNRAYS), UInt32(PC_TOOL_DRAMATIC), UInt32(PC_TOOL_MOOD),
         UInt32(PC_TOOL_TONING), UInt32(PC_TOOL_MATTE),
         UInt32(PC_TOOL_GLOW), UInt32(PC_TOOL_GRAIN), UInt32(PC_TOOL_ATMOSPHERE),
-        UInt32(PC_TOOL_HIGH_KEY), UInt32(PC_TOOL_RELIGHT), UInt32(PC_TOOL_PORTRAIT),
+        UInt32(PC_TOOL_HIGH_KEY), UInt32(PC_TOOL_RELIGHT),
         UInt32(PC_TOOL_SUPERCONTRAST), UInt32(PC_TOOL_COLOR_HARMONY), UInt32(PC_TOOL_DODGE_BURN)
     ]
 
@@ -69,21 +74,19 @@ struct EditPanelView: View {
         )
     }
 
-    private let essentialsFlags: [UInt32] = [
+    private let coreFlags: [UInt32] = [
         UInt32(PC_TOOL_AI_RETOUCH),
-        UInt32(PC_TOOL_DEVELOP), UInt32(PC_TOOL_CROP), UInt32(PC_TOOL_STRUCTURE),
-        UInt32(PC_TOOL_COLOR), UInt32(PC_TOOL_BW), UInt32(PC_TOOL_DETAILS),
+        UInt32(PC_TOOL_DEVELOP), UInt32(PC_TOOL_MASKS), UInt32(PC_TOOL_ERASE),
+        UInt32(PC_TOOL_LENS_BLUR), UInt32(PC_TOOL_PORTRAIT), UInt32(PC_TOOL_COLOR),
+        UInt32(PC_TOOL_CROP), UInt32(PC_TOOL_STRUCTURE), UInt32(PC_TOOL_DETAILS),
         UInt32(PC_TOOL_DENOISE), UInt32(PC_TOOL_LANDSCAPE), UInt32(PC_TOOL_VIGNETTE)
     ]
-    private let creativeFlags: [UInt32] = [
-        UInt32(PC_TOOL_SUNRAYS), UInt32(PC_TOOL_DRAMATIC), UInt32(PC_TOOL_MOOD),
-        UInt32(PC_TOOL_TONING), UInt32(PC_TOOL_MATTE),
-        UInt32(PC_TOOL_GLOW), UInt32(PC_TOOL_GRAIN), UInt32(PC_TOOL_ATMOSPHERE)
-    ]
-    private let portraitFlags: [UInt32] = [
-        UInt32(PC_TOOL_PORTRAIT), UInt32(PC_TOOL_HIGH_KEY), UInt32(PC_TOOL_RELIGHT)
-    ]
-    private let proFlags: [UInt32] = [
+    private let moreFlags: [UInt32] = [
+        UInt32(PC_TOOL_CALIBRATION),
+        UInt32(PC_TOOL_BW), UInt32(PC_TOOL_SUNRAYS), UInt32(PC_TOOL_DRAMATIC),
+        UInt32(PC_TOOL_MOOD), UInt32(PC_TOOL_TONING), UInt32(PC_TOOL_MATTE),
+        UInt32(PC_TOOL_GLOW), UInt32(PC_TOOL_GRAIN), UInt32(PC_TOOL_ATMOSPHERE),
+        UInt32(PC_TOOL_HIGH_KEY), UInt32(PC_TOOL_RELIGHT),
         UInt32(PC_TOOL_SUPERCONTRAST), UInt32(PC_TOOL_COLOR_HARMONY), UInt32(PC_TOOL_DODGE_BURN)
     ]
 
@@ -98,22 +101,30 @@ struct EditPanelView: View {
         return shouldShow(flag)
     }
 
+    private func shouldShowSecondaryTool(_ flag: UInt32) -> Bool {
+        if panelTab == .edits {
+            return state.editParams.isToolModified(flag)
+        }
+        return showMoreTools || state.editParams.isToolModified(flag)
+    }
+
     private func hasAnyVisible(_ flags: [UInt32]) -> Bool {
         flags.contains { shouldShowToolCard($0) }
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            // Top histogram + Tools / Edits switcher + Tool Search
-            VStack(spacing: 9) {
-                HistogramView(
-                    histogram: state.histogram,
+            // Compact histogram + Adjust / Edits switcher + overflow menu
+            VStack(spacing: 8) {
+                LiveHistogramView(
+                    displayStore: state.displayStore,
                     showClipping: state.showClippingOverlay,
                     onToggleClipping: { state.showClippingOverlay.toggle() }
                 )
-                .frame(height: 86)
+                .frame(maxWidth: .infinity)
+                .aspectRatio(4.0, contentMode: .fit)
+                .frame(minHeight: 60, maxHeight: 96)
 
-                // Tools / Edits switcher + compact actions row
                 HStack(spacing: 6) {
                     HStack(spacing: 2) {
                         ForEach(PanelTab.allCases, id: \.self) { tab in
@@ -126,7 +137,7 @@ struct EditPanelView: View {
                                     if tab == .edits && modifiedCount > 0 {
                                         Text("\(modifiedCount)")
                                             .font(.system(size: 9.5, weight: .bold))
-                                            .foregroundColor(.black)
+                                            .foregroundColor(PCTheme.accentForeground)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
                                             .background(PCTheme.accentWarm)
@@ -136,7 +147,7 @@ struct EditPanelView: View {
                                 .font(.system(size: 11.5, weight: active ? .semibold : .medium))
                                 .foregroundColor(active ? .white : PCTheme.textMuted)
                                 .frame(maxWidth: .infinity)
-                                .padding(.vertical, 5)
+                                .frame(height: 24)
                                 .background(active ? PCTheme.elevatedBg : Color.clear)
                                 .clipShape(RoundedRectangle(cornerRadius: 5))
                                 .contentShape(Rectangle())
@@ -149,55 +160,87 @@ struct EditPanelView: View {
                     .background(PCTheme.canvasBg)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
 
-                    if !expandedTools.isEmpty {
-                        PCIconButton(icon: "rectangle.compress.vertical", helpText: "Collapse All Tools") {
-                            withAnimation(.easeInOut(duration: 0.14)) {
-                                expandedTools.removeAll()
-                                state.isCropToolExpanded = false
-                                state.isPlacingVignetteCenter = false
-                                state.isPlacingSunCenter = false
-                                state.isDodgeBurnActive = false
-                                state.isPickingWB = false
+                    Menu {
+                        Button {
+                            showSnapshotsPopover = true
+                        } label: {
+                            Label(
+                                state.snapshots.isEmpty ? "Snapshots... (⇧⌘S)" : "Snapshots (\(state.snapshots.count))...",
+                                systemImage: state.snapshots.isEmpty ? "bookmark" : "bookmark.fill"
+                            )
+                        }
+                        Button {
+                            state.openSyncSheet()
+                        } label: {
+                            Label("Sync Adjustments... (⌥⇧⌘S)", systemImage: "arrow.triangle.2.circlepath")
+                        }
+                        .disabled(state.activePhoto == nil)
+                        Button {
+                            showPhotoInfoPopover = true
+                        } label: {
+                            Label("Photo Info...", systemImage: "info.circle")
+                        }
+                        .disabled(state.activePhoto == nil)
+                        if !expandedTools.isEmpty {
+                            Divider()
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.14)) {
+                                    expandedTools.removeAll()
+                                    state.isCropToolExpanded = false
+                                    state.isPlacingVignetteCenter = false
+                                    state.isPlacingSunCenter = false
+                                    state.isDodgeBurnActive = false
+                                    state.isPickingWB = false
+                                }
+                            } label: {
+                                Label("Collapse All Tools", systemImage: "rectangle.compress.vertical")
                             }
                         }
-                    }
-
-                    // Snapshots / Virtual Looks Popover
-                    Button {
-                        showSnapshotsPopover.toggle()
                     } label: {
-                        ZStack(alignment: .topTrailing) {
-                            Image(systemName: state.snapshots.isEmpty ? "bookmark" : "bookmark.fill")
-                                .font(.system(size: 11.5))
-                                .foregroundColor(state.snapshots.isEmpty ? PCTheme.textSecondary : PCTheme.accentWarm)
-                                .frame(width: 26, height: 26)
-                                .background(RoundedRectangle(cornerRadius: 6).fill(PCTheme.cardBg))
-                                .overlay(RoundedRectangle(cornerRadius: 6).stroke(PCTheme.borderSubtle, lineWidth: 1))
-                            if !state.snapshots.isEmpty {
-                                Text("\(state.snapshots.count)")
-                                    .font(.system(size: 7.5, weight: .bold))
-                                    .foregroundColor(.black)
-                                    .padding(.horizontal, 3.5)
-                                    .padding(.vertical, 1)
-                                    .background(PCTheme.accentWarm)
-                                    .clipShape(Capsule())
-                                    .offset(x: 3, y: -3)
-                            }
-                        }
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 12.5))
+                            .foregroundColor(PCTheme.textSecondary)
+                            .frame(width: 26, height: 26)
+                            .background(RoundedRectangle(cornerRadius: 6).fill(PCTheme.cardBg))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(PCTheme.borderSubtle, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                     .pointingHand()
-                    .help("Snapshots / Virtual Looks (⇧⌘S)")
-                    .shortcutHint("⇧⌘S", alignment: .topTrailing, x: 0, y: -7)
+                    .help("More Actions (Snapshots, Sync, Info)")
                     .popover(isPresented: $showSnapshotsPopover, arrowEdge: .leading) {
                         snapshotsPopoverContent
                     }
-
-                    PCIconButton(icon: "arrow.triangle.2.circlepath", helpText: "Sync Adjustments... (⌥⇧⌘S)") {
-                        state.openSyncSheet()
+                    .popover(isPresented: $showPhotoInfoPopover, arrowEdge: .leading) {
+                        photoInfoPopoverContent
                     }
-                    .shortcutHint("⌥⇧⌘S", alignment: .bottomTrailing, x: 0, y: 7)
-                    .disabled(state.activePhoto == nil)
+                }
+
+                if state.selectedPhotoIDs.count > 1 {
+                    HStack(spacing: 6) {
+                        Image(systemName: "square.stack.3d.up.fill")
+                            .font(.system(size: 10))
+                            .foregroundColor(PCTheme.accentWarm)
+                        Text("Applying to \(state.selectedPhotoIDs.count) selected")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundColor(PCTheme.accentWarm)
+                        Spacer()
+                        if let photo = state.activePhoto {
+                            Button("Only This") {
+                                state.selectedPhotoIDs = [photo.id]
+                            }
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundColor(PCTheme.textSecondary)
+                            .buttonStyle(.plain)
+                            .pointingHand()
+                        }
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4.5)
+                    .background(PCTheme.accentWarmSoft)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PCTheme.accentWarm.opacity(0.32), lineWidth: 1))
                 }
             }
             .padding(12)
@@ -208,7 +251,7 @@ struct EditPanelView: View {
             ScrollViewReader { proxy in
             ScrollView {
                 let anyVisible = hasAnyVisible(allToolFlags)
-                let historySteps = state.editHistorySteps
+                let historySteps = (panelTab == .edits) ? state.editHistorySteps : []
                 VStack(alignment: .leading, spacing: 8) {
                     if panelTab == .edits && (modifiedCount > 0 || state.canUndo || state.canRedo) {
                         // Quick Rollback Bar (Undo / Redo / Revert All)
@@ -313,46 +356,125 @@ struct EditPanelView: View {
                             PresetsSectionCard(isExpanded: $isPresetsExpanded)
                                 .id("presets_section_top")
                         }
-                        if hasAnyVisible(essentialsFlags) {
-                            sectionLabel("ESSENTIALS")
+                        if hasAnyVisible(coreFlags) {
                             if shouldShowToolCard(UInt32(PC_TOOL_AI_RETOUCH)) { aiRetouchCard.id(UInt32(PC_TOOL_AI_RETOUCH)) }
                             if shouldShow(UInt32(PC_TOOL_DEVELOP)) { developCard.id(UInt32(PC_TOOL_DEVELOP)) }
+                            if shouldShow(UInt32(PC_TOOL_MASKS)) { MasksToolCard(isExpanded: expandedBinding(UInt32(PC_TOOL_MASKS))).id(UInt32(PC_TOOL_MASKS)) }
+                            if shouldShow(UInt32(PC_TOOL_ERASE)) { GenEraseToolCard(isExpanded: expandedBinding(UInt32(PC_TOOL_ERASE))).id(UInt32(PC_TOOL_ERASE)) }
+                            if shouldShow(UInt32(PC_TOOL_LENS_BLUR)) { LensBlurToolCard(isExpanded: expandedBinding(UInt32(PC_TOOL_LENS_BLUR))).id(UInt32(PC_TOOL_LENS_BLUR)) }
+                            if shouldShow(UInt32(PC_TOOL_PORTRAIT)) { portraitRetouchCard.id(UInt32(PC_TOOL_PORTRAIT)) }
+                            if shouldShow(UInt32(PC_TOOL_COLOR)) { colorCard.id(UInt32(PC_TOOL_COLOR)) }
                             if shouldShow(UInt32(PC_TOOL_CROP)) { cropCard.id(UInt32(PC_TOOL_CROP)) }
                             if shouldShow(UInt32(PC_TOOL_STRUCTURE)) { structureCard.id(UInt32(PC_TOOL_STRUCTURE)) }
-                            if shouldShow(UInt32(PC_TOOL_COLOR)) { colorCard.id(UInt32(PC_TOOL_COLOR)) }
-                            if shouldShow(UInt32(PC_TOOL_BW)) { bwCard.id(UInt32(PC_TOOL_BW)) }
                             if shouldShow(UInt32(PC_TOOL_DETAILS)) { detailsCard.id(UInt32(PC_TOOL_DETAILS)) }
                             if shouldShow(UInt32(PC_TOOL_DENOISE)) { denoiseCard.id(UInt32(PC_TOOL_DENOISE)) }
                             if shouldShow(UInt32(PC_TOOL_LANDSCAPE)) { landscapeCard.id(UInt32(PC_TOOL_LANDSCAPE)) }
                             if shouldShow(UInt32(PC_TOOL_VIGNETTE)) { vignetteCard.id(UInt32(PC_TOOL_VIGNETTE)) }
                         }
 
-                        if hasAnyVisible(creativeFlags) {
-                            sectionLabel("CREATIVE").padding(.top, 6)
-                            if shouldShow(UInt32(PC_TOOL_SUNRAYS)) { sunraysCard.id(UInt32(PC_TOOL_SUNRAYS)) }
-                            if shouldShow(UInt32(PC_TOOL_DRAMATIC)) { dramaticCard.id(UInt32(PC_TOOL_DRAMATIC)) }
-                            if shouldShow(UInt32(PC_TOOL_MOOD)) { moodCard.id(UInt32(PC_TOOL_MOOD)) }
-                            if shouldShow(UInt32(PC_TOOL_TONING)) { toningCard.id(UInt32(PC_TOOL_TONING)) }
-                            if shouldShow(UInt32(PC_TOOL_MATTE)) { matteCard.id(UInt32(PC_TOOL_MATTE)) }
-                            if shouldShow(UInt32(PC_TOOL_GLOW)) { glowCard.id(UInt32(PC_TOOL_GLOW)) }
-                            if shouldShow(UInt32(PC_TOOL_GRAIN)) { grainCard.id(UInt32(PC_TOOL_GRAIN)) }
-                            if shouldShow(UInt32(PC_TOOL_ATMOSPHERE)) { atmosphereCard.id(UInt32(PC_TOOL_ATMOSPHERE)) }
+                        if panelTab == .tools {
+                            let hiddenSecondaryCount = moreFlags.filter { !state.editParams.isToolModified($0) }.count
+                            Button {
+                                withAnimation(.easeInOut(duration: 0.16)) {
+                                    showMoreTools.toggle()
+                                }
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: showMoreTools ? "chevron.down" : "chevron.right")
+                                        .font(.system(size: 9.5, weight: .bold))
+                                    Text(showMoreTools ? "Hide More Tools" : "More Tools (\(hiddenSecondaryCount))")
+                                        .font(.system(size: 11, weight: .semibold))
+                                    Spacer()
+                                }
+                                .foregroundColor(PCTheme.textMuted)
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .background(PCTheme.cardBg.opacity(0.6))
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                                .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .pointingHand()
+                            .padding(.top, 4)
                         }
 
-                        if hasAnyVisible(portraitFlags) {
-                            sectionLabel("PORTRAIT").padding(.top, 6)
-                            if shouldShow(UInt32(PC_TOOL_PORTRAIT)) { portraitRetouchCard.id(UInt32(PC_TOOL_PORTRAIT)) }
-                            if shouldShow(UInt32(PC_TOOL_HIGH_KEY)) { highKeyCard.id(UInt32(PC_TOOL_HIGH_KEY)) }
-                            if shouldShow(UInt32(PC_TOOL_RELIGHT)) { relightCard.id(UInt32(PC_TOOL_RELIGHT)) }
-                        }
-
-                        if hasAnyVisible(proFlags) {
-                            sectionLabel("PROFESSIONAL").padding(.top, 6)
-                            if shouldShow(UInt32(PC_TOOL_SUPERCONTRAST)) { supercontrastCard.id(UInt32(PC_TOOL_SUPERCONTRAST)) }
-                            if shouldShow(UInt32(PC_TOOL_COLOR_HARMONY)) { colorHarmonyCard.id(UInt32(PC_TOOL_COLOR_HARMONY)) }
-                            if shouldShow(UInt32(PC_TOOL_DODGE_BURN)) { dodgeBurnCard.id(UInt32(PC_TOOL_DODGE_BURN)) }
-                        }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_CALIBRATION)) { CalibrationToolCard(isExpanded: expandedBinding(UInt32(PC_TOOL_CALIBRATION))).id(UInt32(PC_TOOL_CALIBRATION)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_BW)) { bwCard.id(UInt32(PC_TOOL_BW)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_SUNRAYS)) { sunraysCard.id(UInt32(PC_TOOL_SUNRAYS)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_DRAMATIC)) { dramaticCard.id(UInt32(PC_TOOL_DRAMATIC)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_MOOD)) { moodCard.id(UInt32(PC_TOOL_MOOD)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_TONING)) { toningCard.id(UInt32(PC_TOOL_TONING)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_MATTE)) { matteCard.id(UInt32(PC_TOOL_MATTE)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_GLOW)) { glowCard.id(UInt32(PC_TOOL_GLOW)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_GRAIN)) { grainCard.id(UInt32(PC_TOOL_GRAIN)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_ATMOSPHERE)) { atmosphereCard.id(UInt32(PC_TOOL_ATMOSPHERE)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_HIGH_KEY)) { highKeyCard.id(UInt32(PC_TOOL_HIGH_KEY)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_RELIGHT)) { relightCard.id(UInt32(PC_TOOL_RELIGHT)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_SUPERCONTRAST)) { supercontrastCard.id(UInt32(PC_TOOL_SUPERCONTRAST)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_COLOR_HARMONY)) { colorHarmonyCard.id(UInt32(PC_TOOL_COLOR_HARMONY)) }
+                        if shouldShowSecondaryTool(UInt32(PC_TOOL_DODGE_BURN)) { dodgeBurnCard.id(UInt32(PC_TOOL_DODGE_BURN)) }
                     }
+
+                    // Action bar placed at bottom of scrollable list (not pinned)
+                    PCHairline()
+                        .padding(.top, 6)
+
+                    HStack(spacing: 6) {
+                        Button { state.copyAdjustments() } label: {
+                            Image(systemName: "doc.on.doc")
+                                .font(.system(size: 11))
+                                .foregroundColor(PCTheme.textSecondary)
+                                .frame(width: 34, height: 28)
+                                .background(PCTheme.elevatedBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHand()
+                        .help("Copy Style (⌘C)")
+                        .shortcutHint("⌘C", alignment: .top, x: 0, y: -8)
+
+                        Button { state.pasteAdjustments(toSelectedInCatalog: true) } label: {
+                            Image(systemName: "doc.on.clipboard")
+                                .font(.system(size: 11))
+                                .foregroundColor(state.clipboardParams == nil ? PCTheme.textMuted : PCTheme.textSecondary)
+                                .frame(width: 34, height: 28)
+                                .background(PCTheme.elevatedBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHand(state.clipboardParams != nil)
+                        .disabled(state.clipboardParams == nil)
+                        .help("Paste Style (⌘V)")
+                        .shortcutHint("⌘V", alignment: .top, x: 0, y: -8)
+
+                        Button { state.resetAllEdits() } label: {
+                            Text("Reset")
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundColor(modifiedCount > 0 ? PCTheme.textPrimary : PCTheme.textMuted)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(PCTheme.elevatedBg)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHand(modifiedCount > 0)
+                        .disabled(modifiedCount == 0)
+                        .shortcutHint("⇧⌘R", alignment: .top, x: 0, y: -8)
+
+                        Button { state.showSavePresetSheet = true } label: {
+                            Text("Save Preset")
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundColor(PCTheme.accentForeground)
+                                .frame(maxWidth: .infinity)
+                                .frame(height: 28)
+                                .background(PCTheme.accentWarm)
+                                .clipShape(RoundedRectangle(cornerRadius: 6))
+                        }
+                        .buttonStyle(.plain)
+                        .pointingHand()
+                    }
+                    .padding(.top, 4)
+                    .padding(.bottom, 6)
                 }
                 .padding(10)
             }
@@ -370,6 +492,9 @@ struct EditPanelView: View {
                     return
                 }
                 expandedTools.insert(flag)
+                if moreFlags.contains(flag) {
+                    showMoreTools = true
+                }
                 DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
                     withAnimation(.easeInOut(duration: 0.2)) {
                         proxy.scrollTo(flag, anchor: .top)
@@ -378,66 +503,48 @@ struct EditPanelView: View {
                 }
             }
             }
-
-            PCHairline()
-
-            // Bottom Action Bar
-            HStack(spacing: 6) {
-                Button { state.copyAdjustments() } label: {
-                    Image(systemName: "doc.on.doc")
-                        .font(.system(size: 11))
-                        .foregroundColor(PCTheme.textSecondary)
-                        .frame(width: 34, height: 28)
-                        .background(PCTheme.elevatedBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .pointingHand()
-                .help("Copy Adjustments (⇧⌘C)")
-                .shortcutHint("⇧⌘C", alignment: .top, x: 0, y: -8)
-
-                Button { state.pasteAdjustments() } label: {
-                    Image(systemName: "doc.on.clipboard")
-                        .font(.system(size: 11))
-                        .foregroundColor(state.clipboardParams == nil ? PCTheme.textMuted : PCTheme.textSecondary)
-                        .frame(width: 34, height: 28)
-                        .background(PCTheme.elevatedBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .disabled(state.clipboardParams == nil)
-                .help("Paste Adjustments (⇧⌘V)")
-                .shortcutHint("⇧⌘V", alignment: .top, x: 0, y: -8)
-
-                Button { state.resetAllEdits() } label: {
-                    Text("Reset")
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundColor(modifiedCount > 0 ? PCTheme.textPrimary : PCTheme.textMuted)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 28)
-                        .background(PCTheme.elevatedBg)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .disabled(modifiedCount == 0)
-                .shortcutHint("⇧⌘R", alignment: .top, x: 0, y: -8)
-
-                Button { state.showSavePresetSheet = true } label: {
-                    Text("Save Preset")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(.black)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 28)
-                        .background(PCTheme.accentWarm)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                }
-                .buttonStyle(.plain)
-                .pointingHand()
-            }
-            .padding(10)
-            .background(PCTheme.cardBg.opacity(0.65))
         }
         .background(PCTheme.panelBg)
+    }
+
+    // MARK: - Photo Info Popover
+
+    private var photoInfoPopoverContent: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if let photo = state.activePhoto {
+                Text(photo.filename)
+                    .font(.system(size: 12.5, weight: .bold))
+                    .lineLimit(1)
+                if photo.iso > 0 || photo.aperture > 0 || photo.exposureTime > 0 {
+                    Text("\(photo.formattedFocal) · \(photo.formattedAperture) · \(photo.formattedShutter) · ISO \(photo.iso)")
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundColor(PCTheme.textSecondary)
+                }
+                PCHairline()
+                HStack { Text("Format").foregroundColor(PCTheme.textMuted); Spacer(); Text("\(photo.formatName)\(photo.isRaw ? " (RAW)" : "")") }
+                if photo.width > 0 {
+                    HStack { Text("Dimensions").foregroundColor(PCTheme.textMuted); Spacer(); Text("\(photo.width) × \(photo.height)") }
+                }
+                HStack { Text("Size").foregroundColor(PCTheme.textMuted); Spacer(); Text(photo.formattedFileSize) }
+                if !photo.dateTaken.isEmpty {
+                    HStack { Text("Date").foregroundColor(PCTheme.textMuted); Spacer(); Text(photo.dateTaken) }
+                }
+                if !photo.cameraModel.isEmpty {
+                    HStack { Text("Camera").foregroundColor(PCTheme.textMuted); Spacer(); Text("\(photo.cameraMake) \(photo.cameraModel)".trimmingCharacters(in: .whitespaces)) }
+                }
+                if !photo.lensModel.isEmpty {
+                    HStack { Text("Lens").foregroundColor(PCTheme.textMuted); Spacer(); Text(photo.lensModel) }
+                }
+                if !photo.locationLabel.isEmpty {
+                    HStack { Text("Location").foregroundColor(PCTheme.textMuted); Spacer(); Text(photo.locationLabel) }
+                }
+            } else {
+                Text("No photo selected").foregroundColor(PCTheme.textMuted)
+            }
+        }
+        .font(.system(size: 11))
+        .padding(14)
+        .frame(width: 268)
     }
 
     // MARK: - Snapshots Popover
@@ -537,27 +644,7 @@ struct EditPanelView: View {
     }
 
     private func subGroup<C: View>(_ title: String, isOpen: Binding<Bool>, @ViewBuilder content: @escaping () -> C) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            Button {
-                withAnimation(.easeInOut(duration: 0.14)) { isOpen.wrappedValue.toggle() }
-            } label: {
-                HStack {
-                    Text(title)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundColor(PCTheme.textSecondary)
-                    Spacer()
-                    Image(systemName: isOpen.wrappedValue ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9))
-                        .foregroundColor(PCTheme.textMuted)
-                }
-                .padding(.top, 4)
-            }
-            .buttonStyle(.plain)
-            .pointingHand()
-            if isOpen.wrappedValue {
-                content()
-            }
-        }
+        SubGroupSection(title: title, isOpen: isOpen, content: content)
     }
 
     private var aiRetouchCard: some View {
@@ -631,7 +718,7 @@ struct EditPanelView: View {
                 } label: {
                     Label(state.isPickingWB ? "Picking WB..." : "Eyedropper (⌥W)", systemImage: "eyedropper")
                         .font(.system(size: 10.5, weight: .medium))
-                        .foregroundColor(state.isPickingWB ? .black : PCTheme.textPrimary)
+                        .foregroundColor(state.isPickingWB ? PCTheme.accentForeground : PCTheme.textPrimary)
                         .frame(maxWidth: .infinity)
                         .padding(.vertical, 4.5)
                         .background(state.isPickingWB ? PCTheme.accentWarm : PCTheme.elevatedBg)
@@ -659,7 +746,7 @@ struct EditPanelView: View {
             Divider().background(PCTheme.borderSubtle)
 
             subGroup("Curves", isOpen: $devCurvesOpen) {
-                ToneCurveView()
+                ToneCurveView(displayStore: state.displayStore)
             }
             Divider().background(PCTheme.borderSubtle)
             subGroup("Sharpness", isOpen: $devSharpOpen) {
@@ -675,6 +762,18 @@ struct EditPanelView: View {
             }
             Divider().background(PCTheme.borderSubtle)
             subGroup("Optics", isOpen: $devOpticsOpen) {
+                Toggle("Auto Lens Profile", isOn: Binding(
+                    get: { state.editParams.optics_auto_profile != 0 },
+                    set: { on in state.toggleAutoLensProfile(on) }
+                ))
+                .font(.system(size: 11))
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                if !cString(state.editParams.optics_profile_name).isEmpty {
+                    Text(cString(state.editParams.optics_profile_name))
+                        .font(.system(size: 9.5))
+                        .foregroundColor(PCTheme.textMuted)
+                }
                 self.slider("Distortion", \.optics_distortion, range: -100...100)
                 self.slider("Devignette", \.optics_devignette, range: 0...100)
                 self.slider("Fix Vignette Midpoint", \.optics_vignette_midpoint, range: 0...100, defaultValue: 50)
@@ -710,31 +809,31 @@ struct EditPanelView: View {
                     Label("90° L", systemImage: "rotate.left")
                         .font(.system(size: 10.5)).frame(maxWidth: .infinity).padding(.vertical, 5)
                         .background(PCTheme.elevatedBg).clipShape(RoundedRectangle(cornerRadius: 5))
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).pointingHand()
                 Button { state.updateParams({ $0.rotate_steps = ($0.rotate_steps + 1) & 3 }, commit: true) } label: {
                     Label("90° R", systemImage: "rotate.right")
                         .font(.system(size: 10.5)).frame(maxWidth: .infinity).padding(.vertical, 5)
                         .background(PCTheme.elevatedBg).clipShape(RoundedRectangle(cornerRadius: 5))
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).pointingHand()
                 Button { state.updateParams({ $0.flip_h = $0.flip_h == 0 ? 1 : 0 }, commit: true) } label: {
                     Image(systemName: "arrow.left.and.right.righttriangle.left.righttriangle.right")
                         .frame(maxWidth: .infinity).padding(.vertical, 5)
                         .background(state.editParams.flip_h != 0 ? PCTheme.accentWarm.opacity(0.3) : PCTheme.elevatedBg)
                         .clipShape(RoundedRectangle(cornerRadius: 5))
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).pointingHand()
                 Button { state.updateParams({ $0.flip_v = $0.flip_v == 0 ? 1 : 0 }, commit: true) } label: {
                     Image(systemName: "arrow.up.and.down.righttriangle.up.righttriangle.down")
                         .frame(maxWidth: .infinity).padding(.vertical, 5)
                         .background(state.editParams.flip_v != 0 ? PCTheme.accentWarm.opacity(0.3) : PCTheme.elevatedBg)
                         .clipShape(RoundedRectangle(cornerRadius: 5))
-                }.buttonStyle(.plain)
+                }.buttonStyle(.plain).pointingHand()
             }
             Button("Apply Crop") {
                 state.isCropToolExpanded = false
                 expandedTools.remove(UInt32(PC_TOOL_CROP))
             }
             .font(.system(size: 11, weight: .semibold))
-            .foregroundColor(.black)
+            .foregroundColor(PCTheme.accentForeground)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 5)
             .background(PCTheme.accentWarm)
@@ -806,6 +905,8 @@ struct EditPanelView: View {
                     onCommit: { state.commitUndoSnapshot() }
                 )
             }
+            Divider().background(PCTheme.borderSubtle)
+            PointColorSectionView()
         }
     }
 
@@ -869,6 +970,23 @@ struct EditPanelView: View {
             self.slider("Luminosity Denoise", \.denoise_luma, range: 0...100)
             self.slider("Color Denoise", \.denoise_color, range: 0...100)
             self.slider("Boost", \.denoise_boost, range: 0...100)
+            if pc_ai_has_denoise_model() != 0 {
+                Divider().background(PCTheme.borderSubtle)
+                StudioSlider(
+                    label: "AI Denoise (SCUNet)",
+                    value: Binding(
+                        get: { Double(state.editParams.ai_denoise_amount) },
+                        set: { v in
+                            state.updateParams({ p in
+                                p.ai_denoise_amount = Float(v)
+                                p.enabled_tools |= UInt32(PC_TOOL_AI_DENOISE)
+                            }, commit: false)
+                        }
+                    ),
+                    range: 0...100,
+                    onCommit: { state.commitUndoSnapshot() }
+                )
+            }
         }
     }
 
@@ -893,7 +1011,7 @@ struct EditPanelView: View {
             } label: {
                 Label(state.isPlacingVignetteCenter ? "Done Choosing Subject" : "Choose Subject", systemImage: "scope")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(state.isPlacingVignetteCenter ? .black : PCTheme.textPrimary)
+                    .foregroundColor(state.isPlacingVignetteCenter ? PCTheme.accentForeground : PCTheme.textPrimary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 5)
                     .background(state.isPlacingVignetteCenter ? PCTheme.accentWarm : PCTheme.elevatedBg)
@@ -924,7 +1042,7 @@ struct EditPanelView: View {
             } label: {
                 Label(state.isPlacingSunCenter ? "Done Placing Sun" : "Place Sun Center", systemImage: "sun.max.fill")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(state.isPlacingSunCenter ? .black : PCTheme.textPrimary)
+                    .foregroundColor(state.isPlacingSunCenter ? PCTheme.accentForeground : PCTheme.textPrimary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 5)
                     .background(state.isPlacingSunCenter ? PCTheme.accentWarm : PCTheme.elevatedBg)
@@ -1206,7 +1324,7 @@ struct EditPanelView: View {
             } label: {
                 Label(state.isDodgeBurnActive ? "Done Painting" : "Paint on Photo", systemImage: "paintbrush.pointed.fill")
                     .font(.system(size: 11, weight: .semibold))
-                    .foregroundColor(state.isDodgeBurnActive ? .black : PCTheme.textPrimary)
+                    .foregroundColor(state.isDodgeBurnActive ? PCTheme.accentForeground : PCTheme.textPrimary)
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 5)
                     .background(state.isDodgeBurnActive ? PCTheme.accentWarm : PCTheme.elevatedBg)
@@ -1240,6 +1358,46 @@ struct EditPanelView: View {
                 .foregroundColor(PCTheme.rejectRed)
                 .buttonStyle(.plain)
                 .disabled(state.editParams.dodge_burn_count == 0)
+            }
+        }
+    }
+}
+
+private struct SubGroupSection<Content: View>: View {
+    let title: String
+    @Binding var isOpen: Bool
+    @ViewBuilder let content: () -> Content
+    @State private var isHovering = false
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                PCHaptics.tap()
+                withAnimation(.easeInOut(duration: 0.14)) {
+                    isOpen.toggle()
+                }
+            } label: {
+                HStack {
+                    Text(title)
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundColor(isHovering || isOpen ? PCTheme.textPrimary : PCTheme.textSecondary)
+                    Spacer()
+                    Image(systemName: isOpen ? "chevron.down" : "chevron.right")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundColor(isHovering ? PCTheme.textSecondary : PCTheme.textMuted)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 5).fill(isHovering ? PCTheme.hoverBg : Color.clear))
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .pointingHand()
+            .onHover { isHovering = $0 }
+
+            if isOpen {
+                content()
             }
         }
     }

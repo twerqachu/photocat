@@ -23,6 +23,17 @@ private struct WashUniforms {
     var aspect: Float
 }
 
+struct ZoomResolveUniforms {
+    var progress: Float
+    var seed: Float
+    var aspect: Float
+    var invTexW: Float
+    var invTexH: Float
+    var pad0: Float = 0
+    var pad1: Float = 0
+    var pad2: Float = 0
+}
+
 final class FilterWashMetalEngine {
     static let shared = FilterWashMetalEngine()
 
@@ -30,8 +41,11 @@ final class FilterWashMetalEngine {
     let commandQueue: MTLCommandQueue?
     let pipelineState: MTLRenderPipelineState?
     let samplerState: MTLSamplerState?
+    let zoomResolvePipelineState: MTLRenderPipelineState?
+    let nearestSamplerState: MTLSamplerState?
 
     var isAvailable: Bool { pipelineState != nil }
+    var isZoomResolveAvailable: Bool { zoomResolvePipelineState != nil && nearestSamplerState != nil }
 
     private static let shaderSource = """
     #include <metal_stdlib>
@@ -135,6 +149,67 @@ final class FilterWashMetalEngine {
         rgb += tint * glint * (1.0 - rgb * 0.55);
         return float4(saturate(rgb), 1.0);
     }
+
+    struct ZoomResolveUniforms {
+        float progress;
+        float seed;
+        float aspect;
+        float invTexW;
+        float invTexH;
+        float pad0;
+        float pad1;
+        float pad2;
+    };
+
+    fragment float4 zoomResolveFragment(
+        VertexOut in [[stage_in]],
+        texture2d<float> roiTex [[texture(0)]],
+        sampler nearSampler [[sampler(0)]],
+        constant ZoomResolveUniforms& u [[buffer(0)]]
+    ) {
+        float2 uv = in.uv;
+        float3 col = roiTex.sample(nearSampler, uv).rgb;
+
+        if (u.progress <= 0.0001) {
+            return float4(0.0, 0.0, 0.0, 0.0);
+        }
+        if (u.progress >= 0.9999) {
+            return float4(col, 1.0);
+        }
+
+        // Fast ease-out radial crystalline resolve from viewport center outward
+        float p = 1.0 - pow(1.0 - clamp(u.progress, 0.0, 1.0), 2.35);
+
+        float2 centered = (uv - 0.5) * float2(u.aspect, 1.0);
+        float maxRad = length(float2(0.5 * u.aspect, 0.5));
+        float radial = clamp(length(centered) / max(maxRad, 0.001), 0.0, 1.0);
+
+        float flow = fbm2(uv * float2(9.0 * u.aspect, 9.0) + u.seed * 17.3);
+        float pxFine = hash12(floor(in.pos.xy) + u.seed * 733.0);
+        float pxCell = hash12(floor(in.pos.xy * 0.5) + u.seed * 251.0);
+        float pxHash = mix(pxFine, pxCell, 0.42);
+
+        float threshold = clamp(radial * 0.72 + flow * 0.28, 0.0, 1.0);
+        float front = mix(-0.14, 1.16, p);
+        float dist = front - threshold;
+
+        float reveal = smoothstep(-0.042, 0.042, dist + (pxHash - 0.5) * 0.105);
+
+        // Edge-aware micro-shimmer along newly resolved fine details/pores
+        float3 colR = roiTex.sample(nearSampler, uv + float2(u.invTexW, 0.0)).rgb;
+        float3 colD = roiTex.sample(nearSampler, uv + float2(0.0, u.invTexH)).rgb;
+        float localDetail = length(col - colR) + length(col - colD);
+        float detailWeight = 0.24 + 0.76 * clamp(localDetail * 3.8, 0.0, 1.0);
+
+        float edgeMask = exp(-pow(dist / 0.036, 2.0)) * sin(clamp(p, 0.0, 1.0) * 3.14159265);
+        float3 glintTint = mix(float3(0.76, 0.92, 1.0), float3(1.0, 0.88, 0.62), pxCell);
+        float glint = edgeMask * (0.05 + 0.20 * pow(pxFine, 3.5)) * detailWeight;
+
+        float3 rgb = saturate(col + glintTint * glint * (1.0 - col * 0.50));
+        float alpha = saturate(reveal + edgeMask * 0.22 * detailWeight);
+        // Premultiplied alpha output
+        return float4(rgb * alpha, alpha);
+    }
     """
 
     private init() {
@@ -144,6 +219,8 @@ final class FilterWashMetalEngine {
             self.commandQueue = nil
             self.pipelineState = nil
             self.samplerState = nil
+            self.zoomResolvePipelineState = nil
+            self.nearestSamplerState = nil
             return
         }
 
@@ -156,6 +233,8 @@ final class FilterWashMetalEngine {
             self.commandQueue = queue
             self.pipelineState = nil
             self.samplerState = nil
+            self.zoomResolvePipelineState = nil
+            self.nearestSamplerState = nil
             return
         }
 
@@ -165,6 +244,8 @@ final class FilterWashMetalEngine {
             self.commandQueue = queue
             self.pipelineState = nil
             self.samplerState = nil
+            self.zoomResolvePipelineState = nil
+            self.nearestSamplerState = nil
             return
         }
 
@@ -175,6 +256,22 @@ final class FilterWashMetalEngine {
 
         let pipeline = try? dev.makeRenderPipelineState(descriptor: desc)
 
+        var zoomPipeline: MTLRenderPipelineState? = nil
+        if let zoomFrag = library.makeFunction(name: "zoomResolveFragment") {
+            let zDesc = MTLRenderPipelineDescriptor()
+            zDesc.vertexFunction = vert
+            zDesc.fragmentFunction = zoomFrag
+            zDesc.colorAttachments[0].pixelFormat = .bgra8Unorm
+            zDesc.colorAttachments[0].isBlendingEnabled = true
+            zDesc.colorAttachments[0].rgbBlendOperation = .add
+            zDesc.colorAttachments[0].alphaBlendOperation = .add
+            zDesc.colorAttachments[0].sourceRGBBlendFactor = .one
+            zDesc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+            zDesc.colorAttachments[0].sourceAlphaBlendFactor = .one
+            zDesc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+            zoomPipeline = try? dev.makeRenderPipelineState(descriptor: zDesc)
+        }
+
         let sampDesc = MTLSamplerDescriptor()
         sampDesc.minFilter = .linear
         sampDesc.magFilter = .linear
@@ -182,10 +279,19 @@ final class FilterWashMetalEngine {
         sampDesc.tAddressMode = .clampToEdge
         let sampler = dev.makeSamplerState(descriptor: sampDesc)
 
+        let nearDesc = MTLSamplerDescriptor()
+        nearDesc.minFilter = .linear
+        nearDesc.magFilter = .nearest
+        nearDesc.sAddressMode = .clampToEdge
+        nearDesc.tAddressMode = .clampToEdge
+        let nearSampler = dev.makeSamplerState(descriptor: nearDesc)
+
         self.device = dev
         self.commandQueue = queue
         self.pipelineState = pipeline
         self.samplerState = sampler
+        self.zoomResolvePipelineState = zoomPipeline
+        self.nearestSamplerState = nearSampler
     }
 
     func makeTexture(from cgImage: CGImage) -> MTLTexture? {

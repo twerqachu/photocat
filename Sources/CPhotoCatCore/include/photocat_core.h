@@ -42,6 +42,7 @@ enum {
     PC_TOOL_GOLDEN_HOUR   = (1u << 11),
     PC_TOOL_LANDSCAPE     = PC_TOOL_GOLDEN_HOUR,
     PC_TOOL_DRAMATIC      = (1u << 12),
+    PC_TOOL_CALIBRATION   = (1u << 13),
     PC_TOOL_MOOD          = (1u << 14),
     PC_TOOL_TONING        = (1u << 15),
     PC_TOOL_GRAIN         = (1u << 16),
@@ -54,6 +55,11 @@ enum {
     PC_TOOL_DODGE_BURN    = (1u << 23),
     PC_TOOL_AI_RETOUCH    = (1u << 24),
     PC_TOOL_PORTRAIT      = (1u << 25),
+    PC_TOOL_POINT_COLOR   = (1u << 26),
+    PC_TOOL_MASKS         = (1u << 27),
+    PC_TOOL_LENS_BLUR     = (1u << 28),
+    PC_TOOL_ERASE         = (1u << 29),
+    PC_TOOL_AI_DENOISE    = (1u << 30),
     PC_TOOL_ALL           = 0xFFFFFFFFu
 };
 
@@ -95,6 +101,95 @@ typedef struct pc_heal_spot {
     float radius;   /* relative to min(width, height) */
     float strength; /* 0..1 */
 } pc_heal_spot_t;
+
+#define PC_MAX_POINT_COLORS 4
+
+typedef struct pc_point_color {
+    int enabled;
+    float src_h;   /* 0..360 deg */
+    float src_s;   /* 0..1 */
+    float src_l;   /* 0..1 */
+    float range;   /* 10..100, default 45 */
+    float shift_h; /* -100..+100 */
+    float shift_s; /* -100..+100 */
+    float shift_l; /* -100..+100 */
+} pc_point_color_t;
+
+/* Local Mask Types & Combine Ops */
+enum {
+    PC_MASK_BRUSH       = 0,
+    PC_MASK_LINEAR      = 1,
+    PC_MASK_RADIAL      = 2,
+    PC_MASK_LUMA_RANGE  = 3,
+    PC_MASK_COLOR_RANGE = 4,
+    PC_MASK_AI_SUBJECT  = 5,
+    PC_MASK_AI_SKY      = 6,
+    PC_MASK_AI_DEPTH    = 7
+};
+
+enum {
+    PC_MASK_OP_ADD       = 0,
+    PC_MASK_OP_SUBTRACT  = 1,
+    PC_MASK_OP_INTERSECT = 2
+};
+
+#define PC_MAX_MASKS 6
+#define PC_MAX_MASK_STROKES 16
+
+typedef struct pc_mask_stroke {
+    float x;       /* 0..1 */
+    float y;       /* 0..1 */
+    float radius;  /* 0.01..0.35 relative to min dim */
+    float feather; /* 0..1 */
+    int erase;     /* 0=add, 1=erase */
+} pc_mask_stroke_t;
+
+typedef struct pc_mask_layer {
+    uint32_t id;
+    int enabled;
+    int type;            /* PC_MASK_* */
+    int inverted;
+    int combine_op;      /* PC_MASK_OP_* */
+    float opacity;       /* 0..100, default 100 */
+    float feather;       /* 0..100, default 40 */
+    float x0, y0;        /* Linear start / Radial center */
+    float x1, y1;        /* Linear end */
+    float rx, ry;        /* Radial radii */
+    float range_min;     /* 0..1 (luma or depth) */
+    float range_max;     /* 0..1 */
+    float range_hue;     /* 0..360 (color range) */
+    float range_hue_width; /* 5..180 */
+    int stroke_count;
+    pc_mask_stroke_t strokes[PC_MAX_MASK_STROKES];
+    /* Local adjustments */
+    float exposure;      /* -3..+3 EV */
+    float contrast;      /* -100..+100 */
+    float highlights;    /* -100..+100 */
+    float shadows;       /* -100..+100 */
+    float temperature;   /* -100..+100 */
+    float tint;          /* -100..+100 */
+    float saturation;    /* -100..+100 */
+    float structure;     /* -100..+100 */
+    float sharpen;       /* 0..100 */
+    float denoise;       /* 0..100 */
+    char name[24];
+} pc_mask_layer_t;
+
+#define PC_MAX_ERASE_STROKES 32
+
+typedef struct pc_erase_stroke {
+    float x;
+    float y;
+    float radius;
+} pc_erase_stroke_t;
+
+typedef struct pc_lens_profile {
+    int found;
+    char matched_name[96];
+    float a, b, c;       /* PTLens radial distortion */
+    float k1, k2, k3;    /* Vignetting polynomial */
+    float vr, vb;        /* Radial TCA multipliers */
+} pc_lens_profile_t;
 
 typedef struct pc_face_geom {
     int valid;
@@ -140,7 +235,8 @@ enum {
     PC_EXPORT_JPEG = 0,
     PC_EXPORT_PNG = 1,
     PC_EXPORT_TIFF = 2,
-    PC_EXPORT_WEBP = 3
+    PC_EXPORT_WEBP = 3,
+    PC_EXPORT_HEIC_HDR = 4
 };
 
 enum {
@@ -440,6 +536,49 @@ typedef struct pc_edit_params {
     float portrait_undereye;       /* 0..100 */
     float portrait_face_light;     /* 0..100 */
 
+    /* Camera Calibration (RGB Primaries) */
+    float cal_shadow_tint; /* -100..+100 */
+    float cal_red_hue;     /* -100..+100 */
+    float cal_red_sat;     /* -100..+100 */
+    float cal_green_hue;   /* -100..+100 */
+    float cal_green_sat;   /* -100..+100 */
+    float cal_blue_hue;    /* -100..+100 */
+    float cal_blue_sat;    /* -100..+100 */
+
+    /* Point Color (selective HSL) */
+    pc_point_color_t point_colors[PC_MAX_POINT_COLORS];
+
+    /* Local Masking Engine */
+    int mask_count;
+    pc_mask_layer_t masks[PC_MAX_MASKS];
+
+    /* AI Lens Blur (Depth Anything V2) */
+    float lens_blur_amount;      /* 0..100 */
+    float lens_blur_focus_x;     /* 0..1, default 0.5 */
+    float lens_blur_focus_y;     /* 0..1, default 0.5 */
+    float lens_blur_focus_depth; /* 0..1, or < 0 to sample at focus_x/focus_y */
+    float lens_blur_focus_range; /* 0..100, default 25 */
+    float lens_blur_bokeh_boost; /* 0..100, default 30 */
+
+    /* GenErase (LaMa ONNX) */
+    int erase_stroke_count;
+    pc_erase_stroke_t erase_strokes[PC_MAX_ERASE_STROKES];
+
+    /* AI Neural Denoise (SCUNet ONNX) */
+    float ai_denoise_amount; /* 0..100 */
+
+    /* Auto Lens Profile (PTLens / lensfun compatible) */
+    int optics_auto_profile;
+    float optics_profile_a;
+    float optics_profile_b;
+    float optics_profile_c;
+    float optics_profile_k1;
+    float optics_profile_k2;
+    float optics_profile_k3;
+    float optics_profile_vr;
+    float optics_profile_vb;
+    char optics_profile_name[96];
+
     /* Preset Metadata (UI/storage; pipeline applies exact parameter values) */
     float preset_amount; /* 0.0..1.0, default 1.0 */
 } pc_edit_params_t;
@@ -532,6 +671,8 @@ typedef struct pc_photo_record {
     char ai_quality_bucket[32];
     int ai_burst_group;
     int ai_is_burst_best;
+    int64_t parent_photo_id;
+    char copy_name[64];
 } pc_photo_record_t;
 
 typedef struct pc_photo_ai {
@@ -663,6 +804,9 @@ pc_status_t pc_image_to_rgba8_ex(const pc_image_t *src, int highlight_clip,
 void pc_rgba8_free(pc_rgba8_t *img);
 
 pc_status_t pc_compute_histogram(const pc_image_t *img, pc_histogram_t *out_hist);
+pc_status_t pc_compute_vectorscope(const pc_image_t *img, uint32_t out_grid64[64 * 64], uint32_t *out_max);
+pc_status_t pc_sample_hsl_at(const pc_image_t *img, float nx, float ny, float *out_h, float *out_s, float *out_l);
+pc_status_t pc_image_to_rgba16f(const pc_image_t *src, uint16_t **out_rgba16f, int *out_w, int *out_h);
 pc_status_t pc_analyze_scene(const pc_image_t *img, pc_scene_analysis_t *out_scene);
 pc_status_t pc_estimate_wb_from_point(const pc_image_t *img, float nx, float ny,
                                       float *out_temp, float *out_tint, float out_sample_rgb[3]);
@@ -702,6 +846,9 @@ pc_status_t pc_image_load(const char *path, int max_dim, int half_size_raw, pc_i
 pc_status_t pc_image_load_fast_preview(const char *path, int max_dim, pc_image_t **out_img);
 pc_status_t pc_image_load_thumbnail(const char *path, int max_dim, pc_image_t **out_img);
 pc_status_t pc_image_export(const pc_image_t *img, const char *dst_path, const pc_export_options_t *opts);
+/* Also writes camera, exposure, date and GPS from `exif` (may be NULL). The matching ICC profile is always embedded. */
+pc_status_t pc_image_export_ex(const pc_image_t *img, const char *dst_path,
+                               const pc_export_options_t *opts, const pc_exif_t *exif);
 
 /* ============================================================================
  * Neural Photo Enhancement API (ONNX Runtime C API)
@@ -718,8 +865,69 @@ pc_status_t pc_ai_predict_params(const pc_image_t *img, int style_id, pc_ai_pred
 pc_status_t pc_ai_generate_adaptive_cube(const pc_image_t *img, const char *out_cube_path, float *out_weights3);
 pc_status_t pc_ai_geolocate(const pc_image_t *img, pc_geo_prediction_t *out_pred);
 pc_status_t pc_ai_clip_embed(const pc_image_t *img, float out_embed768[768]);
+int pc_ai_has_aesthetic_model(void);
+pc_status_t pc_ai_predict_aesthetic(const pc_image_t *img,
+                                    float *out_score_10,
+                                    float *out_embed768_opt);
 pc_status_t pc_ai_apply_rsfnet(const pc_image_t *src, int style, float amount_01, pc_image_t **out_dst);
 pc_status_t pc_ai_estimate_retouch_sliders(const pc_image_t *src, int style, pc_edit_params_t *out_sliders);
+int pc_ai_has_inpaint_model(void);
+pc_status_t pc_ai_inpaint_rgb8(const uint8_t *rgb_chw, const uint8_t *mask_1ch, int w, int h, uint8_t *out_rgb_chw);
+int pc_ai_has_depth_model(void);
+pc_status_t pc_ai_predict_depth(const pc_image_t *img, float *out_depth, int dst_w, int dst_h);
+int pc_ai_has_lama_model(void);
+pc_status_t pc_ai_inpaint_lama_rgb8(const uint8_t *rgb_chw, const uint8_t *mask_1ch, int w, int h, uint8_t *out_rgb_chw);
+int pc_ai_has_denoise_model(void);
+pc_status_t pc_ai_denoise_neural(const pc_image_t *src, float amount_01, pc_image_t **out_dst);
+int pc_ai_has_superres_model(void);
+pc_status_t pc_ai_super_resolution(const pc_image_t *src, int scale, pc_image_t **out_dst);
+
+/* Local Masks AI Alpha Registry & Overlay */
+void pc_mask_set_ai_alpha(uint32_t mask_id, const uint8_t *alpha, int w, int h);
+void pc_mask_clear_ai_alphas(void);
+pc_status_t pc_mask_render_overlay(const pc_image_t *img, const pc_edit_params_t *params,
+                                   int active_mask_index, pc_rgba8_t **out_overlay);
+
+/* Pure C11 Lens Profiles (built-in + lensfun XML scanner) */
+pc_status_t pc_lens_match_profile(const char *camera_make, const char *camera_model,
+                                  const char *lens_model, double focal_mm,
+                                  pc_lens_profile_t *out_profile);
+pc_status_t pc_lens_apply_in_place(pc_image_t *img, const pc_edit_params_t *params);
+
+/* Adobe-compatible XMP Sidecars */
+pc_status_t pc_xmp_sidecar_path(const char *photo_path, char *out_path, size_t cap);
+pc_status_t pc_xmp_write_sidecar(const char *photo_path, const pc_edit_params_t *params,
+                                 int rating, int flag, int is_favorite,
+                                 int has_gps, double gps_lat, double gps_lon);
+pc_status_t pc_xmp_read_sidecar(const char *photo_path, pc_edit_params_t *inout_params,
+                                int *out_rating, int *out_flag, int *out_favorite,
+                                int *out_has_gps, double *out_lat, double *out_lon);
+
+/* ============================================================================
+ * Native C Vision-Language Model API (llama.cpp + libmtmd + Metal)
+ * ============================================================================ */
+
+typedef void (*pc_vlm_status_fn)(const char *message, void *user_data);
+
+pc_status_t pc_vlm_init(const char *model_path, const char *mmproj_path,
+                        char *out_err, size_t out_err_len);
+void pc_vlm_shutdown(void);
+int pc_vlm_is_loaded(void);
+pc_status_t pc_vlm_analyze(const pc_image_t *img,
+                           const char *user_prompt,
+                           const char *telemetry_json,
+                           char *out_json, size_t out_json_len,
+                           double *out_infer_ms,
+                           pc_vlm_status_fn status_cb, void *status_user_data,
+                           char *out_err, size_t out_err_len);
+
+/* ============================================================================
+ * Metal GPU Acceleration API
+ * ============================================================================ */
+
+int pc_gpu_is_available(void);
+const char *pc_gpu_device_name(void);
+void pc_gpu_set_enabled(int enabled);
 
 /* ============================================================================
  * 3D LUT API
@@ -746,6 +954,12 @@ pc_status_t pc_process_image(const pc_image_t *src,
                              const pc_edit_params_t *params,
                              int apply_crop,
                              pc_image_t **out_dst);
+/* For slider drags: like pc_process_image, but neural retouch masks may come from an earlier frame of
+ * the same photo. Always follow a drag with pc_process_image for the exact result. */
+pc_status_t pc_process_image_interactive(const pc_image_t *src,
+                                         const pc_edit_params_t *params,
+                                         int apply_crop,
+                                         pc_image_t **out_dst);
 
 /* JSON serialization (caller must free *out_json using pc_free_string) */
 pc_status_t pc_edit_params_to_json(const pc_edit_params_t *params, char **out_json);
@@ -946,6 +1160,12 @@ pc_status_t pc_catalog_set_photo_ai(pc_catalog_t *cat, int64_t photo_id, const p
 pc_status_t pc_catalog_clear_photo_ai(pc_catalog_t *cat, int64_t photo_id);
 pc_status_t pc_catalog_list_ai_categories(pc_catalog_t *cat, pc_ai_group_t **out_groups, int *out_count);
 pc_status_t pc_catalog_get_ai_summary(pc_catalog_t *cat, pc_ai_summary_t *out_summary);
+/* Writes a consistent copy of the open catalog to dst_path, replacing any file there. */
+pc_status_t pc_catalog_backup(pc_catalog_t *cat, const char *dst_path);
+
+/* Creates a virtual copy sharing the source file path with independent edits/rating/flag. */
+pc_status_t pc_catalog_create_virtual_copy(pc_catalog_t *cat, int64_t photo_id,
+                                           const char *copy_name, int64_t *out_copy_id);
 
 void pc_free_records(void *ptr);
 

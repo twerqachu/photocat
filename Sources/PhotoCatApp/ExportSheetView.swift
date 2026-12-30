@@ -36,6 +36,20 @@ struct ExportSheetView: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(PCTheme.textPrimary)
                 Spacer()
+                if PhotoCatGPU.isAvailable {
+                    HStack(spacing: 4) {
+                        Image(systemName: "bolt.fill")
+                            .font(.system(size: 8.5, weight: .bold))
+                        Text("Metal GPU")
+                            .font(.system(size: 9.5, weight: .semibold))
+                    }
+                    .foregroundColor(PCTheme.accentWarm)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(PCTheme.accentWarmSoft)
+                    .clipShape(Capsule())
+                    .help("Accelerated on \(PhotoCatGPU.deviceName)")
+                }
             }
 
             // One-click delivery presets
@@ -93,12 +107,15 @@ struct ExportSheetView: View {
                             Text("PNG").tag(Int32(PC_EXPORT_PNG))
                             Text("TIFF").tag(Int32(PC_EXPORT_TIFF))
                             Text("WebP").tag(Int32(PC_EXPORT_WEBP))
+                            Text("HEIC HDR").tag(Int32(PC_EXPORT_HEIC_HDR))
                         }
                         .labelsHidden()
                         .frame(width: 210)
                     }
 
-                    if state.exportSettings.format == Int32(PC_EXPORT_JPEG) || state.exportSettings.format == Int32(PC_EXPORT_WEBP) {
+                    if state.exportSettings.format == Int32(PC_EXPORT_JPEG)
+                        || state.exportSettings.format == Int32(PC_EXPORT_WEBP)
+                        || state.exportSettings.format == Int32(PC_EXPORT_HEIC_HDR) {
                         GridRow {
                             fieldLabel("Quality")
                             HStack(spacing: 10) {
@@ -158,6 +175,18 @@ struct ExportSheetView: View {
                             }
                         }
                     }
+
+                    GridRow {
+                        fieldLabel("AI Upscale")
+                        Picker("", selection: $state.exportSettings.superResScale) {
+                            Text("Off").tag(1)
+                            Text("2×").tag(2)
+                            Text("4×").tag(4)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 210)
+                    }
                 }
             }
 
@@ -195,6 +224,15 @@ struct ExportSheetView: View {
                     }
                 }
             }
+
+            HStack(spacing: 18) {
+                Toggle("Include camera metadata", isOn: $state.exportSettings.includeMetadata)
+                Toggle("Include location (GPS)", isOn: $state.exportSettings.includeLocation)
+                    .disabled(!state.exportSettings.includeMetadata)
+            }
+            .toggleStyle(.checkbox)
+            .font(.system(size: 11.5))
+            .foregroundColor(PCTheme.textSecondary)
 
             Toggle("Reveal exported files in Finder", isOn: $state.exportSettings.openInFinder)
                 .toggleStyle(.checkbox)
