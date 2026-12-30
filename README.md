@@ -7,11 +7,12 @@
 **Native, local-first photo catalog and non-destructive RAW editor powered by a portable C11 + Metal GPU core.**
 
 [![CI](https://github.com/twerqachu/photocat/actions/workflows/ci.yml/badge.svg)](https://github.com/twerqachu/photocat/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/twerqachu/photocat?color=E8A84A&label=Release)](https://github.com/twerqachu/photocat/releases)
+[![Release](https://github.com/twerqachu/photocat/actions/workflows/release.yml/badge.svg)](https://github.com/twerqachu/photocat/releases)
+[![Metal GPU](https://img.shields.io/badge/GPU-Metal%2015%20Kernels-E8A84A)](docs/MULTIPLATFORM.md)
+<br />
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20%2F%20Intel-111318?logo=apple&logoColor=white)](docs/MULTIPLATFORM.md)
 [![Linux C11](https://img.shields.io/badge/Linux-x86__64%20C11%20Core-111318?logo=linux&logoColor=white)](docs/MULTIPLATFORM.md)
 [![Windows C11](https://img.shields.io/badge/Windows-x64%20MSYS2%20UCRT64-111318?logo=windows&logoColor=0078D4)](docs/MULTIPLATFORM.md)
-[![Metal GPU](https://img.shields.io/badge/GPU-Metal%2015%20Kernels-E8A84A)](docs/MULTIPLATFORM.md)
 
 </div>
 

@@ -24,8 +24,7 @@ jobs:
 
       - name: Build & test (Swift + C11 + Metal)
         run: |
-          swift build
-          if ! swift test; then
+          if ! swift test -c release; then
             echo "=== Crash report dump (if any) ==="
             sleep 3
             for f in $(ls -t ~/Library/Logs/DiagnosticReports/xctest* /Library/Logs/DiagnosticReports/xctest* 2>/dev/null | head -n 1); do

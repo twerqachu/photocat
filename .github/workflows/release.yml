@@ -37,7 +37,7 @@ jobs:
           brew install libraw little-cms2 libpng libtiff jpeg-turbo libheif webp onnxruntime llama.cpp
 
       - name: Run tests
-        run: swift test
+        run: swift test -c release
 
       - name: Package DMG & ZIP
         run: ./scripts/package_release.sh "${{ steps.ver.outputs.version }}" dist
