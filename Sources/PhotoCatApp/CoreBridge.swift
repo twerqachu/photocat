@@ -962,27 +962,32 @@ extension pc_edit_params_t {
     }
 
     func blended(with target: pc_edit_params_t, amount: Float) -> pc_edit_params_t {
-        var b = self
-        var t = target
-        var out = pc_edit_params_t()
-        pc_edit_params_blend(&b, &t, amount, &out)
-        return out
+        let outPtr = UnsafeMutablePointer<pc_edit_params_t>.allocate(capacity: 1)
+        defer { outPtr.deallocate() }
+        withUnsafePointer(to: self) { bPtr in
+            withUnsafePointer(to: target) { tPtr in
+                pc_edit_params_blend(bPtr, tPtr, amount, outPtr)
+            }
+        }
+        return outPtr.move()
     }
 
     /// Default look with this photo's own crop, rotation and flips
     var neutralPreservingGeometry: pc_edit_params_t {
-        var base = pc_edit_params_t.makeDefault()
-        base.crop_x = crop_x
-        base.crop_y = crop_y
-        base.crop_w = crop_w
-        base.crop_h = crop_h
-        base.straighten = straighten
-        base.rotate_steps = rotate_steps
-        base.flip_h = flip_h
-        base.flip_v = flip_v
+        let outPtr = UnsafeMutablePointer<pc_edit_params_t>.allocate(capacity: 1)
+        defer { outPtr.deallocate() }
+        pc_edit_params_default(outPtr)
+        outPtr.pointee.crop_x = crop_x
+        outPtr.pointee.crop_y = crop_y
+        outPtr.pointee.crop_w = crop_w
+        outPtr.pointee.crop_h = crop_h
+        outPtr.pointee.straighten = straighten
+        outPtr.pointee.rotate_steps = rotate_steps
+        outPtr.pointee.flip_h = flip_h
+        outPtr.pointee.flip_v = flip_v
         let crop = UInt32(PC_TOOL_CROP)
-        base.enabled_tools = (base.enabled_tools & ~crop) | (enabled_tools & crop)
-        return base
+        outPtr.pointee.enabled_tools = (outPtr.pointee.enabled_tools & ~crop) | (enabled_tools & crop)
+        return outPtr.move()
     }
 
     var jsonString: String? {

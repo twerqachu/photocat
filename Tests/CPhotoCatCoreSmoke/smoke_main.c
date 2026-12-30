@@ -155,6 +155,18 @@ int main(void) {
     pc_edit_params_default(p2);
     CHECK(pc_xmp_read_sidecar("photocat_smoke_tmp/test.jpg", p2, &rating, &flag, &fav, &has_gps, &lat, &lon) == PC_OK,
           "pc_xmp_read_sidecar");
+    if (!(rating == 5 && flag == 1 && fav == 1 && has_gps == 1)) {
+        fprintf(stderr, "XMP got: rating=%d flag=%d fav=%d has_gps=%d lat=%f lon=%f\n",
+                rating, flag, fav, has_gps, lat, lon);
+        FILE *xf = fopen("photocat_smoke_tmp/test.xmp", "rb");
+        if (xf) {
+            char xbuf[2048];
+            size_t xn = fread(xbuf, 1, sizeof(xbuf) - 1, xf);
+            fclose(xf);
+            xbuf[xn] = '\0';
+            fprintf(stderr, "XMP file:\n%s\n", xbuf);
+        }
+    }
     CHECK(rating == 5 && flag == 1 && fav == 1 && has_gps == 1, "xmp metadata");
     CHECK(fabsf(p2->exposure - 0.45f) < 0.01f, "xmp exposure");
 

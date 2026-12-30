@@ -6,6 +6,8 @@
 #include <unistd.h>
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
+#elif defined(_WIN32)
+#include <windows.h>
 #endif
 
 /* ============================================================================
@@ -88,7 +90,13 @@ static void *pc_worker_entry(void *arg) {
 }
 
 static int pc_num_threads(void) {
+#ifdef _WIN32
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = (int)si.dwNumberOfProcessors;
+#else
     long n = sysconf(_SC_NPROCESSORS_ONLN);
+#endif
     if (n < 1) return 1;
     if (n > 8) return 8;
     return (int)n;

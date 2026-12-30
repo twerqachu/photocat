@@ -25,7 +25,13 @@ jobs:
       - name: Build & test (Swift + C11 + Metal)
         run: |
           swift build
-          swift test
+          if ! swift test; then
+            echo "=== Crash report dump (if any) ==="
+            for f in $(ls -t ~/Library/Logs/DiagnosticReports/xctest* 2>/dev/null | head -n 1); do
+              python3 -c 'import json,sys; j=json.loads(open(sys.argv[1]).read().split("\n",1)[1]); print("EXC:",j.get("exception")); ft=j.get("faultingThread",0); print("QUEUE:",j["threads"][ft].get("queue")); [print(" ",j["usedImages"][fr["imageIndex"]]["name"],fr.get("symbol",fr.get("imageOffset"))) for fr in j["threads"][ft]["frames"][:25]]' "$f" || head -n 60 "$f"
+            done
+            exit 1
+          fi
 
       - name: Build portable PhotoCat.app (--open --bundle-dylibs)
         run: ./scripts/build_app.sh --open --bundle-dylibs
