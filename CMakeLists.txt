@@ -75,8 +75,14 @@ target_link_libraries(photocat_core PUBLIC
     PkgConfig::SQLITE3
     PkgConfig::ZLIB
     Threads::Threads
-    ${CMAKE_DL_LIBS}
 )
+
+if(WIN32)
+    find_library(DL_LIBRARY NAMES dl libdl REQUIRED)
+    target_link_libraries(photocat_core PUBLIC ${DL_LIBRARY})
+else()
+    target_link_libraries(photocat_core PUBLIC ${CMAKE_DL_LIBS})
+endif()
 
 if(LIBHEIF_FOUND)
     target_include_directories(photocat_core PRIVATE ${LIBHEIF_INCLUDE_DIRS})

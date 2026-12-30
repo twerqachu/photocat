@@ -2124,6 +2124,10 @@ final class AppState: ObservableObject {
         rsfnetPreviewTask?.cancel()
         presetPreviewTask?.cancel()
         isLoadingPhoto = true
+        workingProxy = nil
+        interactiveProxy = nil
+        presetProxy = nil
+        proxyPhotoID = nil
         if !undoStack.isEmpty { undoStack.removeAll() }
         if !redoStack.isEmpty { redoStack.removeAll() }
         if !thumbStore.presetPreviews.isEmpty { thumbStore.presetPreviews.removeAll() }
@@ -2269,9 +2273,11 @@ final class AppState: ObservableObject {
             self.originalImage = orig
             self.rsfnetFittedCache.removeAll()
             self.hoverPreviewCache.removeAll()
+            self.thumbStore.presetPreviews.removeAll()
             self.rsfnetPreviewRequestedGen = -1
             if self.mode == .edit {
                 self.generateRSFNetPreviewsIfNeeded()
+                self.generatePresetPreviewsIfNeeded()
             }
             // Re-render current edits on the true 16-bit RAW without resetting user edits
             self.scheduleRender(interactive: false)
@@ -3569,7 +3575,7 @@ final class AppState: ObservableObject {
     }
 
     func generateRSFNetPreviewsIfNeeded() {
-        guard hasRSFNet, let thumb = presetProxy else { return }
+        guard hasRSFNet, let thumb = presetProxy, let photoID = activePhotoID, proxyPhotoID == photoID else { return }
         let gen = previewGeneration
         let available = availablePrimaryRetouchStyles + availableComparisonRetouchStyles
         let stylesNeeded = available.filter { thumbStore.rsfnetPreviews[$0.rawValue] == nil || rsfnetFittedCache[$0.rawValue] == nil }
@@ -3587,11 +3593,11 @@ final class AppState: ObservableObject {
                 p.rsfnet_style = style.rawValue
                 p.rsfnet_amount = 100
                 p.enabled_tools |= UInt32(PC_TOOL_AI_RETOUCH)
-                let cg = srgbThumb.process(params: p, applyCrop: false)?.toCGImage()
+                let cg = withUnsafePointer(to: &p) { srgbThumb.process(paramsPtr: $0, applyCrop: false) }?.toCGImage()
                 let fitted = AIEngine.estimateRetouchSliders(image: srgbThumb, style: style.rawValue)
                 if Task.isCancelled { return }
                 await MainActor.run { [weak self] in
-                    guard let self, self.previewGeneration == gen else { return }
+                    guard let self, self.previewGeneration == gen, self.activePhotoID == photoID else { return }
                     if let cg {
                         self.thumbStore.rsfnetPreviews[style.rawValue] = cg
                     }
@@ -3605,7 +3611,7 @@ final class AppState: ObservableObject {
 
     func generatePresetPreviewsIfNeeded() {
         generateRSFNetPreviewsIfNeeded()
-        guard let thumb = presetProxy else { return }
+        guard let thumb = presetProxy, let photoID = activePhotoID, proxyPhotoID == photoID else { return }
         let gen = previewGeneration
         let recSet = Set(recommendedPresetIDs)
         let needed = presets
@@ -3632,7 +3638,9 @@ final class AppState: ObservableObject {
                     nextIdx += 1
                     group.addTask {
                         guard !Task.isCancelled,
-                              let cg = thumb.process(params: preset.params, applyCrop: false)?.toCGImage() else {
+                              let cg = withUnsafePointer(to: preset.params, {
+                                  thumb.process(paramsPtr: $0, applyCrop: false)
+                              })?.toCGImage() else {
                             return nil
                         }
                         return (preset.id, cg)
@@ -3656,7 +3664,7 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled else { return }
             let finalBatch = batch
             await MainActor.run { [weak self] in
-                guard let self, self.previewGeneration == gen else { return }
+                guard let self, self.previewGeneration == gen, self.activePhotoID == photoID else { return }
                 self.thumbStore.presetPreviews.merge(finalBatch) { _, b in b }
             }
         }

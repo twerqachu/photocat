@@ -24,16 +24,34 @@ static void pc_xmp_format_gps(double val, char pos_hemi, char neg_hemi, char *ou
 
 static int pc_xmp_parse_gps(const char *s, double *out_val) {
     if (!s || !s[0] || !out_val) return 0;
-    int deg = 0;
-    double mins = 0.0;
-    char hemi = 0;
-    if (sscanf(s, "%d,%lf%c", &deg, &mins, &hemi) == 3) {
-        double v = (double)deg + mins / 60.0;
-        if (hemi == 'S' || hemi == 'W' || hemi == 's' || hemi == 'w') v = -v;
-        *out_val = v;
-        return 1;
+    char tmp[64];
+    pc_copy_str(tmp, sizeof(tmp), s);
+    size_t len = strlen(tmp);
+    while (len > 0 && (tmp[len - 1] == ' ' || tmp[len - 1] == '\t' ||
+                       tmp[len - 1] == '\r' || tmp[len - 1] == '\n')) {
+        tmp[--len] = '\0';
     }
-    return 0;
+    if (len < 3) return 0;
+    /* Strip hemisphere suffix before strtod so trailing 'E' is not parsed as an exponent on glibc. */
+    char hemi = tmp[len - 1];
+    if (hemi != 'N' && hemi != 'n' && hemi != 'S' && hemi != 's' &&
+        hemi != 'E' && hemi != 'e' && hemi != 'W' && hemi != 'w') {
+        return 0;
+    }
+    tmp[--len] = '\0';
+    char *comma = strchr(tmp, ',');
+    if (!comma) return 0;
+    *comma = '\0';
+    char *end1 = NULL, *end2 = NULL;
+    long deg = strtol(tmp, &end1, 10);
+    double mins = strtod(comma + 1, &end2);
+    if (end1 == tmp || *end1 != '\0' || end2 == comma + 1 || *end2 != '\0') {
+        return 0;
+    }
+    double v = (double)deg + mins / 60.0;
+    if (hemi == 'S' || hemi == 'W' || hemi == 's' || hemi == 'w') v = -v;
+    *out_val = v;
+    return 1;
 }
 
 static int pc_xmp_extract_attr(const char *xml, const char *attr, char *out, size_t cap) {

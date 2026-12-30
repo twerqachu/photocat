@@ -3078,4 +3078,70 @@ final class PhotoCatSystemTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testPresetPreviewsNeverUseStalePreviousPhotoProxy() async throws {
+        func writeSolidJPEG(_ url: URL, r: Float, g: Float, b: Float) throws {
+            var ptr: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(pc_image_create(128, 96, &ptr), PC_OK)
+            let img = ManagedImage(try XCTUnwrap(ptr))
+            for i in 0..<(128 * 96) {
+                img.ptr.pointee.pixels[i * 4 + 0] = r
+                img.ptr.pointee.pixels[i * 4 + 1] = g
+                img.ptr.pointee.pixels[i * 4 + 2] = b
+                img.ptr.pointee.pixels[i * 4 + 3] = 1.0
+            }
+            let opts = pc_export_options_t(
+                format: Int32(PC_EXPORT_JPEG), quality: 95, bit_depth: 8,
+                resize_mode: Int32(PC_RESIZE_NONE), resize_value: 0, color_space: Int32(PC_CS_SRGB)
+            )
+            XCTAssertEqual(img.export(to: url.path, options: opts), PC_OK)
+        }
+
+        func meanRGB(_ cg: CGImage) -> (Float, Float, Float) {
+            var buf = [UInt8](repeating: 0, count: 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &buf, width: 1, height: 1, bitsPerComponent: 8, bytesPerRow: 4,
+                space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return (0, 0, 0) }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return (Float(buf[0]) / 255.0, Float(buf[1]) / 255.0, Float(buf[2]) / 255.0)
+        }
+
+        let dir = tempDir.appendingPathComponent("stale-presets", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let redURL = dir.appendingPathComponent("01_red.jpg")
+        let blueURL = dir.appendingPathComponent("02_blue.jpg")
+        try writeSolidJPEG(redURL, r: 0.90, g: 0.12, b: 0.10)
+        try writeSolidJPEG(blueURL, r: 0.10, g: 0.25, b: 0.92)
+
+        let (state, cat, _, _) = makeIsolatedAppState(subpath: "stale-presets-cat")
+        _ = await importURLs([redURL, blueURL], into: cat)
+        await state.refreshCatalog()
+        await state.refreshPresets()
+        guard let redPhoto = state.photos.first(where: { $0.filename == "01_red.jpg" }),
+              let bluePhoto = state.photos.first(where: { $0.filename == "02_blue.jpg" }),
+              let firstPreset = state.presets.first(where: { $0.params.bw_enabled == 0 }) else {
+            XCTFail("Missing test photos or presets")
+            return
+        }
+
+        // Load red photo and populate preset previews
+        state.selectPhoto(redPhoto, openIn: .edit)
+        let gotRed = await waitUntil(timeout: 8) { state.thumbStore.presetPreviews[firstPreset.id] != nil }
+        XCTAssertTrue(gotRed)
+        let redRGB = meanRGB(try XCTUnwrap(state.thumbStore.presetPreviews[firstPreset.id]))
+        XCTAssertGreaterThan(redRGB.0, redRGB.2, "Red photo preset preview should be red-dominant")
+
+        // Switch to blue photo and immediately trigger preview generation before load finishes
+        state.selectPhoto(bluePhoto, openIn: .edit)
+        state.generatePresetPreviewsIfNeeded()
+        XCTAssertTrue(state.thumbStore.presetPreviews.isEmpty, "Stale previous photo previews must not repopulate during load")
+
+        let gotBlue = await waitUntil(timeout: 8) { state.thumbStore.presetPreviews[firstPreset.id] != nil }
+        XCTAssertTrue(gotBlue)
+        let blueRGB = meanRGB(try XCTUnwrap(state.thumbStore.presetPreviews[firstPreset.id]))
+        XCTAssertGreaterThan(blueRGB.2, blueRGB.0, "Blue photo preset preview must reflect blue photo, not stale red photo")
+    }
 }
