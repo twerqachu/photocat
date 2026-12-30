@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="docs/images/logo.png" alt="PhotoCat" width="128" />
+<img src="docs/images/logo.png" alt="PhotoCat" width="156" />
 
 # PhotoCat
 
