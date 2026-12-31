@@ -1474,11 +1474,65 @@ func setTuple8(_ t: inout (Float, Float, Float, Float, Float, Float, Float, Floa
 
 final class ThumbnailCache: @unchecked Sendable {
     static let shared = ThumbnailCache()
+    static let filmstripMaxPixelSize: Int = 320
+
+    final class DecodeToken: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cancelled = false
+        private weak var operation: Operation?
+
+        fileprivate func attach(_ op: Operation) {
+            let shouldCancel: Bool
+            lock.lock()
+            operation = op
+            shouldCancel = cancelled
+            lock.unlock()
+            if shouldCancel {
+                op.cancel()
+            }
+        }
+
+        var isCancelled: Bool {
+            lock.lock()
+            let val = cancelled
+            lock.unlock()
+            return val
+        }
+
+        func cancel() {
+            let op: Operation?
+            lock.lock()
+            cancelled = true
+            op = operation
+            lock.unlock()
+            op?.cancel()
+        }
+    }
+
     private let cache = NSCache<NSString, NSImage>()
+    private let filmstripCache = NSCache<NSString, CGImage>()
+    private let filmstripDecodeQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "photocat.filmstrip.decode"
+        q.maxConcurrentOperationCount = 4
+        q.qualityOfService = .userInitiated
+        return q
+    }()
+    private let filmstripPrefetchQueue: OperationQueue = {
+        let q = OperationQueue()
+        q.name = "photocat.filmstrip.prefetch"
+        q.maxConcurrentOperationCount = 2
+        q.qualityOfService = .utility
+        return q
+    }()
+    private let stateLock = NSLock()
+    private var missingEditedPaths = Set<String>()
 
     private init() {
         cache.countLimit = 1200
         cache.totalCostLimit = 256 * 1024 * 1024
+        filmstripCache.countLimit = 2400
+        filmstripCache.totalCostLimit = 128 * 1024 * 1024
     }
 
     private static func decodeEagerNSImage(atPath path: String) -> NSImage? {
@@ -1495,6 +1549,52 @@ final class ThumbnailCache: @unchecked Sendable {
         return NSImage(contentsOfFile: path)
     }
 
+    static func decodeDownsampledCGImage(atPath path: String, maxPixelSize: Int = filmstripMaxPixelSize) -> CGImage? {
+        let url = URL(fileURLWithPath: path)
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let thumbOpts: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        if let cg = CGImageSourceCreateThumbnailAtIndex(src, 0, thumbOpts as CFDictionary) {
+            return cg
+        }
+        let fullOpts: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true,
+            kCGImageSourceShouldCache: true
+        ]
+        return CGImageSourceCreateImageAtIndex(src, 0, fullOpts as CFDictionary)
+    }
+
+    private func isKnownMissingEditedPath(_ path: String) -> Bool {
+        stateLock.lock()
+        let missing = missingEditedPaths.contains(path)
+        stateLock.unlock()
+        return missing
+    }
+
+    private func markMissingEditedPath(_ path: String) {
+        stateLock.lock()
+        missingEditedPaths.insert(path)
+        stateLock.unlock()
+    }
+
+    func invalidateMissingEditedPaths() {
+        stateLock.lock()
+        missingEditedPaths.removeAll()
+        stateLock.unlock()
+    }
+
+    private func storeFilmstripCGImage(_ cg: CGImage, forPath path: String) {
+        let cost = max(1, cg.width * cg.height * 4)
+        filmstripCache.setObject(cg, forKey: path as NSString, cost: cost)
+        stateLock.lock()
+        missingEditedPaths.remove(path)
+        stateLock.unlock()
+    }
+
     func image(forPath path: String) -> NSImage? {
         cache.object(forKey: path as NSString)
     }
@@ -1502,6 +1602,10 @@ final class ThumbnailCache: @unchecked Sendable {
     func store(_ image: NSImage, forPath path: String) {
         let cost = max(1, Int(image.size.width * image.size.height) * 4)
         cache.setObject(image, forKey: path as NSString, cost: cost)
+        filmstripCache.removeObject(forKey: path as NSString)
+        stateLock.lock()
+        missingEditedPaths.remove(path)
+        stateLock.unlock()
     }
 
     /// Synchronous memory-only lookup so cards display cached thumbs on frame 0 without flicker
@@ -1510,6 +1614,79 @@ final class ThumbnailCache: @unchecked Sendable {
             if let hit = image(forPath: path) { return hit }
         }
         return nil
+    }
+
+    /// Synchronous memory-only CGImage lookup for zero-flicker CALayer filmstrip cells.
+    func cachedFilmstripCGImage(editedPath: String?, thumbPath: String) -> CGImage? {
+        if let ep = editedPath, !ep.isEmpty, !isKnownMissingEditedPath(ep) {
+            if let hit = filmstripCache.object(forKey: ep as NSString) {
+                return hit
+            }
+            if let ns = cache.object(forKey: ep as NSString),
+               let cg = ns.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+                return cg
+            }
+        }
+        guard !thumbPath.isEmpty else { return nil }
+        if let hit = filmstripCache.object(forKey: thumbPath as NSString) {
+            return hit
+        }
+        if let ns = cache.object(forKey: thumbPath as NSString),
+           let cg = ns.cgImage(forProposedRect: nil, context: nil, hints: nil) {
+            return cg
+        }
+        return nil
+    }
+
+    /// Bounded, cancellable, downsampled CGImage loader for smooth filmstrip scrolling.
+    @discardableResult
+    func loadFilmstripCGImage(
+        editedPath: String?,
+        thumbPath: String,
+        maxPixelSize: Int = ThumbnailCache.filmstripMaxPixelSize,
+        isPrefetch: Bool = false,
+        completion: @escaping @Sendable (CGImage?) -> Void
+    ) -> DecodeToken? {
+        guard (editedPath?.isEmpty == false) || !thumbPath.isEmpty else {
+            return nil
+        }
+        let token = DecodeToken()
+        let queue = isPrefetch ? filmstripPrefetchQueue : filmstripDecodeQueue
+        let op = BlockOperation()
+        op.addExecutionBlock { [weak self, weak op] in
+            guard let self, !token.isCancelled, op?.isCancelled != true else { return }
+
+            var resolved: CGImage?
+            if let ep = editedPath, !ep.isEmpty, !self.isKnownMissingEditedPath(ep) {
+                if let cached = self.filmstripCache.object(forKey: ep as NSString) {
+                    resolved = cached
+                } else if let decoded = Self.decodeDownsampledCGImage(atPath: ep, maxPixelSize: maxPixelSize) {
+                    self.storeFilmstripCGImage(decoded, forPath: ep)
+                    resolved = decoded
+                } else {
+                    self.markMissingEditedPath(ep)
+                }
+            }
+
+            if resolved == nil, !token.isCancelled, op?.isCancelled != true, !thumbPath.isEmpty {
+                if let cached = self.filmstripCache.object(forKey: thumbPath as NSString) {
+                    resolved = cached
+                } else if let decoded = Self.decodeDownsampledCGImage(atPath: thumbPath, maxPixelSize: maxPixelSize) {
+                    self.storeFilmstripCGImage(decoded, forPath: thumbPath)
+                    resolved = decoded
+                }
+            }
+
+            guard !token.isCancelled, op?.isCancelled != true else { return }
+            let finalImage = resolved
+            DispatchQueue.main.async {
+                guard !token.isCancelled else { return }
+                completion(finalImage)
+            }
+        }
+        token.attach(op)
+        queue.addOperation(op)
+        return token
     }
 
     /// Thumbnail to show for a photo: the edited render if there is one, else the original
@@ -1526,10 +1703,19 @@ final class ThumbnailCache: @unchecked Sendable {
 
     func remove(forPath path: String) {
         cache.removeObject(forKey: path as NSString)
+        filmstripCache.removeObject(forKey: path as NSString)
+        stateLock.lock()
+        missingEditedPaths.remove(path)
+        stateLock.unlock()
     }
 
     func clearAll() {
         cache.removeAllObjects()
+        filmstripCache.removeAllObjects()
+        filmstripPrefetchQueue.cancelAllOperations()
+        stateLock.lock()
+        missingEditedPaths.removeAll()
+        stateLock.unlock()
     }
 }
 
@@ -1974,17 +2160,21 @@ final class ManagedImage: @unchecked Sendable {
 
     func renderZoomROICGImage(
         proxyRendered: ManagedImage?,
+        frameMasks: ManagedZoomMasks? = nil,
         params: pc_edit_params_t,
+        applyCrop: Bool = true,
         normRect: CGRect,
         showClipping: Bool = false,
         showFocusMask: Bool = false
     ) -> CGImage? {
         var p = params
         var rgba: UnsafeMutablePointer<pc_rgba8_t>?
-        let st = pc_process_zoom_roi(
+        let st = pc_process_zoom_roi_ex(
             ptr,
             proxyRendered?.ptr,
+            frameMasks?.ptr,
             &p,
+            applyCrop ? 1 : 0,
             Float(normRect.origin.x),
             Float(normRect.origin.y),
             Float(normRect.size.width),
@@ -2003,6 +2193,23 @@ final class ManagedImage: @unchecked Sendable {
             guard var ex = exif else { return pc_image_export(ptr, p, &opts) }
             return pc_image_export_ex(ptr, p, &opts, &ex)
         }
+    }
+}
+
+/// Sky and depth masks of one edit, found on the whole photo for use in its zoomed details
+final class ManagedZoomMasks: @unchecked Sendable {
+    let ptr: OpaquePointer
+
+    private init(_ ptr: OpaquePointer) { self.ptr = ptr }
+
+    deinit { pc_zoom_masks_free(ptr) }
+
+    /// nil when the edit has no such masks
+    static func make(from source: ManagedImage, params: pc_edit_params_t, applyCrop: Bool) -> ManagedZoomMasks? {
+        var p = params
+        var out: OpaquePointer?
+        guard pc_zoom_masks_create(source.ptr, &p, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
+        return ManagedZoomMasks(valid)
     }
 }
 

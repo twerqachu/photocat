@@ -23,6 +23,10 @@ final class ZoomTileStore: ObservableObject {
     private var photoPath: String?
     private var isRaw: Bool = false
     private var zoomSource: ManagedZoomSource?
+    /// The unedited photo at preview size: sky and depth masks are found on it
+    private var frameSource: ManagedImage?
+    private var frameMasks: ManagedZoomMasks?
+    private var frameMasksKey: String?
 
     private var editRevision: UInt64 = 0
     private var nextROIID: UInt64 = 0
@@ -55,6 +59,9 @@ final class ZoomTileStore: ObservableObject {
         if changedPhoto {
             self.zoomSource = nil
         }
+        frameSource = nil
+        frameMasks = nil
+        frameMasksKey = nil
         self.editRevision &+= 1
         self.cachedEditRevision = self.editRevision
         self.cachedGeomKey = ""
@@ -71,13 +78,16 @@ final class ZoomTileStore: ObservableObject {
         debounceTask?.cancel()
         debounceTask = nil
         zoomSource = nil
+        frameMasks = nil
+        frameMasksKey = nil
         cachedGeomKey = ""
         if activeROI != nil { activeROI = nil }
         if isLoading { isLoading = false }
         if isFullDetailReady { isFullDetailReady = false }
     }
 
-    func invalidateEdits(isInteractive: Bool, proxyRendered: ManagedImage? = nil, params: pc_edit_params_t? = nil) {
+    func invalidateEdits(isInteractive: Bool, proxyRendered: ManagedImage? = nil, frameSource: ManagedImage? = nil, params: pc_edit_params_t? = nil) {
+        if let frameSource { self.frameSource = frameSource }
         if let proxyRendered { lastProxyRendered = proxyRendered }
         if let params { lastParams = params }
 
@@ -120,10 +130,8 @@ final class ZoomTileStore: ObservableObject {
                 return true
             }
         }
-        // Drawn in coordinates of the whole photo, so a detail crop would get them in the wrong place
-        if ((p.enabled_tools & UInt32(PC_TOOL_MASKS)) != 0 && p.mask_count > 0) ||
-            ((p.enabled_tools & UInt32(PC_TOOL_ERASE)) != 0 && p.erase_stroke_count > 0) ||
-            ((p.enabled_tools & UInt32(PC_TOOL_LENS_BLUR)) != 0 && p.lens_blur_amount > 0.01) {
+        // The blur needs the depth of the whole photo
+        if (p.enabled_tools & UInt32(PC_TOOL_LENS_BLUR)) != 0 && p.lens_blur_amount > 0.01 {
             return true
         }
         let devOn = (p.enabled_tools & UInt32(PC_TOOL_DEVELOP)) != 0
@@ -178,6 +186,19 @@ final class ZoomTileStore: ObservableObject {
 
         guard u1 > u0 + 1e-4, v1 > v0 + 1e-4 else { return nil }
         return CGRect(x: u0, y: v0, width: u1 - u0, height: v1 - v0)
+    }
+
+    static func computeOutMaxDim(
+        paddedVis: CGRect,
+        fitSize: CGSize,
+        scale: CGFloat,
+        backingScale: CGFloat
+    ) -> Int {
+        let b = max(1.0, backingScale)
+        let roiPxW = paddedVis.width * fitSize.width * scale * b
+        let roiPxH = paddedVis.height * fitSize.height * scale * b
+        let needed = Int(ceil(max(roiPxW, roiPxH)))
+        return max(1024, min(4096, needed))
     }
 
     private func expandWithCushion(_ vis: CGRect, fraction: CGFloat = 0.20) -> CGRect {
@@ -268,7 +289,7 @@ final class ZoomTileStore: ObservableObject {
             }
         }
 
-        let paddedVis = expandWithCushion(visRect, fraction: 0.20)
+        let paddedVis = expandWithCushion(visRect, fraction: 0.15)
         let cr = cropRect(for: params, applyCrop: applyCrop)
         let srcRect = CGRect(
             x: cr.origin.x + paddedVis.origin.x * cr.size.width,
@@ -277,9 +298,15 @@ final class ZoomTileStore: ObservableObject {
             height: paddedVis.size.height * cr.size.height
         )
 
-        let backing = NSScreen.main?.backingScaleFactor ?? 2.0
-        let canvasLong = max(canvasSize.width, canvasSize.height)
-        let outMaxDim = max(1024, min(2800, Int((canvasLong * backing * 1.25).rounded())))
+        let backing = (NSApp as NSApplication?)?.mainWindow?.backingScaleFactor
+            ?? NSScreen.main?.backingScaleFactor
+            ?? 2.0
+        let outMaxDim = Self.computeOutMaxDim(
+            paddedVis: paddedVis,
+            fitSize: fitSize,
+            scale: scale,
+            backingScale: backing
+        )
 
         let sizeOnlyChanged = abs(scale - prevScale) < 0.001
             && (canvasSize != prevCanvasSize || fitSize != prevFitSize)
@@ -317,22 +344,32 @@ final class ZoomTileStore: ObservableObject {
             let paramsSnap = self.lastParams
             let clipSnap = self.lastShowClipping
             let focusSnap = self.lastShowFocusMask
+            let masksKey = "\(reqEditRev)_\(gKey)"
+            let knownMasks = self.frameMasksKey == masksKey ? self.frameMasks : nil
+            let frameSnap = self.frameMasksKey == masksKey ? nil : self.frameSource
 
-            let cg: CGImage? = await Task.detached(priority: .userInitiated) {
+            let (cg, masks): (CGImage?, ManagedZoomMasks?) = await Task.detached(priority: .userInitiated) {
                 guard let roiImg = validSrc.decodeROI(normRect: srcRect, outMaxDim: outMaxDim) else {
-                    return nil
+                    return (nil, nil)
                 }
-                return roiImg.renderZoomROICGImage(
+                let masks = knownMasks ?? frameSnap.flatMap { ManagedZoomMasks.make(from: $0, params: paramsSnap, applyCrop: applyCrop) }
+                return (roiImg.renderZoomROICGImage(
                     proxyRendered: proxySnap,
+                    frameMasks: masks,
                     params: paramsSnap,
+                    applyCrop: applyCrop,
                     normRect: paddedVis,
                     showClipping: clipSnap,
                     showFocusMask: focusSnap
-                )
+                ), masks)
             }.value
 
             guard !Task.isCancelled, self.photoID == pid, self.editRevision == reqEditRev else { return }
 
+            if knownMasks != nil || frameSnap != nil {
+                self.frameMasks = masks
+                self.frameMasksKey = masks == nil && cg == nil ? nil : masksKey
+            }
             if let cg {
                 self.nextROIID &+= 1
                 self.activeROI = RenderedZoomROI(id: self.nextROIID, rect: paddedVis, image: cg, scale: scale)
@@ -413,15 +450,16 @@ struct ZoomTileLayerView: NSViewRepresentable {
             return
         }
 
+        let backing = nsView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let layer: CALayer
         if let existing = coord.roiLayer {
             layer = existing
         } else {
             let nl = CALayer()
             nl.contentsGravity = .resize
-            nl.minificationFilter = .trilinear
-            nl.magnificationFilter = .nearest
-            nl.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            nl.minificationFilter = .linear
+            nl.magnificationFilter = .linear
+            nl.contentsScale = backing
             nl.zPosition = 0
             root.addSublayer(nl)
             coord.roiLayer = nl
@@ -437,61 +475,21 @@ struct ZoomTileLayerView: NSViewRepresentable {
             isGeometryFlipped: flipped
         )
         coord.latestFrame = newFrame
+        let magFilter: CALayerContentsFilter =
+            (newFrame.width * backing > CGFloat(max(1, roi.image.width)) * 2.2) ? .nearest : .linear
 
         if roi.id == coord.presentedROIID {
-            // Settled: static CALayer tracks pan/zoom at 0% GPU shader cost
             layer.isHidden = false
-            layer.magnificationFilter = .nearest
+            layer.minificationFilter = .linear
+            layer.magnificationFilter = magFilter
+            layer.contentsScale = backing
             layer.frame = newFrame
             if (layer.contents as AnyObject?) !== (roi.image as AnyObject?) {
                 layer.contents = roi.image
             }
             coord.hideResolveView()
-        } else if roi.id == coord.animatingROIID {
-            let moved =
-                abs(newFrame.width - coord.resolveStartFrame.width) > 1.0 ||
-                abs(newFrame.height - coord.resolveStartFrame.height) > 1.0 ||
-                abs(newFrame.origin.x - coord.resolveStartFrame.origin.x) > 1.0 ||
-                abs(newFrame.origin.y - coord.resolveStartFrame.origin.y) > 1.0
-            if moved {
-                // Never resize MTKView mid-pinch/pan; promote directly to CALayer to eliminate drawable flicker
-                coord.commitROIToLayer(roi, frame: newFrame)
-            } else if let prevRect = coord.presentedROIRect, coord.presentedROIID != 0 {
-                layer.isHidden = false
-                layer.frame = Self.layerFrame(
-                    for: prevRect,
-                    fitSize: fitSize,
-                    canvasSize: canvasSize,
-                    scale: scale,
-                    offset: offset,
-                    isGeometryFlipped: flipped
-                )
-            } else {
-                layer.isHidden = true
-            }
         } else {
-            // Only play the Metal crystalline resolve shader on settled zoom-in
-            let isZoomingOut = (coord.presentedROIID != 0 && roi.scale < coord.presentedROIScale - 0.01)
-            let scaleMoved = abs(scale - roi.scale) / max(roi.scale, 1e-4) > 0.04
-            if isZoomingOut || scaleMoved {
-                coord.commitROIToLayer(roi, frame: newFrame)
-            } else if coord.startResolve(roi: roi, frame: newFrame, in: nsView) {
-                if let prevRect = coord.presentedROIRect, coord.presentedROIID != 0 {
-                    layer.isHidden = false
-                    layer.frame = Self.layerFrame(
-                        for: prevRect,
-                        fitSize: fitSize,
-                        canvasSize: canvasSize,
-                        scale: scale,
-                        offset: offset,
-                        isGeometryFlipped: flipped
-                    )
-                } else {
-                    layer.isHidden = true
-                }
-            } else {
-                coord.commitROIToLayer(roi, frame: newFrame)
-            }
+            coord.commitROIToLayer(roi, frame: newFrame, magnificationFilter: magFilter, backingScale: backing)
         }
 
         CATransaction.commit()
@@ -546,8 +544,15 @@ struct ZoomTileLayerView: NSViewRepresentable {
             return view
         }
 
-        func commitROIToLayer(_ roi: RenderedZoomROI, frame: CGRect) {
-            roiLayer?.magnificationFilter = .nearest
+        func commitROIToLayer(
+            _ roi: RenderedZoomROI,
+            frame: CGRect,
+            magnificationFilter: CALayerContentsFilter = .linear,
+            backingScale: CGFloat = 2.0
+        ) {
+            roiLayer?.minificationFilter = .linear
+            roiLayer?.magnificationFilter = magnificationFilter
+            roiLayer?.contentsScale = backingScale
             roiLayer?.frame = frame
             roiLayer?.contents = roi.image
             roiLayer?.isHidden = false

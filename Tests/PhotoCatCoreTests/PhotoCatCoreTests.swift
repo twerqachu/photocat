@@ -1961,6 +1961,174 @@ final class PhotoCatCoreTests: XCTestCase {
         XCTAssertEqual(sqrt(norm2), 1.0, accuracy: 0.001)
     }
 
+    /// A zoomed detail has to look like the same place of the exported photo, masks and removed objects included
+    func testZoomedDetailWithMasksAndRemovalMatchesTheFullRender() throws {
+        let modelsDir = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Resources/Models")
+        if FileManager.default.fileExists(atPath: modelsDir.path) { _ = modelsDir.path.withCString { pc_ai_init($0) } }
+
+        typealias Img = UnsafeMutablePointer<pc_image_t>
+        let w = 1920, h = 1280, down = 4
+        func make(_ w: Int, _ h: Int) throws -> Img {
+            var out: Img?
+            XCTAssertEqual(pc_image_create(Int32(w), Int32(h), &out), PC_OK)
+            return try XCTUnwrap(out)
+        }
+        // Blue sky over textured ground, with a fine grid of detail that a preview cannot hold
+        let full = try make(w, h)
+        defer { pc_image_free(full) }
+        for y in 0..<h { for x in 0..<w {
+            let i = (y * w + x) * 4
+            let fine: Float = ((x / 2 + y / 2) & 1) == 0 ? 0.045 : -0.045
+            let wave = 0.08 * sinf(Float(x) * 0.013) * cosf(Float(y) * 0.017)
+            let sky = y < h * 2 / 5
+            let rgb: (Float, Float, Float) = sky ? (0.42, 0.58, 0.85) : (0.46, 0.36, 0.24)
+            full.pointee.pixels[i] = rgb.0 + wave + fine
+            full.pointee.pixels[i + 1] = rgb.1 + wave + fine
+            full.pointee.pixels[i + 2] = rgb.2 + wave + fine
+            full.pointee.pixels[i + 3] = 1
+        } }
+        // The object to be removed
+        for y in 760..<820 { for x in 1000..<1060 {
+            let i = (y * w + x) * 4
+            full.pointee.pixels[i] = 0.95; full.pointee.pixels[i + 1] = 0.05; full.pointee.pixels[i + 2] = 0.85
+        } }
+        let small = try make(w / down, h / down)
+        defer { pc_image_free(small) }
+        for y in 0..<(h / down) { for x in 0..<(w / down) { for c in 0..<4 {
+            var s: Float = 0
+            for dy in 0..<down { for dx in 0..<down { s += full.pointee.pixels[((y * down + dy) * w + x * down + dx) * 4 + c] } }
+            small.pointee.pixels[(y * w / down + x) * 4 + c] = s / Float(down * down)
+        } } }
+
+        var alpha = [UInt8](repeating: 0, count: 240 * 160)
+        for y in 0..<160 { for x in 0..<240 where hypot(Double(x) - 125, Double(y) - 88) < 34 { alpha[y * 240 + x] = 255 } }
+        pc_mask_set_ai_alpha(9_901, &alpha, 240, 160)
+        defer { pc_mask_clear_ai_alphas() }
+
+        func layer(_ type: Int, _ change: (inout pc_mask_layer_t) -> Void = { _ in }) -> pc_mask_layer_t {
+            var m = pc_mask_layer_t()
+            m.id = 9_901; m.enabled = 1; m.type = Int32(type); m.opacity = 100; m.feather = 40; m.exposure = 0.9
+            m.range_max = 1
+            change(&m)
+            return m
+        }
+        func masks(_ layers: pc_mask_layer_t...) -> (inout pc_edit_params_t) -> Void {
+            return { p in
+                p.enabled_tools |= UInt32(PC_TOOL_MASKS)
+                p.mask_count = Int32(layers.count)
+                p.masks.0 = layers[0]
+                if layers.count > 1 { p.masks.1 = layers[1] }
+            }
+        }
+        let brush = layer(PC_MASK_BRUSH) {
+            $0.stroke_count = 2
+            $0.strokes.0 = pc_mask_stroke_t(x: 0.52, y: 0.55, radius: 0.10, feather: 0.4, erase: 0)
+            $0.strokes.1 = pc_mask_stroke_t(x: 0.56, y: 0.58, radius: 0.04, feather: 0.4, erase: 1)
+        }
+        let radial = layer(PC_MASK_RADIAL) { $0.x0 = 0.55; $0.y0 = 0.5; $0.rx = 0.12; $0.ry = 0.06; $0.angle = 25 }
+        let sky = layer(PC_MASK_AI_SKY)
+        func erase(_ p: inout pc_edit_params_t) {
+            p.enabled_tools |= UInt32(PC_TOOL_ERASE)
+            p.erase_stroke_count = 1
+            p.erase_strokes.0.x = 1030 / Float(w); p.erase_strokes.0.y = 790 / Float(h); p.erase_strokes.0.radius = 0.045
+        }
+        func crop(_ p: inout pc_edit_params_t) {
+            p.enabled_tools |= UInt32(PC_TOOL_CROP)
+            p.crop_x = 0.25; p.crop_y = 0.25; p.crop_w = 0.5; p.crop_h = 0.5
+        }
+        let canErase = pc_ai_has_lama_model() != 0 || pc_ai_has_inpaint_model() != 0
+        // name, edit, cropped, erased, largest mean difference from the full render
+        let cases: [(String, (inout pc_edit_params_t) -> Void, Bool, Bool, Double)] = [
+            ("brush", masks(brush), false, false, 0.006),
+            ("tilted radial", masks(radial), false, false, 0.006),
+            ("linear", masks(layer(PC_MASK_LINEAR) { $0.x0 = 0.4; $0.y0 = 0.4; $0.x1 = 0.65; $0.y1 = 0.6 }), false, false, 0.006),
+            ("subject", masks(layer(PC_MASK_AI_SUBJECT)), false, false, 0.012),
+            ("colour", masks(layer(PC_MASK_COLOR_RANGE) { $0.range_hue = 215; $0.range_hue_width = 40 }), false, false, 0.012),
+            ("light", masks(layer(PC_MASK_LUMA_RANGE) { $0.range_min = 0.5; $0.luma_use_base = 1 }), false, false, 0.02),
+            ("sky", masks(sky), false, false, 0.02),
+            ("sky, colour only", masks(layer(PC_MASK_AI_SKY) { $0.exposure = 0; $0.saturation = -70 }), false, false, 0.02),
+            ("depth", masks(layer(PC_MASK_AI_DEPTH) { $0.range_min = 0.4 }), false, false, 0.03),
+            ("sky without radial", masks(sky, layer(PC_MASK_RADIAL) {
+                $0.x0 = 0.5; $0.y0 = 0.4; $0.rx = 0.1; $0.ry = 0.1; $0.combine_op = Int32(PC_MASK_OP_SUBTRACT)
+            }), false, false, 0.02),
+            ("brush in a crop", { p in crop(&p); masks(brush)(&p) }, true, false, 0.006),
+            ("subject in a crop", { p in crop(&p); masks(layer(PC_MASK_AI_SUBJECT))(&p) }, true, false, 0.012),
+            ("brush and vignette", { p in
+                masks(brush)(&p); p.enabled_tools |= UInt32(PC_TOOL_VIGNETTE); p.vignette_amount = -50
+            }, false, false, 0.02),
+            ("removal", { p in erase(&p) }, false, true, 0.02),
+            ("removal, brush and vignette", { p in
+                erase(&p); masks(brush)(&p); p.enabled_tools |= UInt32(PC_TOOL_VIGNETTE); p.vignette_amount = -50
+            }, false, true, 0.03)
+        ]
+        for (name, change, cropped, erased, limit) in cases {
+            if erased && !canErase { continue }
+            var p = pc_edit_params_t()
+            pc_edit_params_default(&p)
+            change(&p)
+            var wholeOut: Img?, proxyOut: Img?
+            XCTAssertEqual(pc_process_image(full, &p, 1, &wholeOut), PC_OK)
+            XCTAssertEqual(pc_process_image(small, &p, 1, &proxyOut), PC_OK)
+            let whole = try XCTUnwrap(wholeOut), proxy = try XCTUnwrap(proxyOut)
+            defer { pc_image_free(whole); pc_image_free(proxy) }
+            var frameMasks: OpaquePointer?
+            XCTAssertEqual(pc_zoom_masks_create(small, &p, 1, &frameMasks), PC_OK, name)
+            defer { pc_zoom_masks_free(frameMasks) }
+            XCTAssertEqual(frameMasks != nil, name.hasPrefix("sky") || name == "depth", name)
+
+            // The detail, in pixels of the frame as shown
+            let fw = Int(whole.pointee.width), fh = Int(whole.pointee.height)
+            let ox = cropped ? w / 4 : 0, oy = cropped ? h / 4 : 0
+            let x0 = 800 - ox, y0 = 400 - oy, rw = 440, rh = 480
+            let roi = try make(rw, rh)
+            defer { pc_image_free(roi) }
+            for y in 0..<rh {
+                memcpy(roi.pointee.pixels + y * rw * 4, full.pointee.pixels + ((y + y0 + oy) * w + x0 + ox) * 4, rw * 16)
+            }
+            var out: UnsafeMutablePointer<pc_rgba8_t>?
+            XCTAssertEqual(pc_process_zoom_roi_ex(roi, proxy, frameMasks, &p, 1,
+                                                  Float(x0) / Float(fw), Float(y0) / Float(fh),
+                                                  Float(rw) / Float(fw), Float(rh) / Float(fh), 0, 0, &out), PC_OK, name)
+            let detail = try XCTUnwrap(out)
+            defer { pc_rgba8_free(detail) }
+
+            var diff = 0.0, sharp = 0.0, sharpWhole = 0.0, n = 0.0, object = 0.0, objectN = 0.0
+            for y in 24..<(rh - 24) { for x in 24..<(rw - 25) {
+                func d(_ x: Int, _ c: Int) -> Double { Double(detail.pointee.pixels[(y * rw + x) * 4 + c]) / 255 }
+                func f(_ x: Int, _ c: Int) -> Double { Double(min(max(whole.pointee.pixels[((y + y0) * fw + x + x0) * 4 + c], 0), 1)) }
+                let px = x + x0 + ox, py = y + y0 + oy
+                if erased && abs(px - 1030) < 130 && abs(py - 790) < 130 {
+                    if abs(px - 1030) < 28 && abs(py - 790) < 28 {
+                        object += max(0, (d(x, 0) + d(x, 2)) / 2 - d(x, 1)); objectN += 1
+                    }
+                    continue
+                }
+                for c in 0..<3 { diff += abs(d(x, c) - f(x, c)) / 3 }
+                sharp += abs(d(x, 1) - d(x + 1, 1)); sharpWhole += abs(f(x, 1) - f(x + 1, 1)); n += 1
+            } }
+            // Averaged down to the size of the preview, the detail has the tones of the preview
+            var toPreview = 0.0, blocks = 0.0
+            for by in 6..<(rh / down - 6) { for bx in 6..<(rw / down - 6) {
+                let px = bx * down + x0 + ox, py = by * down + y0 + oy
+                if erased && abs(px - 1030) < 130 && abs(py - 790) < 130 { continue }
+                var s = 0.0
+                for dy in 0..<down { for dx in 0..<down {
+                    s += Double(detail.pointee.pixels[((by * down + dy) * rw + bx * down + dx) * 4 + 1]) / 255
+                } }
+                let q = Double(proxy.pointee.pixels[((by + y0 / down) * fw / down + bx + x0 / down) * 4 + 1])
+                toPreview += abs(s / Double(down * down) - min(max(q, 0), 1)); blocks += 1
+            } }
+            print(String(format: "[ZoomDetail %@] diff=%.4f preview=%.4f sharpness=%.2f object=%.3f", name, diff / n, toPreview / blocks, sharp / sharpWhole, objectN > 0 ? object / objectN : 0))
+            // The sky is found by its smoothness, which differs between the preview and the full photo:
+            // the detail has to follow the preview it is laid over
+            if !name.hasPrefix("sky") { XCTAssertLessThan(diff / n, limit, name) }
+            XCTAssertLessThan(toPreview / blocks, max(limit, 0.012), "\(name): differs from the preview")
+            XCTAssertGreaterThan(sharp / sharpWhole, 0.85, "\(name): the detail must be as sharp as the export")
+            if erased { XCTAssertLessThan(object / objectN, 0.25, "\(name): the removed object is back") }
+        }
+    }
+
     func testZoomROIAIRetouchNoYellowCast() throws {
         let modelsDir = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent()

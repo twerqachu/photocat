@@ -1344,6 +1344,25 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertEqual(roi.scale, 3.0, accuracy: 0.01)
         XCTAssertLessThan(roi.rect.width, 1.0, "Zoomed ROI should cover only a sub-region of the image")
 
+        // Masks (a sky mask needs the whole photo) and object removal keep the sharp detail
+        var sky = pc_mask_layer_t()
+        sky.id = 77; sky.enabled = 1; sky.type = Int32(PC_MASK_AI_SKY); sky.opacity = 100; sky.exposure = 0.5
+        state.updateParams({ p in
+            p.enabled_tools |= UInt32(PC_TOOL_MASKS) | UInt32(PC_TOOL_ERASE)
+            p.masks.0 = sky; p.mask_count = 1
+            p.erase_strokes.0.x = 0.5; p.erase_strokes.0.y = 0.5; p.erase_strokes.0.radius = 0.03
+            p.erase_stroke_count = 1
+        }, commit: true)
+        let redrawn = await waitUntil(timeout: 10.0) {
+            state.zoomTiles.isFullDetailReady && state.zoomTiles.activeROI.map { $0.id != roi.id } == true
+        }
+        XCTAssertTrue(redrawn, "Expected a sharp detail for a photo with masks and removal")
+        // The new thumbnail runs the removal model too: let it finish before the test process ends
+        let thumbDone = await waitUntil(timeout: 20.0) {
+            state.photos.first?.editedThumbPath.map { FileManager.default.fileExists(atPath: $0) } == true
+        }
+        XCTAssertTrue(thumbDone)
+
         // Zooming back to Fit clears ROI cache
         state.zoomTiles.updateViewport(
             scale: 1.0,
@@ -3728,5 +3747,252 @@ final class PhotoCatSystemTests: XCTestCase {
         let darkNS = await ThumbnailCache.shared.load(for: state.photos[0])
         let darkLuma = darkNS.map(meanLuma) ?? -1
         XCTAssertLessThan(darkLuma, origLuma - 0.05, "Second preset must replace first edited thumbnail in cache")
+    }
+
+    @MainActor
+    func testFilmstripStoreDecoupledFromUnrelatedAppStateMutations() async throws {
+        let (state, _, _) = try await importedState("filmstrip_decoupled", count: 3)
+        var received: [FilmstripStore.Change] = []
+        state.filmstripStore.onChange = { changes in
+            received.append(changes)
+        }
+        defer { state.filmstripStore.onChange = nil }
+
+        // Unrelated AppState mutations must never notify FilmstripStore.
+        state.editParams.exposure = 1.25
+        state.showClippingOverlay.toggle()
+        state.statusMessage = "Unrelated status update"
+        state.zoomScale = 1.75
+        XCTAssertTrue(received.isEmpty, "Unrelated AppState updates must not trigger FilmstripStore notifications")
+
+        // Relevant mutations must notify only their matching change flags and stay in sync.
+        let target = state.photos[1]
+        state.activePhotoID = target.id
+        XCTAssertEqual(state.filmstripStore.activePhotoID, target.id)
+        XCTAssertEqual(received.last, .active)
+
+        state.selectedPhotoIDs = [target.id]
+        XCTAssertEqual(state.filmstripStore.selectedPhotoIDs, [target.id])
+        XCTAssertEqual(received.last, .selection)
+
+        let nextRev = state.thumbnailRevision + 1
+        state.thumbnailRevision = nextRev
+        XCTAssertEqual(state.filmstripStore.thumbnailRevision, nextRev)
+        XCTAssertEqual(received.last, .thumbnails)
+
+        state.filmstripFilter = .picks
+        XCTAssertEqual(state.filmstripStore.slides.count, 0)
+        XCTAssertTrue(received.last?.contains(.slides) == true)
+        XCTAssertTrue(received.last?.contains(.emptyMessage) == true)
+
+        state.filmstripFilter = .all
+        XCTAssertEqual(state.filmstripStore.slides.count, 3)
+    }
+
+    func testFilmstripThumbnailCacheDownsamplingInvalidationAndCancellation() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("photocat_filmstrip_cache_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        func writeSolidJPEG(at url: URL, width: Int, height: Int, r: UInt8, g: UInt8, b: UInt8) throws {
+            var pixels = [UInt8](repeating: 255, count: width * height * 4)
+            for i in stride(from: 0, to: pixels.count, by: 4) {
+                pixels[i] = r
+                pixels[i + 1] = g
+                pixels[i + 2] = b
+                pixels[i + 3] = 255
+            }
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &pixels,
+                width: width,
+                height: height,
+                bitsPerComponent: 8,
+                bytesPerRow: width * 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ), let cg = ctx.makeImage(),
+                  let dest = CGImageDestinationCreateWithURL(url as CFURL, "public.jpeg" as CFString, 1, nil) else {
+                throw NSError(domain: "PhotoCatTest", code: 1)
+            }
+            CGImageDestinationAddImage(dest, cg, [kCGImageDestinationLossyCompressionQuality: 0.9] as CFDictionary)
+            guard CGImageDestinationFinalize(dest) else {
+                throw NSError(domain: "PhotoCatTest", code: 2)
+            }
+        }
+
+        func firstRedByte(_ cg: CGImage) -> UInt8? {
+            var px = [UInt8](repeating: 0, count: 4)
+            let cs = CGColorSpaceCreateDeviceRGB()
+            guard let ctx = CGContext(
+                data: &px,
+                width: 1,
+                height: 1,
+                bitsPerComponent: 8,
+                bytesPerRow: 4,
+                space: cs,
+                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            ) else { return nil }
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: 1, height: 1))
+            return px[0]
+        }
+
+        let fileURL = dir.appendingPathComponent("large.jpg")
+        try writeSolidJPEG(at: fileURL, width: 1200, height: 800, r: 220, g: 40, b: 40)
+        defer { ThumbnailCache.shared.remove(forPath: fileURL.path) }
+
+        // 1. Downsampled async load + immediate memory cache hit
+        let firstCG: CGImage? = await withCheckedContinuation { cont in
+            ThumbnailCache.shared.loadFilmstripCGImage(editedPath: nil, thumbPath: fileURL.path) { cg in
+                cont.resume(returning: cg)
+            }
+        }
+        let cg1 = try XCTUnwrap(firstCG)
+        XCTAssertLessThanOrEqual(max(cg1.width, cg1.height), ThumbnailCache.filmstripMaxPixelSize)
+        XCTAssertGreaterThan(firstRedByte(cg1) ?? 0, 170)
+        XCTAssertNotNil(ThumbnailCache.shared.cachedFilmstripCGImage(editedPath: nil, thumbPath: fileURL.path))
+
+        // 2. remove(forPath:) invalidates filmstrip cache and serves overwritten content
+        try writeSolidJPEG(at: fileURL, width: 1200, height: 800, r: 25, g: 60, b: 220)
+        ThumbnailCache.shared.remove(forPath: fileURL.path)
+        XCTAssertNil(ThumbnailCache.shared.cachedFilmstripCGImage(editedPath: nil, thumbPath: fileURL.path))
+
+        let reloadedCG: CGImage? = await withCheckedContinuation { cont in
+            ThumbnailCache.shared.loadFilmstripCGImage(editedPath: nil, thumbPath: fileURL.path) { cg in
+                cont.resume(returning: cg)
+            }
+        }
+        let cg2 = try XCTUnwrap(reloadedCG)
+        XCTAssertLessThan(firstRedByte(cg2) ?? 255, 80, "Overwritten file must reload fresh pixels after remove(forPath:)")
+
+        // 3. store(_:forPath:) evicts stale filmstripCache entry so cachedFilmstripCGImage serves fresh NSImage
+        let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: 32,
+            pixelsHigh: 32,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        )!
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(bitmapImageRep: rep)
+        NSColor(srgbRed: 0.95, green: 0.1, blue: 0.1, alpha: 1.0).setFill()
+        NSRect(x: 0, y: 0, width: 32, height: 32).fill()
+        NSGraphicsContext.restoreGraphicsState()
+        let redNS = NSImage(size: NSSize(width: 32, height: 32))
+        redNS.addRepresentation(rep)
+        ThumbnailCache.shared.store(redNS, forPath: fileURL.path)
+        let afterStore = try XCTUnwrap(ThumbnailCache.shared.cachedFilmstripCGImage(editedPath: nil, thumbPath: fileURL.path))
+        XCTAssertGreaterThan(firstRedByte(afterStore) ?? 0, 200, "store(_:forPath:) must evict stale downsampled entry")
+
+        // 4. DecodeToken cancellation suppresses completion callback
+        let cancelURL = dir.appendingPathComponent("cancel.jpg")
+        try writeSolidJPEG(at: cancelURL, width: 1200, height: 800, r: 90, g: 180, b: 90)
+        defer { ThumbnailCache.shared.remove(forPath: cancelURL.path) }
+
+        final class CallbackFlag: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value = false
+            func set() {
+                lock.lock(); value = true; lock.unlock()
+            }
+            func get() -> Bool {
+                lock.lock(); defer { lock.unlock() }; return value
+            }
+        }
+        let callbackFired = CallbackFlag()
+        let token = ThumbnailCache.shared.loadFilmstripCGImage(editedPath: nil, thumbPath: cancelURL.path) { _ in
+            callbackFired.set()
+        }
+        token?.cancel()
+        try await Task.sleep(for: .milliseconds(250))
+        XCTAssertFalse(callbackFired.get(), "Cancelled DecodeToken must not deliver completion callback")
+    }
+
+    @MainActor
+    func testFilmstripRapidNavigationCoalescesAndSettlesOnFinalPhoto() async throws {
+        let (state, _, _) = try await importedState("filmstrip_rapid_nav", count: 5)
+        state.mode = .edit
+        state.selectPhoto(state.photos[0], openIn: .edit)
+
+        // Rapidly step 4 photos forward
+        for _ in 0..<4 {
+            state.navigatePhoto(delta: 1)
+        }
+
+        let finalPhoto = state.photos[4]
+        XCTAssertEqual(state.activePhotoID, finalPhoto.id)
+        XCTAssertEqual(state.filmstripStore.activePhotoID, finalPhoto.id)
+
+        let settled = await waitUntil(timeout: 10) {
+            state.proxyPhotoID == finalPhoto.id && state.renderedImage != nil
+        }
+        XCTAssertTrue(settled, "Rapid navigation must coalesce and settle rendered output on the final photo")
+    }
+
+    @MainActor
+    func testLoupeClickToggleZoomInAndOut() {
+        let viewport = CanvasViewport()
+        let canvas = CGSize(width: 1200, height: 800)
+        let fit = CGSize(width: 1000, height: 667)
+
+        XCTAssertTrue(viewport.isFit)
+        XCTAssertEqual(viewport.scale, 1.0, accuracy: 0.001)
+
+        // First click at Fit zooms to 200% anchored at the click point and clears direction immediately
+        viewport.toggleLoupeZoom(anchor: CGPoint(x: 900, y: 200), canvasSize: canvas, fitSize: fit)
+        XCTAssertEqual(viewport.scale, 2.0, accuracy: 0.001)
+        XCTAssertNotEqual(viewport.offset, .zero)
+        XCTAssertEqual(viewport.activeZoomDirection, 0)
+
+        // Second click zooms back out to Fit cleanly
+        viewport.toggleLoupeZoom(anchor: CGPoint(x: 900, y: 200), canvasSize: canvas, fitSize: fit)
+        XCTAssertTrue(viewport.isFit)
+        XCTAssertEqual(viewport.scale, 1.0, accuracy: 0.001)
+        XCTAssertEqual(viewport.offset, .zero)
+        XCTAssertEqual(viewport.activeZoomDirection, 0)
+
+        // After pinching deeper, clicking with the `-` loupe returns to Fit
+        viewport.setZoom(4.0, anchor: CGPoint(x: 700, y: 400), canvasSize: canvas, fitSize: fit, fromPinch: true)
+        XCTAssertEqual(viewport.scale, 4.0, accuracy: 0.001)
+        viewport.toggleLoupeZoom(anchor: CGPoint(x: 700, y: 400), canvasSize: canvas, fitSize: fit)
+        XCTAssertTrue(viewport.isFit)
+        XCTAssertEqual(viewport.scale, 1.0, accuracy: 0.001)
+        XCTAssertEqual(viewport.offset, .zero)
+        XCTAssertEqual(viewport.activeZoomDirection, 0)
+    }
+
+    @MainActor
+    func testZoomTileOutMaxDimMatchesNativeRetinaPixels() {
+        let dim = ZoomTileStore.computeOutMaxDim(
+            paddedVis: CGRect(x: 0.1, y: 0.1, width: 0.65, height: 0.70),
+            fitSize: CGSize(width: 1114, height: 743),
+            scale: 2.0,
+            backingScale: 2.0
+        )
+        let expectedMin = Int(ceil(0.65 * 1114.0 * 2.0 * 2.0))
+        XCTAssertGreaterThanOrEqual(dim, expectedMin, "HD ROI must cover at least 1:1 native Retina pixels")
+        XCTAssertGreaterThan(dim, 2800, "Must not clamp Retina HD ROI down to 2800px")
+
+        let clampedLo = ZoomTileStore.computeOutMaxDim(
+            paddedVis: CGRect(x: 0, y: 0, width: 0.1, height: 0.1),
+            fitSize: CGSize(width: 400, height: 300),
+            scale: 1.5,
+            backingScale: 1.0
+        )
+        XCTAssertEqual(clampedLo, 1024)
+
+        let clampedHi = ZoomTileStore.computeOutMaxDim(
+            paddedVis: CGRect(x: 0, y: 0, width: 1.0, height: 1.0),
+            fitSize: CGSize(width: 2400, height: 1600),
+            scale: 4.0,
+            backingScale: 2.0
+        )
+        XCTAssertEqual(clampedHi, 4096)
     }
 }

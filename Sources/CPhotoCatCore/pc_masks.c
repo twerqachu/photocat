@@ -71,7 +71,10 @@ void pc_mask_clear_ai_alphas(void) {
     pthread_mutex_unlock(&g_alpha_mu);
 }
 
-static int pc_lookup_ai_alpha_bilinear(uint32_t mask_id, int dst_w, int dst_h, float *out_buf) {
+/* `rect` (x, y, w, h in 0..1) picks a part of the alpha; NULL = all of it */
+static int pc_lookup_ai_alpha_rect(uint32_t mask_id, const float *rect, int dst_w, int dst_h, float *out_buf) {
+    float rx = rect ? rect[0] : 0.0f, ry = rect ? rect[1] : 0.0f;
+    float rw = rect ? rect[2] : 1.0f, rh = rect ? rect[3] : 1.0f;
     pthread_mutex_lock(&g_alpha_mu);
     pc_ai_alpha_entry_t *found = NULL;
     for (int i = 0; i < PC_MAX_AI_ALPHAS; i++) {
@@ -88,12 +91,12 @@ static int pc_lookup_ai_alpha_bilinear(uint32_t mask_id, int dst_w, int dst_h, f
     int sw = found->w, sh = found->h;
     const uint8_t *src = found->alpha;
     for (int y = 0; y < dst_h; y++) {
-        float sy = ((float)y + 0.5f) / (float)dst_h * (float)sh - 0.5f;
+        float sy = (ry + ((float)y + 0.5f) / (float)dst_h * rh) * (float)sh - 0.5f;
         int y0 = pc_clampi((int)floorf(sy), 0, sh - 1);
         int y1 = y0 + 1 < sh ? y0 + 1 : y0;
         float fy = pc_clampf(sy - (float)y0, 0.0f, 1.0f);
         for (int x = 0; x < dst_w; x++) {
-            float sx = ((float)x + 0.5f) / (float)dst_w * (float)sw - 0.5f;
+            float sx = (rx + ((float)x + 0.5f) / (float)dst_w * rw) * (float)sw - 0.5f;
             int x0 = pc_clampi((int)floorf(sx), 0, sw - 1);
             int x1 = x0 + 1 < sw ? x0 + 1 : x0;
             float fx = pc_clampf(sx - (float)x0, 0.0f, 1.0f);
@@ -108,6 +111,10 @@ static int pc_lookup_ai_alpha_bilinear(uint32_t mask_id, int dst_w, int dst_h, f
     }
     pthread_mutex_unlock(&g_alpha_mu);
     return 1;
+}
+
+static int pc_lookup_ai_alpha_bilinear(uint32_t mask_id, int dst_w, int dst_h, float *out_buf) {
+    return pc_lookup_ai_alpha_rect(mask_id, NULL, dst_w, dst_h, out_buf);
 }
 
 int pc_mask_sample_ai_alpha(uint32_t mask_id, int dst_w, int dst_h, float *out_buf) {
@@ -156,8 +163,8 @@ static void pc_build_guide_luma_from_linear(const float *lin_rgb, int w, int h, 
     }
 }
 
-static void pc_build_base_luma(const float *guide_luma, int w, int h, float *out_base) {
-    int min_dim = w < h ? w : h;
+static void pc_build_base_luma(const float *guide_luma, int w, int h, const pc_mask_view_t *view, float *out_base) {
+    int min_dim = view ? (int)fminf((float)w / view->w, (float)h / view->h) : (w < h ? w : h);
     int rad = pc_clampi(min_dim / 32, 6, 36);
     pc_guided_filter_scalar(guide_luma, guide_luma, out_base, w, h, rad, 0.04f);
 }
@@ -429,18 +436,59 @@ pc_mask_radial_t pc_mask_radial_of(const pc_mask_layer_t *m) {
     return e;
 }
 
+int pc_mask_needs_frame(const pc_mask_layer_t *m) {
+    return m->enabled && (m->type == PC_MASK_AI_SKY || m->type == PC_MASK_AI_DEPTH);
+}
+
+int pc_masks_need_frame(const pc_edit_params_t *p) {
+    if (!p || !(p->enabled_tools & PC_TOOL_MASKS)) return 0;
+    int mcnt = pc_clampi(p->mask_count, 0, PC_MAX_MASKS);
+    for (int i = 0; i < mcnt; i++) if (pc_mask_needs_frame(&p->masks[i])) return 1;
+    return 0;
+}
+
+/* Cut the detail out of a mask that was found on the whole frame */
+static void pc_sample_frame_alpha(const float *src, int sw, int sh, const pc_mask_view_t *v, int w, int h, float *out) {
+    for (int y = 0; y < h; y++) {
+        float sy = pc_clampf((v->y + ((float)y + 0.5f) / (float)h * v->h) * (float)sh - 0.5f, 0.0f, (float)(sh - 1));
+        int y0 = (int)sy, y1 = y0 + 1 < sh ? y0 + 1 : y0;
+        float fy = sy - (float)y0;
+        const float *r0 = src + (size_t)y0 * (size_t)sw, *r1 = src + (size_t)y1 * (size_t)sw;
+        for (int x = 0; x < w; x++) {
+            float sx = pc_clampf((v->x + ((float)x + 0.5f) / (float)w * v->w) * (float)sw - 0.5f, 0.0f, (float)(sw - 1));
+            int x0 = (int)sx, x1 = x0 + 1 < sw ? x0 + 1 : x0;
+            float fx = sx - (float)x0;
+            out[(size_t)y * (size_t)w + (size_t)x] =
+                pc_lerpf(pc_lerpf(r0[x0], r0[x1], fx), pc_lerpf(r1[x0], r1[x1], fx), fy);
+        }
+    }
+}
+
 static void pc_rasterize_single_mask(const pc_image_t *img,
                                      const pc_edit_params_t *p,
                                      const pc_mask_layer_t *m,
                                      const float *guide_luma,
                                      const float *base_luma,
                                      const float *opt_depth,
+                                     const pc_mask_view_t *view,
                                      float *out_alpha) {
     int w = img->width, h = img->height;
     size_t n = (size_t)w * (size_t)h;
     memset(out_alpha, 0, n * sizeof(float));
 
-    float min_dim = (float)(w < h ? w : h);
+    /* Size of the whole frame at this scale, and where this image starts in it */
+    float fw = view ? (float)w / view->w : (float)w;
+    float fh = view ? (float)h / view->h : (float)h;
+    float ox = view ? view->x * fw : 0.0f;
+    float oy = view ? view->y * fh : 0.0f;
+
+    if (view && pc_mask_needs_frame(m)) {
+        const float *whole = view->frame ? view->frame->alphas[m - p->masks] : NULL;
+        if (whole) pc_sample_frame_alpha(whole, view->frame->w, view->frame->h, view, w, h, out_alpha);
+        return;
+    }
+
+    float min_dim = fminf(fw, fh);
     float feather_n = pc_clampf(m->feather / 100.0f, 0.0f, 1.0f);
 
     switch (m->type) {
@@ -448,9 +496,10 @@ static void pc_rasterize_single_mask(const pc_image_t *img,
             int sc = pc_clampi(m->stroke_count, 0, PC_MAX_MASK_STROKES);
             for (int i = 0; i < sc; i++) {
                 const pc_mask_stroke_t *s = &m->strokes[i];
-                float cx = s->x * (float)w;
-                float cy = s->y * (float)h;
+                float cx = s->x * fw - ox;
+                float cy = s->y * fh - oy;
                 float rad = fmaxf(2.0f, s->radius * min_dim);
+                if (cx + rad < 0.0f || cy + rad < 0.0f || cx - rad > (float)w || cy - rad > (float)h) continue;
                 float soft = pc_clampf(s->feather > 0.01f ? s->feather : feather_n, 0.05f, 1.0f);
                 int x0 = pc_clampi((int)floorf(cx - rad), 0, w - 1);
                 int x1 = pc_clampi((int)ceilf(cx + rad), 0, w - 1);
@@ -481,9 +530,9 @@ static void pc_rasterize_single_mask(const pc_image_t *img,
             float len2 = dx * dx + dy * dy;
             if (len2 < 1e-6f) { dx = 0.0f; dy = 0.5f; len2 = 0.25f; }
             for (int y = 0; y < h; y++) {
-                float ny = ((float)y + 0.5f) / (float)h;
+                float ny = ((float)y + 0.5f + oy) / fh;
                 for (int x = 0; x < w; x++) {
-                    float nx = ((float)x + 0.5f) / (float)w;
+                    float nx = ((float)x + 0.5f + ox) / fw;
                     float t = ((nx - m->x0) * dx + (ny - m->y0) * dy) / len2;
                     out_alpha[(size_t)y * (size_t)w + (size_t)x] = 1.0f - pc_smoothstep(0.0f, 1.0f, t);
                 }
@@ -494,12 +543,12 @@ static void pc_rasterize_single_mask(const pc_image_t *img,
             pc_mask_radial_t e = pc_mask_radial_of(m);
             float rad = e.angle * (3.14159265f / 180.0f);
             float ca = cosf(rad), sa = sinf(rad);
-            float ax = 1.0f / (e.rx * (float)w), ay = 1.0f / (e.ry * (float)h);
+            float ax = 1.0f / (e.rx * fw), ay = 1.0f / (e.ry * fh);
             float inner = 1.0f - fmaxf(0.08f, feather_n);
             for (int y = 0; y < h; y++) {
-                float py = (float)y + 0.5f - e.cy * (float)h;
+                float py = (float)y + 0.5f + oy - e.cy * fh;
                 for (int x = 0; x < w; x++) {
-                    float px = (float)x + 0.5f - e.cx * (float)w;
+                    float px = (float)x + 0.5f + ox - e.cx * fw;
                     float dx = (px * ca + py * sa) * ax;
                     float dy = (py * ca - px * sa) * ay;
                     float d = sqrtf(dx * dx + dy * dy);
@@ -544,12 +593,15 @@ static void pc_rasterize_single_mask(const pc_image_t *img,
             break;
         }
         case PC_MASK_AI_SUBJECT: {
-            if (!pc_subject_alpha(m->id, p, w, h, out_alpha)) {
+            const float part[4] = { view ? view->px : 0.0f, view ? view->py : 0.0f,
+                                    view ? view->pw : 1.0f, view ? view->ph : 1.0f };
+            if (!(view ? pc_lookup_ai_alpha_rect(m->id, part, w, h, out_alpha)
+                       : pc_subject_alpha(m->id, p, w, h, out_alpha))) {
                 /* Fallback soft center-weighted oval if Vision alpha wasn't uploaded yet */
                 for (int y = 0; y < h; y++) {
-                    float dy = (((float)y + 0.5f) / (float)h - 0.5f) / 0.42f;
+                    float dy = (((float)y + 0.5f + oy) / fh - 0.5f) / 0.42f;
                     for (int x = 0; x < w; x++) {
-                        float dx = (((float)x + 0.5f) / (float)w - 0.5f) / 0.34f;
+                        float dx = (((float)x + 0.5f + ox) / fw - 0.5f) / 0.34f;
                         out_alpha[(size_t)y * (size_t)w + (size_t)x] = 1.0f - pc_smoothstep(0.55f, 1.0f, sqrtf(dx * dx + dy * dy));
                     }
                 }
@@ -638,8 +690,43 @@ int pc_masks_have_display_ops(const pc_edit_params_t *p) {
     return 0;
 }
 
+/* Only the masks that need the whole frame, each on its own: the detail combines them with its other layers */
+void pc_masks_render_frame(const pc_image_t *img, const pc_edit_params_t *p, pc_mask_cache_t *cache) {
+    if (!img || !img->pixels || !p || !cache || !pc_masks_need_frame(p)) return;
+    pc_mask_cache_free(cache);
+    int w = img->width, h = img->height;
+    size_t n = (size_t)w * (size_t)h;
+    float *guide = (float *)malloc(n * sizeof(float));
+    float *base = (float *)malloc(n * sizeof(float));
+    float *depth = pc_ai_has_depth_model() ? (float *)malloc(n * sizeof(float)) : NULL;
+    if (guide && base) {
+        pc_build_guide_luma_rgba(img->pixels, w, h, guide);
+        pc_build_base_luma(guide, w, h, NULL, base);
+        if (depth && pc_ai_predict_depth(img, depth, w, h) != PC_OK) { free(depth); depth = NULL; }
+        cache->w = w;
+        cache->h = h;
+        cache->count = pc_clampi(p->mask_count, 0, PC_MAX_MASKS);
+        for (int i = 0; i < cache->count; i++) {
+            if (!pc_mask_needs_frame(&p->masks[i])) continue;
+            cache->alphas[i] = (float *)malloc(n * sizeof(float));
+            if (cache->alphas[i]) {
+                pc_rasterize_single_mask(img, p, &p->masks[i], guide, base, depth, NULL, cache->alphas[i]);
+            }
+        }
+    }
+    free(depth);
+    free(base);
+    free(guide);
+}
+
+void pc_masks_render_frame_from_linear(const float *lin_rgb, int w, int h, const pc_edit_params_t *p, pc_mask_cache_t *cache) {
+    pc_image_t *srgb_view = pc_make_srgb_image_from_linear(lin_rgb, w, h);
+    pc_masks_render_frame(srgb_view, p, cache);
+    pc_image_free(srgb_view);
+}
+
 void pc_masks_prepare_from_linear(const float *lin_rgb, int w, int h, int is_linear_src,
-                                  const pc_edit_params_t *p, pc_mask_cache_t *cache) {
+                                  const pc_edit_params_t *p, const pc_mask_view_t *view, pc_mask_cache_t *cache) {
     (void)is_linear_src;
     if (!lin_rgb || !p || !cache || w <= 0 || h <= 0) return;
     pc_mask_cache_free(cache);
@@ -670,11 +757,11 @@ void pc_masks_prepare_from_linear(const float *lin_rgb, int w, int h, int is_lin
     if (need_base && cache->guide_luma) {
         cache->base_luma = (float *)malloc(n * sizeof(float));
         if (cache->base_luma) {
-            pc_build_base_luma(cache->guide_luma, w, h, cache->base_luma);
+            pc_build_base_luma(cache->guide_luma, w, h, view, cache->base_luma);
         }
     }
 
-    if (need_depth && pc_ai_has_depth_model()) {
+    if (need_depth && !view && pc_ai_has_depth_model()) {
         cache->depth = (float *)malloc(n * sizeof(float));
         if (cache->depth && pc_ai_predict_depth(srgb_view, cache->depth, w, h) != PC_OK) {
             free(cache->depth);
@@ -688,7 +775,7 @@ void pc_masks_prepare_from_linear(const float *lin_rgb, int w, int h, int is_lin
         if (!m->enabled) continue;
         float *cur = (float *)malloc(n * sizeof(float));
         if (!cur) break;
-        pc_rasterize_single_mask(srgb_view, p, m, cache->guide_luma, cache->base_luma, cache->depth, cur);
+        pc_rasterize_single_mask(srgb_view, p, m, cache->guide_luma, cache->base_luma, cache->depth, view, cur);
         if (prev_alpha && m->combine_op == PC_MASK_OP_SUBTRACT) {
             for (size_t k = 0; k < n; k++) cur[k] = pc_clampf(prev_alpha[k] - cur[k], 0.0f, 1.0f);
         } else if (prev_alpha && m->combine_op == PC_MASK_OP_INTERSECT) {
@@ -977,7 +1064,8 @@ static void pc_mask_apply_rows(int y0, int y1, void *arg) {
 }
 
 static void pc_apply_masks_internal(pc_image_t *img, const pc_edit_params_t *p,
-                                    const pc_mask_cache_t *cache_opt, int apply_linear_fallback) {
+                                    const pc_mask_cache_t *cache_opt, const pc_mask_view_t *view,
+                                    int apply_linear_fallback) {
     if (!img || !img->pixels || !p) return;
     int mcnt = pc_clampi(p->mask_count, 0, PC_MAX_MASKS);
     if (mcnt <= 0) return;
@@ -1002,9 +1090,9 @@ static void pc_apply_masks_internal(pc_image_t *img, const pc_edit_params_t *p,
         }
         if (need_base && guide_luma) {
             base_luma = (float *)malloc(n * sizeof(float));
-            if (base_luma) pc_build_base_luma(guide_luma, w, h, base_luma);
+            if (base_luma) pc_build_base_luma(guide_luma, w, h, view, base_luma);
         }
-        if (need_depth && pc_ai_has_depth_model()) {
+        if (need_depth && !view && pc_ai_has_depth_model()) {
             depth = (float *)malloc(n * sizeof(float));
             if (depth && pc_ai_predict_depth(img, depth, w, h) != PC_OK) {
                 free(depth);
@@ -1024,6 +1112,7 @@ static void pc_apply_masks_internal(pc_image_t *img, const pc_edit_params_t *p,
 
     float *luma_buf = NULL;
     int luma_ready = 0;
+    int frame_min = view ? (int)fminf((float)w / view->w, (float)h / view->h) : (w < h ? w : h);
 
     for (int i = 0; i < mcnt; i++) {
         const pc_mask_layer_t *m = &p->masks[i];
@@ -1034,7 +1123,7 @@ static void pc_apply_masks_internal(pc_image_t *img, const pc_edit_params_t *p,
             alpha_ptr = cache_opt->alphas[i];
             if (!alpha_ptr) continue;
         } else {
-            pc_rasterize_single_mask(img, p, m, guide_luma, base_luma, depth, cur_alpha);
+            pc_rasterize_single_mask(img, p, m, guide_luma, base_luma, depth, view, cur_alpha);
             if (has_prev && m->combine_op == PC_MASK_OP_SUBTRACT) {
                 for (size_t k = 0; k < n; k++) cur_alpha[k] = pc_clampf(prev_alpha[k] - cur_alpha[k], 0.0f, 1.0f);
             } else if (has_prev && m->combine_op == PC_MASK_OP_INTERSECT) {
@@ -1064,7 +1153,7 @@ static void pc_apply_masks_internal(pc_image_t *img, const pc_edit_params_t *p,
                     const float *px = img->pixels + k * 4;
                     luma_buf[k] = pc_luma(px[0], px[1], px[2]);
                 }
-                int r = pc_clampi((w < h ? w : h) / 140, 2, 10);
+                int r = pc_clampi(frame_min / 140, 2, 10);
                 pc_guided_filter_scalar(luma_buf, luma_buf, blur_luma, w, h, r, 0.025f);
                 luma_ready = 1;
             }
@@ -1101,11 +1190,11 @@ static void pc_apply_masks_internal(pc_image_t *img, const pc_edit_params_t *p,
 
 void pc_apply_masks_display_in_place(pc_image_t *img, const pc_edit_params_t *p,
                                      const pc_mask_cache_t *cache_opt) {
-    pc_apply_masks_internal(img, p, cache_opt, 0);
+    pc_apply_masks_internal(img, p, cache_opt, NULL, 0);
 }
 
-void pc_apply_masks_in_place(pc_image_t *img, const pc_edit_params_t *p) {
-    pc_apply_masks_internal(img, p, NULL, 1);
+void pc_apply_masks_in_place(pc_image_t *img, const pc_edit_params_t *p, const pc_mask_view_t *view_opt) {
+    pc_apply_masks_internal(img, p, NULL, view_opt, 1);
 }
 
 pc_status_t pc_mask_render_overlay(const pc_image_t *img, const pc_edit_params_t *params,
@@ -1137,7 +1226,7 @@ pc_status_t pc_mask_render_overlay(const pc_image_t *img, const pc_edit_params_t
     }
     if (need_base) {
         base_luma = (float *)malloc(n * sizeof(float));
-        if (base_luma) pc_build_base_luma(guide_luma, w, h, base_luma);
+        if (base_luma) pc_build_base_luma(guide_luma, w, h, NULL, base_luma);
     }
     if (need_depth && pc_ai_has_depth_model()) {
         depth = (float *)malloc(n * sizeof(float));
@@ -1150,7 +1239,7 @@ pc_status_t pc_mask_render_overlay(const pc_image_t *img, const pc_edit_params_t
     for (int i = 0; i <= active_mask_index; i++) {
         const pc_mask_layer_t *mi = &params->masks[i];
         if (i < active_mask_index && !mi->enabled) continue;
-        pc_rasterize_single_mask(img, params, mi, guide_luma, base_luma, depth, cur_alpha);
+        pc_rasterize_single_mask(img, params, mi, guide_luma, base_luma, depth, NULL, cur_alpha);
         if (has_prev && mi->combine_op == PC_MASK_OP_SUBTRACT) {
             for (size_t k = 0; k < n; k++) cur_alpha[k] = pc_clampf(prev_alpha[k] - cur_alpha[k], 0.0f, 1.0f);
         } else if (has_prev && mi->combine_op == PC_MASK_OP_INTERSECT) {
@@ -1293,12 +1382,9 @@ void pc_apply_lens_blur_in_place(pc_image_t *img, const pc_edit_params_t *p) {
  * GenErase Object Removal (LaMa ONNX with MI-GAN fallback)
  * ============================================================================ */
 
-void pc_apply_gen_erase_in_place(pc_image_t *img, const pc_edit_params_t *p) {
-    if (!img || !img->pixels || !p) return;
+/* The square of the frame that the removal model works on; 0 = no stroke is inside the frame */
+static int pc_erase_square(const pc_edit_params_t *p, int w, int h, int *out_x, int *out_y, int *out_w, int *out_h) {
     int sc = pc_clampi(p->erase_stroke_count, 0, PC_MAX_ERASE_STROKES);
-    if (sc <= 0) return;
-
-    int w = img->width, h = img->height;
     float min_dim = (float)(w < h ? w : h);
 
     int bx0 = w, by0 = h, bx1 = -1, by1 = -1;
@@ -1316,7 +1402,7 @@ void pc_apply_gen_erase_in_place(pc_image_t *img, const pc_edit_params_t *p) {
         if (x1 > bx1) bx1 = x1;
         if (y1 > by1) by1 = y1;
     }
-    if (bx1 < bx0 || by1 < by0) return;
+    if (bx1 < bx0 || by1 < by0) return 0;
 
     int bw = bx1 - bx0 + 1;
     int bh = by1 - by0 + 1;
@@ -1328,7 +1414,55 @@ void pc_apply_gen_erase_in_place(pc_image_t *img, const pc_edit_params_t *p) {
     int cy0 = pc_clampi(cy_mid - ctx_side / 2, 0, h - 1);
     int cw = (cx0 + ctx_side <= w) ? ctx_side : (w - cx0);
     int ch = (cy0 + ctx_side <= h) ? ctx_side : (h - cy0);
-    if (cw < 16 || ch < 16) return;
+    if (cw < 16 || ch < 16) return 0;
+    *out_x = cx0; *out_y = cy0; *out_w = cw; *out_h = ch;
+    return 1;
+}
+
+int pc_erase_coverage(const pc_edit_params_t *p, int frame_w, int frame_h,
+                      const pc_mask_view_t *view, int w, int h, float *out) {
+    int sx, sy, sw, sh, any = 0;
+    if (!(p->enabled_tools & PC_TOOL_ERASE) || p->erase_stroke_count <= 0) return 0;
+    if (!pc_ai_has_lama_model() && !pc_ai_has_inpaint_model()) return 0;
+    if (!pc_erase_square(p, frame_w, frame_h, &sx, &sy, &sw, &sh)) return 0;
+    memset(out, 0, (size_t)w * (size_t)h * sizeof(float));
+
+    /* The fill is feathered by a few pixels of its 512 px square: cover those too, then fade out */
+    float grid = fmaxf(1.0f, (float)(sw > sh ? sw : sh) / 512.0f);
+    float min_dim = (float)(frame_w < frame_h ? frame_w : frame_h);
+    float kx = (float)w / (view->w * (float)frame_w), ky = (float)h / (view->h * (float)frame_h);
+    int sc = pc_clampi(p->erase_stroke_count, 0, PC_MAX_ERASE_STROKES);
+    for (int i = 0; i < sc; i++) {
+        const pc_erase_stroke_t *s = &p->erase_strokes[i];
+        float full = fmaxf(fmaxf(4.0f, 3.0f * grid), s->radius * min_dim) + 6.0f * grid;
+        float edge = full + 6.0f * grid;
+        float cx = (s->x - view->x) * (float)frame_w, cy = (s->y - view->y) * (float)frame_h;
+        int x0 = (int)fmaxf(0.0f, floorf((cx - edge) * kx)), x1 = (int)fminf((float)w - 1.0f, ceilf((cx + edge) * kx));
+        int y0 = (int)fmaxf(0.0f, floorf((cy - edge) * ky)), y1 = (int)fminf((float)h - 1.0f, ceilf((cy + edge) * ky));
+        for (int y = y0; y <= y1; y++) {
+            float dy = ((float)y + 0.5f) / ky - cy;
+            float *row = out + (size_t)y * (size_t)w;
+            for (int x = x0; x <= x1; x++) {
+                if (row[x] >= 1.0f) continue;
+                float dx = ((float)x + 0.5f) / kx - cx;
+                float d2 = dx * dx + dy * dy;
+                if (d2 >= edge * edge) continue;
+                float v = d2 <= full * full ? 1.0f : 1.0f - pc_smoothstep(full, edge, sqrtf(d2));
+                if (v > row[x]) row[x] = v;
+                any = 1;
+            }
+        }
+    }
+    return any;
+}
+
+void pc_apply_gen_erase_in_place(pc_image_t *img, const pc_edit_params_t *p) {
+    if (!img || !img->pixels || !p) return;
+    int sc = pc_clampi(p->erase_stroke_count, 0, PC_MAX_ERASE_STROKES);
+    int w = img->width, h = img->height;
+    float min_dim = (float)(w < h ? w : h);
+    int cx0, cy0, cw, ch;
+    if (!pc_erase_square(p, w, h, &cx0, &cy0, &cw, &ch)) return;
 
     const int S = 512;
     size_t plane = (size_t)S * (size_t)S;

@@ -66,7 +66,6 @@ int pc_params_have_geometry(const pc_edit_params_t *p);
 /* Radial mask with its defaults filled in (pc_masks.c) */
 typedef struct pc_mask_radial { float cx, cy, rx, ry, angle; } pc_mask_radial_t;
 pc_mask_radial_t pc_mask_radial_of(const pc_mask_layer_t *m);
-void pc_apply_masks_in_place(pc_image_t *img, const pc_edit_params_t *p);
 void pc_apply_lens_blur_in_place(pc_image_t *img, const pc_edit_params_t *p);
 void pc_apply_gen_erase_in_place(pc_image_t *img, const pc_edit_params_t *p);
 
@@ -80,16 +79,32 @@ typedef struct pc_mask_cache {
     float *depth;                /* optional Depth Anything V2 map */
 } pc_mask_cache_t;
 
+/* The image being processed is a detail of the frame: masks keep the place they have in the whole frame */
+typedef struct pc_mask_view {
+    float x, y, w, h;             /* the detail inside the frame, 0..1 */
+    float px, py, pw, ph;         /* the detail inside the uncropped photo, 0..1 */
+    const pc_mask_cache_t *frame; /* masks that need the whole frame (sky, depth), before combining */
+} pc_mask_view_t;
+
 void pc_mask_cache_free(pc_mask_cache_t *cache);
+/* Sky and depth masks can only be found on the whole frame */
+int pc_mask_needs_frame(const pc_mask_layer_t *m);
+int pc_masks_need_frame(const pc_edit_params_t *p);
+void pc_masks_render_frame(const pc_image_t *img, const pc_edit_params_t *p, pc_mask_cache_t *cache);
+void pc_masks_render_frame_from_linear(const float *lin_rgb, int w, int h, const pc_edit_params_t *p, pc_mask_cache_t *cache);
+/* How much of each pixel of the detail belongs to object removal; 0 = nothing was removed in it */
+int pc_erase_coverage(const pc_edit_params_t *p, int frame_w, int frame_h,
+                      const pc_mask_view_t *view, int w, int h, float *out);
 int pc_masks_have_linear_ops(const pc_edit_params_t *p);
 int pc_masks_have_display_ops(const pc_edit_params_t *p);
 void pc_masks_prepare_from_linear(const float *lin_rgb, int w, int h, int is_linear_src,
-                                  const pc_edit_params_t *p, pc_mask_cache_t *cache);
+                                  const pc_edit_params_t *p, const pc_mask_view_t *view_opt, pc_mask_cache_t *cache);
 void pc_apply_masks_linear_in_place(float *lin_rgb, int w, int h, int is_linear_src,
                                     const float *tone_logY, const float *tone_base,
                                     const pc_edit_params_t *p, const pc_mask_cache_t *cache);
 void pc_apply_masks_display_in_place(pc_image_t *img, const pc_edit_params_t *p,
                                      const pc_mask_cache_t *cache_opt);
+void pc_apply_masks_in_place(pc_image_t *img, const pc_edit_params_t *p, const pc_mask_view_t *view_opt);
 void pc_apply_hdr_fusion_linear_in_place(float *lin_rgb, int w, int h, float amount_01);
 int pc_mask_sample_ai_alpha(uint32_t mask_id, int dst_w, int dst_h, float *out_buf);
 void pc_compute_sky_mask_rgba(const float *rgba, const float *guide_luma, const float *base_luma,

@@ -2268,6 +2268,8 @@ static void pc_strip_ai_base_sliders(pc_edit_params_t *tp) {
 typedef struct {
     int ref_dim;      /* long edge of the whole image that `src` belongs to; 0 = src itself */
     int interactive;  /* slider drag: reuse the last neural masks of this photo */
+    const pc_mask_view_t *view;  /* `src` is a detail of the frame: where the masks lie in it */
+    pc_mask_cache_t *frame_masks; /* only find the masks that need the whole frame, then stop (no image) */
 } pc_process_opts_t;
 
 static pc_status_t pc_process_core(const pc_image_t *src,
@@ -2280,7 +2282,7 @@ pc_status_t pc_process_image(const pc_image_t *src,
                              const pc_edit_params_t *params,
                              int apply_crop,
                              pc_image_t **out_dst) {
-    pc_process_opts_t opts = {0, 0};
+    pc_process_opts_t opts = {0};
     return pc_process_core(src, params, apply_crop, opts, out_dst);
 }
 
@@ -2288,7 +2290,7 @@ pc_status_t pc_process_image_interactive(const pc_image_t *src,
                                          const pc_edit_params_t *params,
                                          int apply_crop,
                                          pc_image_t **out_dst) {
-    pc_process_opts_t opts = {0, 1};
+    pc_process_opts_t opts = { .interactive = 1 };
     return pc_process_core(src, params, apply_crop, opts, out_dst);
 }
 
@@ -2448,7 +2450,7 @@ static void pc_apply_point_color_in_place(pc_image_t *img, const pc_edit_params_
 }
 
 static void pc_apply_post_feature_passes(pc_image_t **dev_io, const pc_edit_params_t *p,
-                                         const pc_mask_cache_t *mask_cache_opt) {
+                                         const pc_mask_cache_t *mask_cache_opt, pc_process_opts_t opts) {
     pc_image_t *dev = *dev_io;
     if (!dev) return;
     dev->is_linear = 0;
@@ -2467,11 +2469,15 @@ static void pc_apply_post_feature_passes(pc_image_t **dev_io, const pc_edit_para
     }
     pc_apply_calibration_in_place(dev, p);
     pc_apply_point_color_in_place(dev, p);
+    if (opts.frame_masks) {
+        pc_masks_render_frame(dev, p, opts.frame_masks);
+        return;
+    }
     if ((p->enabled_tools & PC_TOOL_MASKS) && p->mask_count > 0) {
         if (mask_cache_opt && mask_cache_opt->count > 0) {
             pc_apply_masks_display_in_place(dev, p, mask_cache_opt);
         } else {
-            pc_apply_masks_in_place(dev, p);
+            pc_apply_masks_in_place(dev, p, opts.view);
         }
     }
     if ((p->enabled_tools & PC_TOOL_LENS_BLUR) && p->lens_blur_amount > 0.01f) {
@@ -2690,8 +2696,14 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
         }
 
         /* Stage 1.5: Linear local masks BEFORE filmic shoulder so RAW highlights recover cleanly */
+        if (has_linear_masks && opts.frame_masks) {
+            pc_masks_render_frame_from_linear(lin, w, h, &p, opts.frame_masks);
+            free(tone_logY); free(tone_base); free(lin);
+            pc_image_free(dev); pc_image_free(geom);
+            return PC_OK;
+        }
         if (has_linear_masks) {
-            pc_masks_prepare_from_linear(lin, w, h, base->is_linear, &p, &mask_cache);
+            pc_masks_prepare_from_linear(lin, w, h, base->is_linear, &p, opts.view, &mask_cache);
             pc_apply_masks_linear_in_place(lin, w, h, base->is_linear, tone_logY, tone_base, &p, &mask_cache);
             if (need_tone_map && tone_logY && tone_base) {
                 pc_lin_scalar_ctx_t tctx = { lin, tone_logY, w };
@@ -2843,7 +2855,7 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
                      ctx.use_mood || ctx.use_toning || ctx.use_dodge_burn || ctx.use_grain || ctx.use_vignette;
     if (!any_stage2) {
         pc_image_free(geom);
-        pc_apply_post_feature_passes(&dev, &p, &mask_cache);
+        pc_apply_post_feature_passes(&dev, &p, &mask_cache, opts);
         pc_mask_cache_free(&mask_cache);
         dev->is_linear = 0;
         *out_dst = dev;
@@ -3090,7 +3102,7 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
     free(sun_buf);
     pc_lut_free(loaded_lut);
 
-    pc_apply_post_feature_passes(&dev, &p, &mask_cache);
+    pc_apply_post_feature_passes(&dev, &p, &mask_cache, opts);
     pc_mask_cache_free(&mask_cache);
     dev->is_linear = 0;
     *out_dst = dev;
@@ -3413,7 +3425,7 @@ pc_status_t pc_process_tile(const pc_image_t *full_aligned_src,
     }
 
     pc_image_t *proc_padded = NULL;
-    pc_process_opts_t popts = {0, 0};
+    pc_process_opts_t popts = {0};
     popts.ref_dim = (int)lroundf((float)(fw > fh ? fw : fh) * (float)work_in->width / (float)psw);
     st = pc_process_core(work_in, tp_ptr, 0, popts, &proc_padded);
     #undef tp
@@ -3530,6 +3542,7 @@ typedef struct {
     const float *low_proxy;
     const float *low_proc;
     int w;
+    float eps;
 } pc_zoom_lock_ctx_t;
 
 static void pc_zoom_lock_rows(int y0, int y1, void *arg) {
@@ -3543,12 +3556,70 @@ static void pc_zoom_lock_rows(int y0, int y1, void *arg) {
             const float *lp = c->low_proxy + i * 3;
             const float *lh = c->low_proc + i * 3;
             for (int ch = 0; ch < 3; ch++) {
-                float ratio = pc_clampf((lp[ch] + 0.04f) / (lh[ch] + 0.04f), 0.35f, 2.60f);
+                float ratio = pc_clampf((lp[ch] + c->eps) / (lh[ch] + c->eps), 0.35f, 2.60f);
                 dst[ch] = pc_clampf(dst[ch] * ratio, 0.0f, 1.0f);
             }
             dst[3] = 1.0f;
         }
     }
+}
+
+typedef struct {
+    float *rgba;
+    const float *cover;
+    const float *fill;  /* NULL: leave only what is outside the removal, for the tone comparison */
+    float *weighted;
+    int w;
+} pc_zoom_cover_ctx_t;
+
+/* weighted = (rgba + 0.04) * (1 - cover): blurred, it averages only pixels that still show the photo */
+static void pc_zoom_weight_rows(int y0, int y1, void *arg) {
+    pc_zoom_cover_ctx_t *c = (pc_zoom_cover_ctx_t *)arg;
+    for (size_t i = (size_t)y0 * (size_t)c->w, e = (size_t)y1 * (size_t)c->w; i < e; i++) {
+        float k = 1.0f - c->cover[i];
+        for (int ch = 0; ch < 3; ch++) c->weighted[i * 4 + ch] = (c->rgba[i * 4 + ch] + 0.04f) * k;
+        c->weighted[i * 4 + 3] = 1.0f;
+    }
+}
+
+static void pc_zoom_fill_rows(int y0, int y1, void *arg) {
+    pc_zoom_cover_ctx_t *c = (pc_zoom_cover_ctx_t *)arg;
+    for (size_t i = (size_t)y0 * (size_t)c->w, e = (size_t)y1 * (size_t)c->w; i < e; i++) {
+        if (c->cover[i] <= 0.0f) continue;
+        for (int ch = 0; ch < 3; ch++) c->rgba[i * 4 + ch] = pc_lerpf(c->rgba[i * 4 + ch], c->fill[i * 4 + ch], c->cover[i]);
+    }
+}
+
+struct pc_zoom_masks { pc_mask_cache_t cache; };
+
+pc_status_t pc_zoom_masks_create(const pc_image_t *frame_src, const pc_edit_params_t *params,
+                                 int apply_crop, pc_zoom_masks_t **out) {
+    if (!frame_src || !params || !out) return PC_ERR_INVALID_ARG;
+    *out = NULL;
+    if (!pc_masks_need_frame(params)) return PC_OK;
+    pc_zoom_masks_t *m = (pc_zoom_masks_t *)calloc(1, sizeof(*m));
+    if (!m) return PC_ERR_MEMORY;
+    pc_process_opts_t opts = { .frame_masks = &m->cache };
+    pc_image_t *img = NULL;
+    pc_edit_params_t *p = (pc_edit_params_t *)malloc(sizeof(*p));
+    pc_status_t st = PC_ERR_MEMORY;
+    if (p) {
+        *p = *params;
+        p->enabled_tools &= ~(uint32_t)PC_TOOL_LENS_BLUR;
+        st = pc_process_core(frame_src, p, apply_crop, opts, &img);
+        free(p);
+    }
+    pc_image_free(img);
+    if (st == PC_OK && m->cache.count == 0) st = PC_ERR_MEMORY;
+    if (st != PC_OK) { pc_zoom_masks_free(m); return st; }
+    *out = m;
+    return PC_OK;
+}
+
+void pc_zoom_masks_free(pc_zoom_masks_t *masks) {
+    if (!masks) return;
+    pc_mask_cache_free(&masks->cache);
+    free(masks);
 }
 
 pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
@@ -3559,6 +3630,20 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
                                 int show_clipping,
                                 int show_focus_mask,
                                 pc_rgba8_t **out_rgba) {
+    return pc_process_zoom_roi_ex(roi_src, proxy_rendered, NULL, params, 1, norm_x, norm_y, norm_w, norm_h,
+                                  show_clipping, show_focus_mask, out_rgba);
+}
+
+pc_status_t pc_process_zoom_roi_ex(const pc_image_t *roi_src,
+                                   const pc_image_t *proxy_rendered,
+                                   const pc_zoom_masks_t *frame_masks,
+                                   const pc_edit_params_t *params,
+                                   int apply_crop,
+                                   float norm_x, float norm_y,
+                                   float norm_w, float norm_h,
+                                   int show_clipping,
+                                   int show_focus_mask,
+                                   pc_rgba8_t **out_rgba) {
     if (!roi_src || !roi_src->pixels || !out_rgba) return PC_ERR_INVALID_ARG;
     *out_rgba = NULL;
     if (norm_w <= 1e-4f || norm_h <= 1e-4f) return PC_ERR_INVALID_ARG;
@@ -3572,6 +3657,38 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
         pc_edit_params_default(tp_ptr);
     }
     #define tp (*tp_ptr)
+
+    int frame_w = proxy_rendered ? proxy_rendered->width : (int)lroundf((float)roi_src->width / norm_w);
+    int frame_h = proxy_rendered ? proxy_rendered->height : (int)lroundf((float)roi_src->height / norm_h);
+    if (!apply_crop) pc_edit_params_uncrop(tp_ptr, frame_w, frame_h);
+
+    int cropped = apply_crop && (tp.enabled_tools & PC_TOOL_CROP);
+    float crop_x = cropped ? pc_clampf(tp.crop_x, 0.0f, 0.99f) : 0.0f;
+    float crop_y = cropped ? pc_clampf(tp.crop_y, 0.0f, 0.99f) : 0.0f;
+    float crop_w = cropped ? pc_clampf(tp.crop_w, 0.01f, 1.0f - crop_x) : 1.0f;
+    float crop_h = cropped ? pc_clampf(tp.crop_h, 0.01f, 1.0f - crop_y) : 1.0f;
+    pc_mask_view_t view = {
+        norm_x, norm_y, norm_w, norm_h,
+        crop_x + norm_x * crop_w, crop_y + norm_y * crop_h, norm_w * crop_w, norm_h * crop_h,
+        frame_masks ? &frame_masks->cache : NULL
+    };
+
+    /* What was put in place of a removed object is taken from the rendered preview: the model fills a
+     * 512 px square whatever the size of the photo, so there is no finer version of it */
+    size_t rn = (size_t)roi_src->width * (size_t)roi_src->height;
+    float *cover = NULL;
+    if ((tp.enabled_tools & PC_TOOL_ERASE) && tp.erase_stroke_count > 0) {
+        cover = (float *)malloc(rn * sizeof(float));
+        if (!cover) { free(tp_ptr); return PC_ERR_MEMORY; }
+        if (!pc_erase_coverage(tp_ptr, frame_w, frame_h, &view, roi_src->width, roi_src->height, cover)) {
+            free(cover);
+            cover = NULL;
+        } else if (!proxy_rendered || !proxy_rendered->pixels) {
+            free(cover); free(tp_ptr);
+            return PC_ERR_INVALID_ARG; /* never show the removed object again */
+        }
+        tp.enabled_tools &= ~(uint32_t)PC_TOOL_ERASE;
+    }
 
     /* roi_src is already cropped to the viewport ROI; clear crop & lens/transform geometry */
     tp.enabled_tools &= ~(uint32_t)PC_TOOL_CROP;
@@ -3624,6 +3741,9 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
     int ai_retouch_active = ((tp.enabled_tools & PC_TOOL_AI_RETOUCH) != 0) &&
                             tp.rsfnet_style >= 1 && tp.rsfnet_style <= 8 && tp.rsfnet_amount > 0.01f;
 
+    /* Masks are drawn at full detail, unless one needs the whole frame and it was not given */
+    int masks_here = !pc_masks_need_frame(tp_ptr) || view.frame != NULL;
+
     int has_global_or_spatial =
         ai_retouch_active ||
         (((tp.enabled_tools & PC_TOOL_VIGNETTE) != 0) && (fabsf(tp.vignette_amount) > 0.01f || tp.vignette_inner_light > 0.01f)) ||
@@ -3633,7 +3753,7 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
         (((tp.enabled_tools & PC_TOOL_DODGE_BURN) != 0) && tp.dodge_burn_count > 0 && tp.dodge_burn_amount > 0.01f) ||
         (((tp.enabled_tools & PC_TOOL_ENHANCE) != 0) && (tp.accent > 0.01f || tp.sky_enhancer > 0.01f)) ||
         (((tp.enabled_tools & PC_TOOL_COLOR) != 0) && tp.remove_color_cast > 0.01f) ||
-        (((tp.enabled_tools & PC_TOOL_MASKS) != 0) && tp.mask_count > 0) ||
+        (((tp.enabled_tools & PC_TOOL_MASKS) != 0) && tp.mask_count > 0 && !masks_here) ||
         (((tp.enabled_tools & PC_TOOL_DEVELOP) != 0) && tp.hdr_fusion > 0.01f) ||
         has_portrait_face_tools;
 
@@ -3647,8 +3767,8 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
                               (uint32_t)PC_TOOL_RELIGHT |
                               (uint32_t)PC_TOOL_ATMOSPHERE |
                               (uint32_t)PC_TOOL_DODGE_BURN |
-                              (uint32_t)PC_TOOL_ENHANCE |
-                              (uint32_t)PC_TOOL_MASKS);
+                              (uint32_t)PC_TOOL_ENHANCE);
+        if (!masks_here) tp.enabled_tools &= ~(uint32_t)PC_TOOL_MASKS;
         tp.hdr_fusion = 0.0f;
         tp.remove_color_cast = 0.0f;
         tp.portrait_face.valid = 0;
@@ -3659,36 +3779,58 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
     }
 
     pc_image_t *proc_roi = NULL;
-    pc_process_opts_t popts = {0, 0};
+    pc_process_opts_t popts = {0};
+    popts.view = &view;
     popts.ref_dim = (int)lroundf(fmaxf((float)roi_src->width / norm_w, (float)roi_src->height / norm_h));
     pc_status_t st = pc_process_core(roi_src, tp_ptr, 0, popts, &proc_roi);
     #undef tp
     free(tp_ptr);
-    if (st != PC_OK || !proc_roi) return st != PC_OK ? st : PC_ERR_MEMORY;
+    if (st != PC_OK || !proc_roi) { free(cover); return st != PC_OK ? st : PC_ERR_MEMORY; }
 
     /* Smooth multiplicative tone/color lock onto proxy_rendered ONLY when spatial/AI tools are active */
-    if (has_global_or_spatial && proxy_rendered && proxy_rendered->pixels &&
-        proxy_rendered->width > 1 && proxy_rendered->height > 1) {
+    int lock = has_global_or_spatial && proxy_rendered && proxy_rendered->pixels &&
+               proxy_rendered->width > 1 && proxy_rendered->height > 1;
+    if (lock || cover) {
         int w = proc_roi->width;
         int h = proc_roi->height;
         size_t n = (size_t)w * (size_t)h;
         float *proxy_rgba = (float *)malloc(n * 4 * sizeof(float));
-        float *low_proxy = (float *)malloc(n * 3 * sizeof(float));
-        float *low_proc = (float *)malloc(n * 3 * sizeof(float));
-        if (proxy_rgba && low_proxy && low_proc) {
-            pc_zoom_sample_ctx_t sctx = { proxy_rendered, proxy_rgba, w, h, norm_x, norm_y, norm_w, norm_h };
-            pc_parallel_rows(h, pc_zoom_sample_proxy_rows, &sctx);
-            int min_side = w < h ? w : h;
-            int blur_r = pc_clampi(min_side / 48, 6, 16);
-            pc_blur_rgb_plane(proxy_rgba, low_proxy, w, h, blur_r, 2);
-            pc_blur_rgb_plane(proc_roi->pixels, low_proc, w, h, blur_r, 2);
-            pc_zoom_lock_ctx_t lctx = { proc_roi->pixels, low_proxy, low_proc, w };
-            pc_parallel_rows(h, pc_zoom_lock_rows, &lctx);
+        if (!proxy_rgba) { free(cover); pc_image_free(proc_roi); return PC_ERR_MEMORY; }
+        pc_zoom_sample_ctx_t sctx = { proxy_rendered, proxy_rgba, w, h, norm_x, norm_y, norm_w, norm_h };
+        pc_parallel_rows(h, pc_zoom_sample_proxy_rows, &sctx);
+        if (lock) {
+            float *low_proxy = (float *)malloc(n * 3 * sizeof(float));
+            float *low_proc = (float *)malloc(n * 3 * sizeof(float));
+            float *weighted = cover ? (float *)malloc(n * 4 * sizeof(float)) : NULL;
+            if (low_proxy && low_proc && (!cover || weighted)) {
+                int min_side = w < h ? w : h;
+                int blur_r = pc_clampi(min_side / 48, 6, 16);
+                if (cover) {
+                    /* The removed object is still in proc_roi: keep it out of the comparison */
+                    pc_zoom_cover_ctx_t wctx = { proxy_rgba, cover, NULL, weighted, w };
+                    pc_parallel_rows(h, pc_zoom_weight_rows, &wctx);
+                    pc_blur_rgb_plane(weighted, low_proxy, w, h, blur_r, 2);
+                    wctx.rgba = proc_roi->pixels;
+                    pc_parallel_rows(h, pc_zoom_weight_rows, &wctx);
+                    pc_blur_rgb_plane(weighted, low_proc, w, h, blur_r, 2);
+                } else {
+                    pc_blur_rgb_plane(proxy_rgba, low_proxy, w, h, blur_r, 2);
+                    pc_blur_rgb_plane(proc_roi->pixels, low_proc, w, h, blur_r, 2);
+                }
+                pc_zoom_lock_ctx_t lctx = { proc_roi->pixels, low_proxy, low_proc, w, cover ? 1e-5f : 0.04f };
+                pc_parallel_rows(h, pc_zoom_lock_rows, &lctx);
+            }
+            free(low_proxy);
+            free(low_proc);
+            free(weighted);
+        }
+        if (cover) {
+            pc_zoom_cover_ctx_t fctx = { proc_roi->pixels, cover, proxy_rgba, NULL, w };
+            pc_parallel_rows(h, pc_zoom_fill_rows, &fctx);
         }
         free(proxy_rgba);
-        free(low_proxy);
-        free(low_proc);
     }
+    free(cover);
 
     st = pc_image_to_rgba8_ex(proc_roi, show_clipping ? 1 : 0, show_focus_mask ? 1 : 0, 0.14f, out_rgba);
     pc_image_free(proc_roi);

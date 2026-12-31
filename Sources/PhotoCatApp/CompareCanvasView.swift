@@ -10,7 +10,7 @@ struct CompareCanvasView: View {
         guard isHoveringCompare else { return .arrow }
         if viewport.activeZoomDirection > 0 { return .zoomIn }
         if viewport.activeZoomDirection < 0 { return .zoomOut }
-        return viewport.scale > 1.01 ? .openHand : .zoomIn
+        return viewport.scale > 1.01 ? .zoomOut : .zoomIn
     }
 
     var body: some View {
@@ -132,12 +132,9 @@ struct CompareCanvasView: View {
                             viewport.setZoom(viewport.scale * factor, canvasSize: CGSize(width: paneW, height: paneH), fitSize: fitSize, fromPinch: fromPinch)
                         },
                         onSmartZoom: { _ in
+                            PCHaptics.alignment()
                             withAnimation(.easeInOut(duration: 0.16)) {
-                                if !viewport.isFit {
-                                    viewport.resetZoom()
-                                } else {
-                                    viewport.setZoom(2.0, canvasSize: CGSize(width: paneW, height: paneH), fitSize: fitSize)
-                                }
+                                viewport.toggleLoupeZoom(canvasSize: CGSize(width: paneW, height: paneH), fitSize: fitSize)
                             }
                         },
                         onPanBy: { dx, dy in
@@ -185,19 +182,24 @@ struct CompareCanvasView: View {
 
         ZStack {
             PCTheme.canvasBg
+                .contentShape(Rectangle())
+                .onTapGesture(count: 1, coordinateSpace: .named("ComparePaneSpace")) { location in
+                    guard image != nil else { return }
+                    PCHaptics.alignment()
+                    withAnimation(.easeInOut(duration: 0.16)) {
+                        viewport.toggleLoupeZoom(anchor: location, canvasSize: paneSize, fitSize: fit)
+                    }
+                }
 
             if let cg = image {
                 CALayerImageView(image: cg, nearestMagnification: viewport.scale > 1.25)
                     .frame(width: fit.width, height: fit.height)
                     .scaleEffect(viewport.scale, anchor: .center)
                     .offset(viewport.scale > 1.001 ? viewport.offset : .zero)
-                    .onTapGesture(count: 2) {
+                    .onTapGesture(count: 1, coordinateSpace: .named("ComparePaneSpace")) { location in
+                        PCHaptics.alignment()
                         withAnimation(.easeInOut(duration: 0.16)) {
-                            if !viewport.isFit {
-                                viewport.resetZoom()
-                            } else {
-                                viewport.setZoom(2.0, canvasSize: paneSize, fitSize: fit)
-                            }
+                            viewport.toggleLoupeZoom(anchor: location, canvasSize: paneSize, fitSize: fit)
                         }
                     }
             } else if isLoading {
@@ -311,6 +313,7 @@ struct CompareCanvasView: View {
                 }
             }
         }
+        .coordinateSpace(name: "ComparePaneSpace")
         .frame(width: paneSize.width, height: paneSize.height)
         .clipped()
     }

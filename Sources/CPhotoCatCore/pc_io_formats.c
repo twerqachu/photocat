@@ -2158,7 +2158,7 @@ pc_status_t pc_zoom_source_decode_roi(const pc_zoom_source_t *src,
         float half_roi_w = (x1 - x0) * (float)fw;
         float half_roi_h = (y1 - y0) * (float)fh;
         float half_roi_long = half_roi_w > half_roi_h ? half_roi_w : half_roi_h;
-        if (half_roi_long < (float)out_max_dim * 0.85f) {
+        if (half_roi_long < (float)out_max_dim * 1.15f) {
             pc_image_t *full_roi = NULL;
             if (pc_raw_load_roi_fullres(&src->raw_meta, x0, y0, x1 - x0, y1 - y0, out_max_dim, &full_roi) == PC_OK && full_roi) {
                 *out_img = full_roi;

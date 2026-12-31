@@ -1190,6 +1190,25 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
                                 int show_focus_mask,
                                 pc_rgba8_t **out_rgba);
 
+/* Sky and depth masks for zoomed details: they can only be found on the whole photo, once per edit.
+ * `*out` stays NULL when the edit has none. */
+typedef struct pc_zoom_masks pc_zoom_masks_t;
+pc_status_t pc_zoom_masks_create(const pc_image_t *frame_src, const pc_edit_params_t *params,
+                                 int apply_crop, pc_zoom_masks_t **out);
+void pc_zoom_masks_free(pc_zoom_masks_t *masks);
+
+/* As pc_process_zoom_roi. `apply_crop` says whether proxy_rendered and norm_* are in the cropped frame */
+pc_status_t pc_process_zoom_roi_ex(const pc_image_t *roi_src,
+                                   const pc_image_t *proxy_rendered,
+                                   const pc_zoom_masks_t *frame_masks,
+                                   const pc_edit_params_t *params,
+                                   int apply_crop,
+                                   float norm_x, float norm_y,
+                                   float norm_w, float norm_h,
+                                   int show_clipping,
+                                   int show_focus_mask,
+                                   pc_rgba8_t **out_rgba);
+
 /* Locations, Trips & Reverse-Geocode Cache */
 pc_status_t pc_catalog_set_photo_location(pc_catalog_t *cat, int64_t photo_id,
                                           double lat, double lon, int geo_source, float confidence,

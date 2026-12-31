@@ -363,8 +363,13 @@ struct MainContentView: View {
                             )
                             .zIndex(20)
 
-                            FilmstripView(height: effFilmstripH)
-                                .transition(.move(edge: .bottom).combined(with: .opacity))
+                            FilmstripView(
+                                store: state.filmstripStore,
+                                height: effFilmstripH,
+                                palette: PCThemeStore.shared.palette
+                            )
+                            .equatable()
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
                     }
                 }

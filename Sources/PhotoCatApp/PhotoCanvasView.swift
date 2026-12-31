@@ -14,7 +14,7 @@ struct CALayerImageView: NSViewRepresentable {
         view.wantsLayer = true
         view.layer?.contentsGravity = .resizeAspect
         view.layer?.backgroundColor = NSColor.clear.cgColor
-        view.layer?.minificationFilter = .trilinear
+        view.layer?.minificationFilter = .linear
         view.layer?.magnificationFilter = nearestMagnification ? .nearest : .linear
         view.layer?.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
         view.layer?.wantsExtendedDynamicRangeContent = hdrEnabled
@@ -23,15 +23,18 @@ struct CALayerImageView: NSViewRepresentable {
 
     func updateNSView(_ nsView: NSView, context: Context) {
         let targetFilter: CALayerContentsFilter = nearestMagnification ? .nearest : .linear
+        let backing = nsView.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
         let contentsChanged = (nsView.layer?.contents as AnyObject?) !== (image as AnyObject?)
         let filterChanged = nsView.layer?.magnificationFilter != targetFilter
         let hdrChanged = nsView.layer?.wantsExtendedDynamicRangeContent != hdrEnabled
-        guard contentsChanged || filterChanged || hdrChanged else { return }
+        let scaleChanged = nsView.layer.map { abs($0.contentsScale - backing) > 0.01 } ?? false
+        guard contentsChanged || filterChanged || hdrChanged || scaleChanged else { return }
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         if contentsChanged { nsView.layer?.contents = image }
         if filterChanged { nsView.layer?.magnificationFilter = targetFilter }
         if hdrChanged { nsView.layer?.wantsExtendedDynamicRangeContent = hdrEnabled }
+        if scaleChanged { nsView.layer?.contentsScale = backing }
         CATransaction.commit()
     }
 }
@@ -68,9 +71,20 @@ struct PhotoCanvasView: View {
         if dragStartOffset != nil || abs(swipeOffset) > 4 { return .closedHand }
         if zoomModifierHint > 0 { return .zoomIn }
         if zoomModifierHint < 0 { return .zoomOut }
-        if viewport.scale > 1.01 { return .openHand }
+        if viewport.scale > 1.01 { return .zoomOut }
         if hasImage { return .zoomIn }
         return .arrow
+    }
+
+    private func handleLoupeClick(at location: CGPoint, canvasSize: CGSize, fitSize: CGSize) {
+        guard !hasInteractiveOverlay else { return }
+        PCHaptics.alignment()
+        if !viewport.isFit {
+            activeFaceIndex = 0
+        }
+        withAnimation(.easeInOut(duration: 0.18)) {
+            viewport.toggleLoupeZoom(anchor: location, canvasSize: canvasSize, fitSize: fitSize)
+        }
     }
 
     private func syncCanvasCursor(hasImage: Bool) {
@@ -175,6 +189,11 @@ struct PhotoCanvasView: View {
 
             ZStack {
                 PCTheme.canvasBg
+                    .contentShape(Rectangle())
+                    .onTapGesture(count: 1, coordinateSpace: .named("PhotoCanvasSpace")) { location in
+                        guard displayCG != nil else { return }
+                        handleLoupeClick(at: location, canvasSize: geo.size, fitSize: fitSize)
+                    }
 
                 if let displayCG {
                     // 1. Base rendered proxy image (GPU CALayer scaled by viewport)
@@ -332,14 +351,8 @@ struct PhotoCanvasView: View {
                                 }
                             }
                     )
-                    .onTapGesture(count: 2) {
-                        guard !hasInteractiveOverlay else { return }
-                        PCHaptics.alignment()
-                        if !viewport.isFit {
-                            viewport.resetZoom()
-                        } else {
-                            viewport.setZoom(2.0, canvasSize: geo.size, fitSize: fitSize)
-                        }
+                    .onTapGesture(count: 1, coordinateSpace: .named("PhotoCanvasSpace")) { location in
+                        handleLoupeClick(at: location, canvasSize: geo.size, fitSize: fitSize)
                     }
                 } else if state.isLoadingPhoto {
                     VStack(spacing: 10) {
@@ -531,14 +544,7 @@ struct PhotoCanvasView: View {
                         }
                     },
                     onSmartZoom: { anchor in
-                        PCHaptics.alignment()
-                        withAnimation(.easeInOut(duration: 0.18)) {
-                            if !viewport.isFit {
-                                viewport.resetZoom()
-                            } else {
-                                viewport.setZoom(2.0, anchor: anchor, canvasSize: geo.size, fitSize: fitSize)
-                            }
-                        }
+                        handleLoupeClick(at: anchor, canvasSize: geo.size, fitSize: fitSize)
                     },
                     onPanBy: { dx, dy in
                         let prevOffset = viewport.offset

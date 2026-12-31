@@ -186,6 +186,26 @@ final class CanvasViewport: ObservableObject {
         flashHUD()
     }
 
+    /// Single-click / smart-zoom loupe toggle: Fit -> 200% anchored at click point; zoomed -> Fit.
+    /// Clears `activeZoomDirection` immediately so the loupe cursor flips between `+` and `-` without delay.
+    func toggleLoupeZoom(
+        anchor: CGPoint? = nil,
+        canvasSize: CGSize = .zero,
+        fitSize: CGSize = .zero,
+        zoomLevel: CGFloat = 2.0
+    ) {
+        zoomDirClearWork?.cancel()
+        if isFit {
+            setZoom(zoomLevel, anchor: anchor, canvasSize: canvasSize, fitSize: fitSize, fromPinch: false)
+        } else {
+            resetZoom()
+        }
+        zoomDirClearWork?.cancel()
+        if activeZoomDirection != 0 {
+            activeZoomDirection = 0
+        }
+    }
+
     func flashHUD() {
         if !showHUD {
             showHUD = true
@@ -521,6 +541,7 @@ final class AppState: ObservableObject {
     // Catalog
     private(set) var catalogDateSections: [CatalogDateSection] = []
     private var cachedFilmstripPhotos: [PhotoItem] = []
+    let filmstripStore = FilmstripStore()
 
     private func rebuildFilmstripPhotos() {
         switch filmstripFilter {
@@ -529,6 +550,7 @@ final class AppState: ObservableObject {
         case .rated: cachedFilmstripPhotos = photos.filter { $0.rating >= 3 }
         case .unflagged: cachedFilmstripPhotos = photos.filter { $0.flag == 0 && $0.rating == 0 }
         }
+        filmstripStore.updateSlides(from: cachedFilmstripPhotos, filter: filmstripFilter)
     }
 
     @Published var photos: [PhotoItem] = [] {
@@ -554,11 +576,17 @@ final class AppState: ObservableObject {
         set { catalogGrid.cardSize = newValue }
     }
     @Published var catalogOriginalAspect: Bool = true
-    @Published var thumbnailRevision: Int = 0
+    @Published var thumbnailRevision: Int = 0 {
+        didSet { filmstripStore.setThumbnailRevision(thumbnailRevision) }
+    }
     private var didRepairPortraitThumbs = false
 
-    @Published var selectedPhotoIDs: Set<Int64> = []
-    @Published var activePhotoID: Int64?
+    @Published var selectedPhotoIDs: Set<Int64> = [] {
+        didSet { filmstripStore.setSelectedPhotoIDs(selectedPhotoIDs) }
+    }
+    @Published var activePhotoID: Int64? {
+        didSet { filmstripStore.setActivePhotoID(activePhotoID) }
+    }
     private var selectionAnchorID: Int64?
 
     // Editing
@@ -738,7 +766,7 @@ final class AppState: ObservableObject {
     private var workingProxy: ManagedImage?
     private var interactiveProxy: ManagedImage?
     private var presetProxy: ManagedImage?
-    private var proxyPhotoID: Int64?
+    private(set) var proxyPhotoID: Int64?
     private let renderQueue = DispatchQueue(label: "com.photocat.render", qos: .userInteractive)
     private let previewQueue = DispatchQueue(label: "com.photocat.presetpreview", qos: .utility)
     private var isRendering = false
@@ -771,6 +799,8 @@ final class AppState: ObservableObject {
     private var previewGeneration = 0
     private var rsfnetPreviewRequestedGen = -1
     private var userModifiedDuringLoad = false
+    private var lastPhotoSwitchTime: CFTimeInterval = 0
+    private var deferredSecondaryWorkTask: Task<Void, Never>?
 
     var filmstripPhotos: [PhotoItem] {
         cachedFilmstripPhotos
@@ -813,6 +843,21 @@ final class AppState: ObservableObject {
             forName: NSApplication.willTerminateNotification, object: nil, queue: nil
         ) { [weak self] _ in
             MainActor.assumeIsolated { self?.flushPendingEdits() }
+        }
+        filmstripStore.onSelectPhoto = { [weak self] photoID, mods in
+            guard let self else { return }
+            let list = self.filmstripPhotos.isEmpty ? self.photos : self.filmstripPhotos
+            guard let photo = list.first(where: { $0.id == photoID })
+                    ?? self.photos.first(where: { $0.id == photoID }) else { return }
+            self.selectPhoto(
+                photo,
+                extendSelection: mods.contains(.command),
+                rangeSelection: mods.contains(.shift),
+                orderedList: list
+            )
+        }
+        filmstripStore.onNavigateDelta = { [weak self] delta in
+            self?.navigatePhoto(delta: delta)
         }
         guard autoBootstrap else { return }
         shortcutHints.startMonitoring()
@@ -890,6 +935,11 @@ final class AppState: ObservableObject {
             }.value
             var fresh = 0
             for photo in missing {
+                while self.filmstripStore.isUserScrolling {
+                    try? await Task.sleep(for: .milliseconds(60))
+                    if Task.isCancelled { break }
+                }
+                if Task.isCancelled { break }
                 let ok = await Task.detached(priority: .utility) {
                     await cat.renderEditedThumbnail(for: photo)
                 }.value
@@ -2197,6 +2247,12 @@ final class AppState: ObservableObject {
         let photoID = photo.id
         let path = photo.path
         let isCatalogBrowse = (self.mode == .catalog)
+        let now = CACurrentMediaTime()
+        let isRapidSwitch = (now - lastPhotoSwitchTime) < 0.14
+        lastPhotoSwitchTime = now
+        deferredSecondaryWorkTask?.cancel()
+        deferredSecondaryWorkTask = nil
+
         activeLoadTask?.cancel()
         rawUpgradeTask?.cancel()
         rawUpgradeTask = nil
@@ -2269,7 +2325,17 @@ final class AppState: ObservableObject {
             if let cachedPreview {
                 fastLoaded = cachedPreview
             } else {
-                if isCatalogBrowse {
+                if isRapidSwitch {
+                    if let thumbCG = ThumbnailCache.shared.cachedFilmstripCGImage(
+                        editedPath: photo.editedThumbPath,
+                        thumbPath: photo.thumbPath
+                    ) {
+                        originalImage = thumbCG
+                        renderedImage = thumbCG
+                    }
+                    try? await Task.sleep(for: .milliseconds(90))
+                    guard !Task.isCancelled, self.activePhotoID == photoID else { return }
+                } else if isCatalogBrowse {
                     try? await Task.sleep(for: .milliseconds(50))
                     guard !Task.isCancelled, self.activePhotoID == photoID else { return }
                 }
@@ -2301,19 +2367,38 @@ final class AppState: ObservableObject {
                 paletteSwatches = pv.palette
                 recomputeRecommendations()
                 scheduleRender(interactive: false)
-                if self.mode != .catalog {
-                    scheduleNeighborPrefetch(around: photoID)
-                    schedulePortraitAnalysis(photoID: photoID, image: pv.fast, cg: pv.originalCG)
-                }
-                if mode == .edit {
-                    generateRSFNetPreviewsIfNeeded()
-                    generatePresetPreviewsIfNeeded()
-                }
-                Task { [weak self] in
-                    guard let self else { return }
-                    let snaps = await self.catalog.fetchSnapshots(photoID: photoID)
-                    if self.activePhotoID == photoID {
-                        self.snapshots = snaps
+                if isRapidSwitch && cachedPreview != nil {
+                    deferredSecondaryWorkTask = Task { [weak self] in
+                        try? await Task.sleep(for: .milliseconds(120))
+                        guard let self, !Task.isCancelled, self.activePhotoID == photoID else { return }
+                        if self.mode != .catalog {
+                            self.scheduleNeighborPrefetch(around: photoID)
+                            self.schedulePortraitAnalysis(photoID: photoID, image: pv.fast, cg: pv.originalCG)
+                        }
+                        if self.mode == .edit {
+                            self.generateRSFNetPreviewsIfNeeded()
+                            self.generatePresetPreviewsIfNeeded()
+                        }
+                        let snaps = await self.catalog.fetchSnapshots(photoID: photoID)
+                        if self.activePhotoID == photoID {
+                            self.snapshots = snaps
+                        }
+                    }
+                } else {
+                    if self.mode != .catalog {
+                        scheduleNeighborPrefetch(around: photoID)
+                        schedulePortraitAnalysis(photoID: photoID, image: pv.fast, cg: pv.originalCG)
+                    }
+                    if mode == .edit {
+                        generateRSFNetPreviewsIfNeeded()
+                        generatePresetPreviewsIfNeeded()
+                    }
+                    Task { [weak self] in
+                        guard let self else { return }
+                        let snaps = await self.catalog.fetchSnapshots(photoID: photoID)
+                        if self.activePhotoID == photoID {
+                            self.snapshots = snaps
+                        }
                     }
                 }
             } else {
@@ -3106,7 +3191,7 @@ final class AppState: ObservableObject {
                         self.renderedImage = cg
                         if !interactive {
                             self.renderedProxyImage = processed
-                            self.zoomTiles.invalidateEdits(isInteractive: false, proxyRendered: processed, params: paramsSnapshot)
+                            self.zoomTiles.invalidateEdits(isInteractive: false, proxyRendered: processed, frameSource: targetProxy, params: paramsSnapshot)
                         }
                         if !interactive, let pending = self.pendingFilterWash {
                             self.pendingFilterWash = nil
