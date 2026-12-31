@@ -4,6 +4,14 @@ struct CompareCanvasView: View {
     @EnvironmentObject var state: AppState
     @ObservedObject var viewport: CanvasViewport
     @ObservedObject var displayStore: RenderDisplayStore
+    @State private var isHoveringCompare = false
+
+    private var compareCursorKind: CanvasCursorKind {
+        guard isHoveringCompare else { return .arrow }
+        if viewport.activeZoomDirection > 0 { return .zoomIn }
+        if viewport.activeZoomDirection < 0 { return .zoomOut }
+        return viewport.scale > 1.01 ? .openHand : .zoomIn
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -48,15 +56,15 @@ struct CompareCanvasView: View {
                 .buttonStyle(.plain)
                 .help("Toggle Focus Mask (⌥F)")
 
-                Text(viewport.scale <= 1.01 ? "Fit" : "\(Int((viewport.scale * 100).rounded()))%")
-                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                    .foregroundColor(viewport.scale > 1.01 ? PCTheme.accentWarm : PCTheme.textMuted)
+                Text(viewport.formattedZoomLabel)
+                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
+                    .foregroundColor(!viewport.isFit ? PCTheme.accentWarm : PCTheme.textMuted)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 3.5)
                     .background(PCTheme.cardBg)
                     .clipShape(RoundedRectangle(cornerRadius: 5))
 
-                if viewport.scale > 1.01 {
+                if !viewport.isFit {
                     Button("Fit") { viewport.resetZoom() }
                         .font(.system(size: 10.5, weight: .semibold))
                         .foregroundColor(PCTheme.accentWarm)
@@ -125,7 +133,7 @@ struct CompareCanvasView: View {
                         },
                         onSmartZoom: { _ in
                             withAnimation(.easeInOut(duration: 0.16)) {
-                                if viewport.scale > 1.05 {
+                                if !viewport.isFit {
                                     viewport.resetZoom()
                                 } else {
                                     viewport.setZoom(2.0, canvasSize: CGSize(width: paneW, height: paneH), fitSize: fitSize)
@@ -146,6 +154,16 @@ struct CompareCanvasView: View {
                 }
             }
             .background(PCTheme.canvasBg)
+            .onHover { hovering in
+                isHoveringCompare = hovering
+                CanvasCursorManager.set(compareCursorKind)
+            }
+            .onChange(of: compareCursorKind) { _, next in
+                CanvasCursorManager.set(next)
+            }
+            .onDisappear {
+                CanvasCursorManager.clear()
+            }
         }
     }
 
@@ -175,7 +193,7 @@ struct CompareCanvasView: View {
                     .offset(viewport.scale > 1.001 ? viewport.offset : .zero)
                     .onTapGesture(count: 2) {
                         withAnimation(.easeInOut(duration: 0.16)) {
-                            if viewport.scale > 1.05 {
+                            if !viewport.isFit {
                                 viewport.resetZoom()
                             } else {
                                 viewport.setZoom(2.0, canvasSize: paneSize, fitSize: fit)
@@ -194,7 +212,7 @@ struct CompareCanvasView: View {
             VStack {
                 HStack(spacing: 6) {
                     Text(badge)
-                        .font(.system(size: 9, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .tracking(0.6)
                         .foregroundColor(.black)
                         .padding(.horizontal, 6)
@@ -247,7 +265,7 @@ struct CompareCanvasView: View {
                     HStack(spacing: 8) {
                         if photo.iso > 0 || photo.aperture > 0 || photo.exposureTime > 0 {
                             Text("\(photo.formattedAperture) · \(photo.formattedShutter) · ISO \(photo.iso)")
-                                .font(.system(size: 10, design: .monospaced))
+                                .font(.system(size: 10).monospacedDigit())
                                 .foregroundColor(PCTheme.textSecondary)
                         }
                         Spacer()
@@ -258,6 +276,8 @@ struct CompareCanvasView: View {
                                 .font(.system(size: 10.5))
                                 .foregroundColor(photo.flag == 1 ? PCTheme.pickGreen : PCTheme.textSecondary)
                         }
+                        .accessibilityLabel(photo.flag == 1 ? "Remove pick flag" : "Pick")
+                        .help(photo.flag == 1 ? "Remove pick flag" : "Pick")
                         .buttonStyle(.plain)
 
                         Button {
@@ -267,6 +287,8 @@ struct CompareCanvasView: View {
                                 .font(.system(size: 10.5))
                                 .foregroundColor(photo.flag == -1 ? PCTheme.rejectRed : PCTheme.textSecondary)
                         }
+                        .accessibilityLabel(photo.flag == -1 ? "Remove reject flag" : "Reject")
+                        .help(photo.flag == -1 ? "Remove reject flag" : "Reject")
                         .buttonStyle(.plain)
 
                         HStack(spacing: 1.5) {
@@ -275,9 +297,10 @@ struct CompareCanvasView: View {
                                     state.setRating(photo.rating == star ? 0 : star, for: [photo.id])
                                 } label: {
                                     Image(systemName: photo.rating >= star ? "star.fill" : "star")
-                                        .font(.system(size: 9))
+                                        .font(.system(size: 10))
                                         .foregroundColor(photo.rating >= star ? PCTheme.accentWarm : PCTheme.textMuted)
                                 }
+                                .accessibilityLabel("\(star) star\(star == 1 ? "" : "s")")
                                 .buttonStyle(.plain)
                             }
                         }

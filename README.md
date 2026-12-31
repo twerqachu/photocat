@@ -8,7 +8,7 @@
 
 [![CI](https://github.com/twerqachu/photocat/actions/workflows/ci.yml/badge.svg)](https://github.com/twerqachu/photocat/actions/workflows/ci.yml)
 [![Release](https://github.com/twerqachu/photocat/actions/workflows/release.yml/badge.svg)](https://github.com/twerqachu/photocat/releases)
-[![Metal GPU](https://img.shields.io/badge/GPU-Metal%2015%20Kernels-E8A84A)](docs/MULTIPLATFORM.md)
+[![Metal GPU](https://img.shields.io/badge/GPU-Metal%2016%20Kernels-E8A84A)](docs/MULTIPLATFORM.md)
 <br />
 [![macOS 14+](https://img.shields.io/badge/macOS-14%2B%20Apple%20Silicon%20%2F%20Intel-111318?logo=apple&logoColor=white)](docs/MULTIPLATFORM.md)
 [![Linux C11](https://img.shields.io/badge/Linux-x86__64%20C11%20Core-111318?logo=linux&logoColor=white)](docs/MULTIPLATFORM.md)
@@ -26,18 +26,18 @@
 
 PhotoCat combines Lightroom-class color tools, Capture One-style ergonomics, and local offline AI inside a fast native codebase — **zero Python runtime, zero cloud lock-in, zero subscriptions**.
 
-- **Non-Destructive C11 Pipeline**: 16-bit linear LibRaw decoding (`.ARW`, `.CR2`, `.CR3`, `.NEF`, `.DNG`, `.RAF`, `.ORF`, `.RW2`, `.PEF`), ICC color management (`LittleCMS2`), HEIC/AVIF/WebP/TIFF/PNG/JPEG I/O, and 15 Metal compute kernels (`~3.8×` faster than multi-threaded CPU).
-- **Masking Engine & AI Masks**: Stack up to 6 masks per frame — Brush, Linear, Radial, Luminance Range, Color Range, **AI Subject** (`VNGenerateForegroundInstanceMaskRequest`), **AI Sky**, and **AI Depth** (`Depth Anything V2 Small`). Combine with Add / Subtract / Intersect / Invert, Feather, live red overlay, and per-mask adjustments.
+- **Non-Destructive C11 Pipeline**: 16-bit linear LibRaw decoding (`.ARW`, `.CR2`, `.CR3`, `.NEF`, `.DNG`, `.RAF`, `.ORF`, `.RW2`, `.PEF`), ICC color management (`LittleCMS2`), HEIC/AVIF/WebP/TIFF/PNG/JPEG I/O, and 16 Metal compute kernels (`~4.2×` faster than multi-threaded CPU).
+- **Two-Phase Masking Engine, Auto Layers & Smart HDR**: Stack up to **10 masks** per frame — Brush, Linear, Radial, Luminance Range (with edge-aware base luma), Color Range, **AI Subject** (`VNGenerateForegroundInstanceMaskRequest`), top-connected **AI Sky**, and **AI Depth** (`Depth Anything V2 Small`). Exposure, Highlights, Shadows, Temperature, and Tint run in **Linear Stage 1.5** before filmic rolloff (real RAW highlight recovery & clean shadow lift); Contrast, Whites, Blacks, Dehaze, Structure, Sharpen, Denoise, Saturation, and Vibrance run in **Display Stage 2** on Metal GPU. Includes guided-filter edge refinement (halo-free), **Auto Multi-Layer** (`Sky`, `Subject`, `Background`, `Shadows`, `Highlights`, `Light Sculpt`), and single-RAW **Smart HDR Fusion** (Mertens Laplacian Pyramid Exposure Fusion).
 - **Color, Calibration & Scopes**: Camera Calibration (`Shadow Tint` + RGB Primaries Hue/Sat), **Point Color** (4 selective HSL slots with eyedropper), **BT.709 circular Vectorscope** with 123° skin-tone I-line (`Hist | Scope`), 5-point RGB/R/G/B Tone Curves, 8-band HSL, Split Toning, and `.cube` 3D LUT tetrahedral interpolation.
-- **Local Offline AI**: **AI Retouch** (AdaInt / SepLUT / RSFNet), **AI Lens Blur / Bokeh** (Depth Anything V2 + golden-angle disk bokeh + foreground leak protection), **GenErase** (`LaMa ONNX`), **AI Denoise** (`SCUNet-PSNR ONNX`), **AI Super Resolution** (`Real-ESRGAN x4v3 ONNX` `2×`/`4×`), **GeoCLIP** offline geolocation, **LAION Aesthetic V2** scoring, and a native C11 **Qwen3.5-4B** VLM director via `llama.cpp` + `libmtmd` + Metal.
+- **Local Offline AI**: **AI Retouch** (AdaInt / SepLUT / RSFNet), **AI Lens Blur / Bokeh** (Depth Anything V2 + golden-angle disk bokeh + foreground leak protection), **GenErase** (`LaMa ONNX`), **AI Denoise** (`SCUNet-PSNR ONNX`), **AI Super Resolution** (`Real-ESRGAN x4v3 ONNX` `2×`/`4×`), **GeoCLIP** offline geolocation, **LAION Aesthetic V2** scoring, and a native C11 **Qwen3.5-4B** VLM multi-layer director via `llama.cpp` + `libmtmd` + Metal (emits per-zone masks and `hdr_fusion` from zone telemetry).
 - **Pro Catalog & Interop**: SQLite3 WAL catalog, **Virtual Copies** (`UNIQUE(path, copy_name)`), **XMP Sidecars** (pure C11 read/write compatible with Lightroom & Capture One), **Auto Lens Profiles** (built-in table + C11 `lensfun` XML scanner), **HDR / EDR** display (`wantsExtendedDynamicRangeContent`) & `HEIC HDR` export, daily rolling backups.
 - **Built for Speed**: Capture One-style **Speed Edit** (`E/W/T/K/S/V/H/D` + canvas drag), unified hardware `keyCode` shortcuts (works across keyboard layouts), instant `⌘`-hold shortcut overlay, `⌘C`/`⌘V` batch style paste, and haptic feedback.
 
 ---
 
-## Test-Data Showcase
+## Landscape Showcase
 
-All screenshots below are rendered with **synthetic studio test photos** (zero private photos) inside an isolated temporary catalog via `PHOTOCAT_GENERATE_SCREENSHOTS=1`.
+All screenshots below are rendered with **4 real Sony 61MP landscape frames** (zero people) inside an isolated temporary catalog via `PHOTOCAT_GENERATE_SCREENSHOTS=1`.
 
 ### Catalog Grid, AI Smart Collections & Virtual Copies
 
@@ -45,7 +45,7 @@ All screenshots below are rendered with **synthetic studio test photos** (zero p
   <img src="docs/images/catalog-grid.png" alt="PhotoCat Catalog Grid" width="100%" />
 </p>
 
-*4 synthetic test photos + 1 Virtual Copy (`B&W Edit` sharing the source file with independent edits), ratings, Pick flags, AI Smart sidebar, color palette extraction, and live histogram.*
+*4 landscape frames (`shasta_alpenglow.jpg`, `trestle_bridge.jpg`, `burney_falls.jpg`, `shasta_blue.jpg`) + 1 Virtual Copy (`B&W Edit` sharing the source file with independent edits), edited thumbnails, ratings, Pick flags, AI Smart sidebar, and live histogram.*
 
 ### Live C11 / Metal / ONNX Pipeline Outputs
 
@@ -55,10 +55,10 @@ All screenshots below are rendered with **synthetic studio test photos** (zero p
 
 | Quadrant | Photo | Engine Output |
 |---|---|---|
-| **Top-Left** | `alpine_sunrise.jpg` | Before / After Split — Develop + Enhance + Golden Hour + Camera Calibration |
-| **Top-Right** | `portrait_golden.jpg` | **AI Lens Blur** + live `Depth Anything V2 Small` depth map inset |
-| **Bottom-Left** | `coastal_lighthouse.jpg` | **Local Masking Engine** — Radial mask red overlay + local exposure/warmth |
-| **Bottom-Right** | `tokyo_rain.jpg` | **Point Color** selective hue shift + live **BT.709 Vectorscope** (123° skin I-line) |
+| **Top-Left** | `shasta_alpenglow.jpg` | Before / After Split — Develop + **Smart HDR Fusion** + Golden Hour + Camera Calibration |
+| **Top-Right** | `trestle_bridge.jpg` | **AI Lens Blur** + live `Depth Anything V2 Small` depth map inset |
+| **Bottom-Left** | `burney_falls.jpg` | **Local Masking Engine & Auto Layers** — Linear Stage 1.5 + Guided Edges + red overlay |
+| **Bottom-Right** | `shasta_blue.jpg` | **Point Color** selective sky shift + live **BT.709 Vectorscope** (123° skin I-line) |
 
 ---
 
@@ -95,11 +95,11 @@ Measured directly via `swift test` in this repository:
 
 | Benchmark | Result |
 |---|---|
-| `2200×1467` heavy pipeline (Metal GPU vs CPU) | **`154.5 ms`** GPU vs `583.5 ms` CPU (**`3.78×`** speedup) |
-| `860px` heavy 10-tool preview | **`30.8 ms`** |
-| `860px` Develop-only preview | **`6.5 ms`** |
-| AI Retouch cached mask re-blend (8 models) | **`7.6 – 9.9 ms`** |
-| 61MP Sony `.ARW` zoom ROI process | **`3.6 – 20.2 ms`** |
+| `2200×1467` heavy pipeline (Metal GPU vs CPU) | **`115.5 ms`** GPU vs `490.9 ms` CPU (**`4.25×`** speedup) |
+| `860px` heavy 10-tool preview | **`31.1 ms`** |
+| `860px` Develop-only preview | **`5.7 ms`** |
+| AI Retouch cached mask re-blend (8 models) | **`7.3 – 9.2 ms`** |
+| 61MP Sony `.ARW` zoom ROI process | **`3.6 – 14.4 ms`** |
 | `Depth Anything V2` + `Real-ESRGAN` + `SCUNet` + `LaMa` suite | **`5.8 s`** end-to-end |
 
 ---
@@ -108,10 +108,14 @@ Measured directly via `swift test` in this repository:
 
 ### Prebuilt Releases
 
-Download signed ad-hoc binaries and checksums from [GitHub Releases](https://github.com/twerqachu/photocat/releases):
-- `PhotoCat-<version>-macos-arm64.dmg` / `.zip` (bundled dylibs, no Homebrew needed at runtime)
+Download ad-hoc signed binaries and checksums from [GitHub Releases](https://github.com/twerqachu/photocat/releases):
+- `PhotoCat-<version>-macos-arm64.dmg` / `.zip` (bundled dylibs, no Homebrew needed at runtime). Needs **macOS 15+**: the bundled Homebrew libraries are built on macOS 15. On macOS 14, build from source.
 - `CPhotoCatCore-<version>-linux-x86_64.tar.gz`
 - `CPhotoCatCore-<version>-windows-x64.zip`
+
+The app is not notarised by Apple, so macOS blocks the first launch: open **System Settings → Privacy & Security** and press **Open Anyway**.
+
+AI model weights are **not** in the download; features without their model stay off. [MODELS.md](MODELS.md) lists each file, its source and the folder to put it in. Licences of the bundled libraries are in `PhotoCat.app/Contents/Resources/ThirdPartyLicenses`.
 
 ### Build on macOS
 

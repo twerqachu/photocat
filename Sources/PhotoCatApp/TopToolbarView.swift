@@ -145,7 +145,7 @@ struct TopToolbarView: View {
                             state.hdrDisplayEnabled.toggle()
                         } label: {
                             Text("HDR")
-                                .font(.system(size: 9.5, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundColor(state.hdrDisplayEnabled ? PCTheme.accentForeground : PCTheme.textSecondary)
                                 .padding(.horizontal, 6)
                                 .frame(height: 22)
@@ -254,7 +254,7 @@ struct TopToolbarView: View {
                         .foregroundColor(PCTheme.textPrimary)
                         .lineLimit(1)
                     Text("\(state.photos.count)")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .medium))
                         .monospacedDigit()
                         .foregroundColor(PCTheme.textMuted)
                 } else if let photo = state.activePhoto {
@@ -266,7 +266,7 @@ struct TopToolbarView: View {
                         .lineLimit(1)
                     if photo.isRaw {
                         Text(photo.formatName)
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                             .foregroundColor(PCTheme.accentForeground)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1)
@@ -275,7 +275,7 @@ struct TopToolbarView: View {
                     }
                     if let idx {
                         Text("\(idx + 1) / \(navList.count)")
-                            .font(.system(size: 10.5, design: .monospaced))
+                            .font(.system(size: 10.5))
                             .monospacedDigit()
                             .foregroundColor(PCTheme.textMuted)
                     }
@@ -302,7 +302,7 @@ private struct ToolbarAIMagicButton: View {
                         .scaleEffect(0.68)
                         .frame(width: 12, height: 12)
                     Text(batchProgress.aiMagicTotal > 0 ? "\(batchProgress.aiMagicProgress)/\(batchProgress.aiMagicTotal)" : "AI...")
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 11, weight: .semibold).monospacedDigit())
                 } else {
                     Image(systemName: "sparkles")
                         .font(.system(size: 10.5, weight: .bold))
@@ -365,6 +365,10 @@ private struct ToolbarZoomMenu: View {
         Menu {
             Button("Fit (⌘0)") { PCHaptics.alignment(); viewport.resetZoom() }
             Divider()
+            Button("40%") { PCHaptics.level(); viewport.setZoom(0.4) }
+            Button("50%") { PCHaptics.level(); viewport.setZoom(0.5) }
+            Button("75%") { PCHaptics.level(); viewport.setZoom(0.75) }
+            Divider()
             Button("150%") { PCHaptics.level(); viewport.setZoom(1.5) }
             Button("200%") { PCHaptics.level(); viewport.setZoom(2.0) }
             Button("400%") { PCHaptics.level(); viewport.setZoom(4.0) }
@@ -378,19 +382,19 @@ private struct ToolbarZoomMenu: View {
             HStack(spacing: 4) {
                 Image(systemName: "magnifyingglass")
                     .font(.system(size: 10.5))
-                Text(viewport.scale <= 1.01 ? "Fit" : "\(Int((viewport.scale * 100).rounded()))%")
-                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                Text(viewport.formattedZoomLabel)
+                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
             }
-            .foregroundColor(viewport.scale > 1.01 ? PCTheme.accentWarm : PCTheme.textSecondary)
+            .foregroundColor(!viewport.isFit ? PCTheme.accentWarm : PCTheme.textSecondary)
             .padding(.horizontal, 8)
             .frame(height: 26)
             .background(
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(viewport.scale > 1.01 ? PCTheme.accentWarmSoft : PCTheme.cardBg.opacity(0.6))
+                    .fill(!viewport.isFit ? PCTheme.accentWarmSoft : PCTheme.cardBg.opacity(0.6))
             )
             .overlay(
                 RoundedRectangle(cornerRadius: 6)
-                    .stroke(viewport.scale > 1.01 ? PCTheme.accentWarm.opacity(0.35) : PCTheme.borderSubtle, lineWidth: 1)
+                    .stroke(!viewport.isFit ? PCTheme.accentWarm.opacity(0.35) : PCTheme.borderSubtle, lineWidth: 1)
             )
         }
         .menuStyle(.borderlessButton)

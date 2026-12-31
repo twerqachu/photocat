@@ -441,6 +441,9 @@ struct FilterWashOverlayView: NSViewRepresentable {
             startTime = CACurrentMediaTime()
             completed = false
             view.isPaused = false
+            Task { @MainActor in
+                PCHaptics.effectPulse()
+            }
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
@@ -484,6 +487,7 @@ struct FilterWashOverlayView: NSViewRepresentable {
                 view.isPaused = true
                 let finishedID = currentID
                 DispatchQueue.main.async { [weak self] in
+                    PCHaptics.effectSettle()
                     self?.onComplete(finishedID)
                 }
             }

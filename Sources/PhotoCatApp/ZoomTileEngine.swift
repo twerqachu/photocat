@@ -120,9 +120,15 @@ final class ZoomTileStore: ObservableObject {
                 return true
             }
         }
+        // Drawn in coordinates of the whole photo, so a detail crop would get them in the wrong place
+        if ((p.enabled_tools & UInt32(PC_TOOL_MASKS)) != 0 && p.mask_count > 0) ||
+            ((p.enabled_tools & UInt32(PC_TOOL_ERASE)) != 0 && p.erase_stroke_count > 0) ||
+            ((p.enabled_tools & UInt32(PC_TOOL_LENS_BLUR)) != 0 && p.lens_blur_amount > 0.01) {
+            return true
+        }
         let devOn = (p.enabled_tools & UInt32(PC_TOOL_DEVELOP)) != 0
         if devOn {
-            if abs(p.optics_distortion) > 0.01 || abs(p.optics_devignette) > 0.01 || abs(p.optics_ca) > 0.01 ||
+            if p.optics_auto_profile != 0 || abs(p.optics_distortion) > 0.01 || abs(p.optics_devignette) > 0.01 || abs(p.optics_ca) > 0.01 ||
                 abs(p.transform_vertical) > 0.01 || abs(p.transform_horizontal) > 0.01 || abs(p.transform_aspect) > 0.01 {
                 return true
             }

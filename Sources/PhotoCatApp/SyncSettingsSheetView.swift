@@ -25,7 +25,7 @@ struct SyncSettingsSheetView: View {
                 Spacer()
                 if let src = state.activePhoto {
                     Text("From: \(src.filename)")
-                        .font(.system(size: 10.5, design: .monospaced))
+                        .font(.system(size: 10.5).monospacedDigit())
                         .foregroundColor(PCTheme.textMuted)
                         .lineLimit(1)
                         .truncationMode(.middle)
@@ -37,7 +37,7 @@ struct SyncSettingsSheetView: View {
             // Target selector
             VStack(alignment: .leading, spacing: 6) {
                 Text("APPLY TO")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .tracking(0.8)
                     .foregroundColor(PCTheme.textMuted)
                 Picker("", selection: $target) {
@@ -53,7 +53,7 @@ struct SyncSettingsSheetView: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack {
                     Text("ADJUSTMENT GROUPS")
-                        .font(.system(size: 9.5, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .tracking(0.8)
                         .foregroundColor(PCTheme.textMuted)
                     Spacer()
@@ -155,7 +155,7 @@ struct SyncSettingsSheetView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundColor(PCTheme.textPrimary)
                     Text(subtitle)
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundColor(PCTheme.textMuted)
                 }
             }

@@ -251,6 +251,29 @@ typedef struct {
     int pad1;
 } PCLutRetouchUniforms;
 
+typedef struct {
+    int width;
+    int height;
+    int has_blur_luma;
+    int apply_linear_fallback;
+    int use_wb;
+    float opac;
+    float con;
+    float wh;
+    float bl;
+    float dh;
+    float sat;
+    float vib;
+    float struc;
+    float den;
+    float hi;
+    float sh;
+    float exp_mult;
+    float pad0;
+    float wb_m[9];
+    float pad1;
+} PCMaskDisplayUniforms;
+
 /* ============================================================================
  * Metal Shading Language Source (exact 1:1 port of C11 core kernels)
  * ============================================================================ */
@@ -1136,7 +1159,7 @@ static NSString * const kPhotoCatMSLSource = @""
 "        for (int i = 0; i < cnt; i++) {\n"
 "            float dx = (nx - u.db_x[i]) * u.aspect;\n"
 "            float dy = (ny - u.db_y[i]);\n"
-"            float rad = max(0.015f, u.db_r[i]);\n"
+"            float rad = max(0.002f, u.db_r[i]);\n"
 "            float d2 = (dx * dx + dy * dy) / (rad * rad);\n"
 "            if (d2 < 3.5f) ev += u.db_s[i] * exp(-d2 * 1.6f);\n"
 "        }\n"
@@ -1491,6 +1514,107 @@ static NSString * const kPhotoCatMSLSource = @""
 "    dst[idx] = float4(clamp(r + u.amount * (out_c[0] - r), 0.0f, 1.0f),\n"
 "                      clamp(g + u.amount * (out_c[1] - g), 0.0f, 1.0f),\n"
 "                      clamp(b + u.amount * (out_c[2] - b), 0.0f, 1.0f), s.w);\n"
+"}\n"
+"\n"
+"struct MaskDisplayUniforms {\n"
+"    int width; int height; int has_blur_luma; int apply_linear_fallback;\n"
+"    int use_wb; float opac; float con; float wh;\n"
+"    float bl; float dh; float sat; float vib;\n"
+"    float struc; float den; float hi; float sh;\n"
+"    float exp_mult; float pad0;\n"
+"    float wb_m[9]; float pad1;\n"
+"};\n"
+"kernel void k_mask_display_apply(\n"
+"    device float4 *img                [[buffer(0)]],\n"
+"    device const float *alpha         [[buffer(1)]],\n"
+"    device const float *blur_luma     [[buffer(2)]],\n"
+"    constant MaskDisplayUniforms &u   [[buffer(3)]],\n"
+"    uint2 gid                         [[thread_position_in_grid]]\n"
+") {\n"
+"    int x = (int)gid.x, y = (int)gid.y;\n"
+"    if (x >= u.width || y >= u.height) return;\n"
+"    uint idx = (uint)y * (uint)u.width + (uint)x;\n"
+"    float wt = alpha[idx] * u.opac;\n"
+"    if (wt <= 1e-4f) return;\n"
+"    float4 px = img[idx];\n"
+"    float r0 = clamp(px.x, 0.0f, 1.0f);\n"
+"    float g0 = clamp(px.y, 0.0f, 1.0f);\n"
+"    float b0 = clamp(px.z, 0.0f, 1.0f);\n"
+"    float r = r0, g = g0, b = b0;\n"
+"    if (u.apply_linear_fallback != 0 && (u.exp_mult != 1.0f || u.use_wb != 0)) {\n"
+"        float lr = pc_srgb_to_lin(r0), lg = pc_srgb_to_lin(g0), lb = pc_srgb_to_lin(b0);\n"
+"        if (u.exp_mult != 1.0f) { lr *= u.exp_mult; lg *= u.exp_mult; lb *= u.exp_mult; }\n"
+"        if (u.use_wb != 0) {\n"
+"            float tr = u.wb_m[0] * lr + u.wb_m[1] * lg + u.wb_m[2] * lb;\n"
+"            float tg = u.wb_m[3] * lr + u.wb_m[4] * lg + u.wb_m[5] * lb;\n"
+"            float tb = u.wb_m[6] * lr + u.wb_m[7] * lg + u.wb_m[8] * lb;\n"
+"            lr = max(0.0f, tr); lg = max(0.0f, tg); lb = max(0.0f, tb);\n"
+"        }\n"
+"        r = pc_lin_to_srgb(clamp(lr, 0.0f, 1.0f));\n"
+"        g = pc_lin_to_srgb(clamp(lg, 0.0f, 1.0f));\n"
+"        b = pc_lin_to_srgb(clamp(lb, 0.0f, 1.0f));\n"
+"    }\n"
+"    float lv = pc_luma(r, g, b);\n"
+"    if (fabs(u.con) > 1e-4f) {\n"
+"        float cg = 1.0f + u.con * 0.55f;\n"
+"        r = clamp((r - 0.5f) * cg + 0.5f, 0.0f, 1.0f);\n"
+"        g = clamp((g - 0.5f) * cg + 0.5f, 0.0f, 1.0f);\n"
+"        b = clamp((b - 0.5f) * cg + 0.5f, 0.0f, 1.0f);\n"
+"    }\n"
+"    if (u.apply_linear_fallback != 0) {\n"
+"        if (fabs(u.hi) > 1e-4f) {\n"
+"            float d = u.hi * 0.28f * pc_smoothstep(0.45f, 1.0f, lv);\n"
+"            r = clamp(r + d, 0.0f, 1.0f); g = clamp(g + d, 0.0f, 1.0f); b = clamp(b + d, 0.0f, 1.0f);\n"
+"        }\n"
+"        if (fabs(u.sh) > 1e-4f) {\n"
+"            float d = u.sh * 0.30f * (1.0f - pc_smoothstep(0.0f, 0.55f, lv));\n"
+"            r = clamp(r + d, 0.0f, 1.0f); g = clamp(g + d, 0.0f, 1.0f); b = clamp(b + d, 0.0f, 1.0f);\n"
+"        }\n"
+"    }\n"
+"    if (fabs(u.bl) > 1e-4f || fabs(u.wh) > 1e-4f) {\n"
+"        r = pc_remap_bw(r, u.bl, u.wh);\n"
+"        g = pc_remap_bw(g, u.bl, u.wh);\n"
+"        b = pc_remap_bw(b, u.bl, u.wh);\n"
+"    }\n"
+"    if (u.dh > 1e-4f) {\n"
+"        float air = 0.90f;\n"
+"        float k = u.dh * 0.42f;\n"
+"        float minc = min(r, min(g, b));\n"
+"        float t = clamp(1.0f - k * (minc / air), 0.35f, 1.0f);\n"
+"        r = clamp((r - air) / t + air, 0.0f, 1.0f);\n"
+"        g = clamp((g - air) / t + air, 0.0f, 1.0f);\n"
+"        b = clamp((b - air) / t + air, 0.0f, 1.0f);\n"
+"        float yl = pc_luma(r, g, b);\n"
+"        if (u.has_blur_luma != 0) {\n"
+"            float ld = (yl - blur_luma[idx]) * u.dh * 0.45f;\n"
+"            r = clamp(r + ld, 0.0f, 1.0f); g = clamp(g + ld, 0.0f, 1.0f); b = clamp(b + ld, 0.0f, 1.0f);\n"
+"        }\n"
+"        float sm = 1.0f + u.dh * 0.25f;\n"
+"        r = clamp(yl + (r - yl) * sm, 0.0f, 1.0f);\n"
+"        g = clamp(yl + (g - yl) * sm, 0.0f, 1.0f);\n"
+"        b = clamp(yl + (b - yl) * sm, 0.0f, 1.0f);\n"
+"    }\n"
+"    if (u.has_blur_luma != 0 && (fabs(u.struc) > 1e-4f || u.den > 1e-4f)) {\n"
+"        float detail = lv - blur_luma[idx];\n"
+"        float delta = detail * (u.struc * 0.75f - u.den * 0.65f);\n"
+"        r = clamp(r + delta, 0.0f, 1.0f); g = clamp(g + delta, 0.0f, 1.0f); b = clamp(b + delta, 0.0f, 1.0f);\n"
+"    }\n"
+"    if (fabs(u.sat) > 1e-4f || fabs(u.vib) > 1e-4f) {\n"
+"        float lr = pc_srgb_to_lin(r), lg = pc_srgb_to_lin(g), lb = pc_srgb_to_lin(b);\n"
+"        float L, oa, ob; pc_lin_to_oklab(lr, lg, lb, L, oa, ob);\n"
+"        float C, hdeg; pc_oklab_to_lch(oa, ob, C, hdeg);\n"
+"        float cn = C;\n"
+"        if (fabs(u.vib) > 1e-4f) {\n"
+"            float skin_p = 1.0f - 0.50f * (1.0f - pc_smoothstep(14.0f, 34.0f, pc_hue_distance(hdeg, 54.0f)));\n"
+"            float low_c = 1.0f - clamp(C / 0.28f, 0.0f, 1.0f);\n"
+"            cn *= max(0.0f, 1.0f + u.vib * low_c * skin_p * 0.90f);\n"
+"        }\n"
+"        if (fabs(u.sat) > 1e-4f) cn *= max(0.0f, 1.0f + u.sat);\n"
+"        if (C > 1e-6f) { float s = cn / C; oa *= s; ob *= s; }\n"
+"        pc_oklab_gamut_clip(L, oa, ob, lr, lg, lb);\n"
+"        r = pc_lin_to_srgb(lr); g = pc_lin_to_srgb(lg); b = pc_lin_to_srgb(lb);\n"
+"    }\n"
+"    img[idx] = float4(pc_lerpf(r0, r, wt), pc_lerpf(g0, g, wt), pc_lerpf(b0, b, wt), px.w);\n"
 "}\n";
 
 /* ============================================================================
@@ -1518,6 +1642,7 @@ typedef struct {
     id<MTLComputePipelineState> p_blur_rgb_v;
     id<MTLComputePipelineState> p_rsfnet;
     id<MTLComputePipelineState> p_lut_retouch;
+    id<MTLComputePipelineState> p_mask_display;
 } PCMetalCtx;
 
 static PCMetalCtx g_metal;
@@ -1576,6 +1701,7 @@ static PCMetalCtx *pc_metal_ctx(void) {
             g_metal.p_blur_rgb_v = pc_make_pso(dev, lib, @"k_blur_rgb_v");
             g_metal.p_rsfnet = pc_make_pso(dev, lib, @"k_rsfnet_apply");
             g_metal.p_lut_retouch = pc_make_pso(dev, lib, @"k_lut_retouch_apply");
+            g_metal.p_mask_display = pc_make_pso(dev, lib, @"k_mask_display_apply");
 
             const char *name = [[dev name] UTF8String];
             pc_copy_str(g_metal.device_name, sizeof(g_metal.device_name), name ? name : "Metal GPU");
@@ -1585,7 +1711,7 @@ static PCMetalCtx *pc_metal_ctx(void) {
                              g_metal.p_blur_h_f1 && g_metal.p_blur_v_f1 &&
                              g_metal.p_mul_f1 && g_metal.p_guided_ab && g_metal.p_guided_apply &&
                              g_metal.p_blur_rgb_from_rgba_h && g_metal.p_blur_rgb_h && g_metal.p_blur_rgb_v &&
-                             g_metal.p_rsfnet && g_metal.p_lut_retouch) ? 1 : 0;
+                             g_metal.p_rsfnet && g_metal.p_lut_retouch && g_metal.p_mask_display) ? 1 : 0;
         }
     });
     return g_metal.ready ? &g_metal : NULL;
@@ -2271,6 +2397,66 @@ int pc_gpu_apply_lut_retouch(const pc_image_t *src, pc_image_t *dst,
             [cb waitUntilCompleted];
             if (cb.status == MTLCommandBufferStatusCompleted) {
                 memcpy(dst->pixels, b_dst.contents, rgba_bytes);
+                ok = 1;
+            }
+        }
+    }
+    return ok;
+}
+
+int pc_gpu_apply_mask_display(pc_image_t *img, const float *alpha,
+                              const float *blur_luma_opt,
+                              const pc_mask_layer_t *m,
+                              int apply_linear_fallback,
+                              const float wb_m[9], float exp_mult) {
+    PCMetalCtx *ctx = NULL;
+    if (!pc_gpu_active(&ctx) || !img || !img->pixels || !alpha || !m) return 0;
+
+    int w = img->width, h = img->height;
+    size_t n = (size_t)w * (size_t)h;
+    size_t rgba_bytes = n * 4 * sizeof(float);
+    size_t f1_bytes = n * sizeof(float);
+    if (rgba_bytes > ctx->device.maxBufferLength) return 0;
+
+    int ok = 0;
+    @autoreleasepool {
+        id<MTLBuffer> b_img = pc_buf_copy(ctx, img->pixels, rgba_bytes);
+        id<MTLBuffer> b_alpha = pc_buf_copy(ctx, alpha, f1_bytes);
+        id<MTLBuffer> b_blur = blur_luma_opt ? pc_buf_copy(ctx, blur_luma_opt, f1_bytes) : ctx->dummy;
+        if (b_img && b_alpha && b_blur) {
+            PCMaskDisplayUniforms u;
+            memset(&u, 0, sizeof(u));
+            u.width = w;
+            u.height = h;
+            u.has_blur_luma = blur_luma_opt ? 1 : 0;
+            u.apply_linear_fallback = apply_linear_fallback ? 1 : 0;
+            u.use_wb = (apply_linear_fallback && (fabsf(m->temperature) > 0.01f || fabsf(m->tint) > 0.01f)) ? 1 : 0;
+            u.opac = pc_clampf(m->opacity / 100.0f, 0.0f, 1.0f);
+            u.con = m->contrast / 100.0f;
+            u.wh = m->whites / 100.0f;
+            u.bl = m->blacks / 100.0f;
+            u.dh = m->dehaze / 100.0f;
+            u.sat = m->saturation / 100.0f;
+            u.vib = m->vibrance / 100.0f;
+            u.struc = (m->structure + m->sharpen * 0.6f) / 100.0f;
+            u.den = m->denoise / 100.0f;
+            u.hi = apply_linear_fallback ? (m->highlights / 100.0f) : 0.0f;
+            u.sh = apply_linear_fallback ? (m->shadows / 100.0f) : 0.0f;
+            u.exp_mult = apply_linear_fallback ? exp_mult : 1.0f;
+            if (wb_m) memcpy(u.wb_m, wb_m, sizeof(u.wb_m));
+
+            id<MTLCommandBuffer> cb = [ctx->queue commandBuffer];
+            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+            [enc setBuffer:b_img offset:0 atIndex:0];
+            [enc setBuffer:b_alpha offset:0 atIndex:1];
+            [enc setBuffer:b_blur offset:0 atIndex:2];
+            [enc setBytes:&u length:sizeof(u) atIndex:3];
+            pc_dispatch_2d(enc, ctx->p_mask_display, (NSUInteger)w, (NSUInteger)h);
+            [enc endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (cb.status == MTLCommandBufferStatusCompleted) {
+                memcpy(img->pixels, b_img.contents, rgba_bytes);
                 ok = 1;
             }
         }

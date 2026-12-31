@@ -9,6 +9,7 @@ struct VLMRetouchAdjustments: Codable, Equatable, Sendable {
     var shadows: Float = 0
     var whites: Float = 0
     var blacks: Float = 0
+    var hdr_fusion: Float = 0
     var temperature: Float = 0
     var tint: Float = 0
     var saturation: Float = 0
@@ -35,10 +36,12 @@ struct VLMRetouchAdjustments: Codable, Equatable, Sendable {
         dehaze: Float = 0, golden_hour: Float = 0, accent: Float = 0,
         relight_near: Float = 0, relight_far: Float = 0, vignette: Float = 0, sc_midtones: Float = 0,
         portrait_blemishes: Bool = false, portrait_skin_smooth: Float = 0,
-        portrait_eye_enhance: Float = 0, portrait_undereye: Float = 0, portrait_face_light: Float = 0
+        portrait_eye_enhance: Float = 0, portrait_undereye: Float = 0, portrait_face_light: Float = 0,
+        hdr_fusion: Float = 0
     ) {
         self.exposure = exposure; self.contrast = contrast; self.highlights = highlights
         self.shadows = shadows; self.whites = whites; self.blacks = blacks
+        self.hdr_fusion = hdr_fusion
         self.temperature = temperature; self.tint = tint; self.saturation = saturation
         self.vibrance = vibrance; self.structure = structure; self.sharpen = sharpen
         self.dehaze = dehaze; self.golden_hour = golden_hour; self.accent = accent
@@ -57,6 +60,7 @@ struct VLMRetouchAdjustments: Codable, Equatable, Sendable {
         shadows = (try? c.decodeIfPresent(Float.self, forKey: .shadows)) ?? 0
         whites = (try? c.decodeIfPresent(Float.self, forKey: .whites)) ?? 0
         blacks = (try? c.decodeIfPresent(Float.self, forKey: .blacks)) ?? 0
+        hdr_fusion = (try? c.decodeIfPresent(Float.self, forKey: .hdr_fusion)) ?? 0
         temperature = (try? c.decodeIfPresent(Float.self, forKey: .temperature)) ?? 0
         tint = (try? c.decodeIfPresent(Float.self, forKey: .tint)) ?? 0
         saturation = (try? c.decodeIfPresent(Float.self, forKey: .saturation)) ?? 0
@@ -78,6 +82,59 @@ struct VLMRetouchAdjustments: Codable, Equatable, Sendable {
     }
 }
 
+struct VLMRetouchLayer: Codable, Equatable, Sendable {
+    var target: String
+    var reason: String
+    var exposure: Float = 0
+    var highlights: Float = 0
+    var shadows: Float = 0
+    var whites: Float = 0
+    var blacks: Float = 0
+    var contrast: Float = 0
+    var temperature: Float = 0
+    var saturation: Float = 0
+    var vibrance: Float = 0
+    var structure: Float = 0
+    var dehaze: Float = 0
+    var opacity: Float = 100
+    var x: Float?
+    var y: Float?
+
+    init(
+        target: String, reason: String = "", exposure: Float = 0, highlights: Float = 0,
+        shadows: Float = 0, whites: Float = 0, blacks: Float = 0, contrast: Float = 0,
+        temperature: Float = 0, saturation: Float = 0, vibrance: Float = 0,
+        structure: Float = 0, dehaze: Float = 0, opacity: Float = 100,
+        x: Float? = nil, y: Float? = nil
+    ) {
+        self.target = target; self.reason = reason; self.exposure = exposure
+        self.highlights = highlights; self.shadows = shadows; self.whites = whites
+        self.blacks = blacks; self.contrast = contrast; self.temperature = temperature
+        self.saturation = saturation; self.vibrance = vibrance; self.structure = structure
+        self.dehaze = dehaze; self.opacity = opacity; self.x = x; self.y = y
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        target = (try? c.decodeIfPresent(String.self, forKey: .target)) ?? "highlights"
+        reason = (try? c.decodeIfPresent(String.self, forKey: .reason)) ?? ""
+        exposure = (try? c.decodeIfPresent(Float.self, forKey: .exposure)) ?? 0
+        highlights = (try? c.decodeIfPresent(Float.self, forKey: .highlights)) ?? 0
+        shadows = (try? c.decodeIfPresent(Float.self, forKey: .shadows)) ?? 0
+        whites = (try? c.decodeIfPresent(Float.self, forKey: .whites)) ?? 0
+        blacks = (try? c.decodeIfPresent(Float.self, forKey: .blacks)) ?? 0
+        contrast = (try? c.decodeIfPresent(Float.self, forKey: .contrast)) ?? 0
+        temperature = (try? c.decodeIfPresent(Float.self, forKey: .temperature)) ?? 0
+        saturation = (try? c.decodeIfPresent(Float.self, forKey: .saturation)) ?? 0
+        vibrance = (try? c.decodeIfPresent(Float.self, forKey: .vibrance)) ?? 0
+        structure = (try? c.decodeIfPresent(Float.self, forKey: .structure)) ?? 0
+        dehaze = (try? c.decodeIfPresent(Float.self, forKey: .dehaze)) ?? 0
+        opacity = (try? c.decodeIfPresent(Float.self, forKey: .opacity)) ?? 100
+        x = try? c.decodeIfPresent(Float.self, forKey: .x)
+        y = try? c.decodeIfPresent(Float.self, forKey: .y)
+    }
+}
+
 struct VLMRetouchPlan: Codable, Equatable, Sendable {
     var scene: String
     var diagnosis: String
@@ -85,6 +142,7 @@ struct VLMRetouchPlan: Codable, Equatable, Sendable {
     var base_model: String
     var base_amount: Float
     var adjustments: VLMRetouchAdjustments
+    var layers: [VLMRetouchLayer]?
     var inference_ms: Double?
     var critique_notes: [String]?
 
@@ -127,6 +185,7 @@ struct VLMRetouchPlan: Codable, Equatable, Sendable {
         decoded.adjustments.shadows = min(max(decoded.adjustments.shadows, -30), 70)
         decoded.adjustments.whites = min(max(decoded.adjustments.whites, -50), 40)
         decoded.adjustments.blacks = min(max(decoded.adjustments.blacks, -40), 40)
+        decoded.adjustments.hdr_fusion = min(max(decoded.adjustments.hdr_fusion, 0), 70)
         decoded.adjustments.temperature = min(max(decoded.adjustments.temperature, -50), 50)
         decoded.adjustments.tint = min(max(decoded.adjustments.tint, -30), 30)
         decoded.adjustments.saturation = min(max(decoded.adjustments.saturation, -40), 35)
@@ -144,7 +203,57 @@ struct VLMRetouchPlan: Codable, Equatable, Sendable {
         decoded.adjustments.portrait_eye_enhance = min(max(decoded.adjustments.portrait_eye_enhance, 0), 60)
         decoded.adjustments.portrait_undereye = min(max(decoded.adjustments.portrait_undereye, 0), 55)
         decoded.adjustments.portrait_face_light = min(max(decoded.adjustments.portrait_face_light, 0), 50)
+        if let rawLayers = decoded.layers {
+            decoded.layers = Array(rawLayers.prefix(4)).map { layer in
+                var l = layer
+                l.exposure = min(max(l.exposure, -1.8), 1.5)
+                l.highlights = min(max(l.highlights, -85), 40)
+                l.shadows = min(max(l.shadows, -30), 75)
+                l.whites = min(max(l.whites, -50), 35)
+                l.blacks = min(max(l.blacks, -40), 35)
+                l.contrast = min(max(l.contrast, -30), 45)
+                l.temperature = min(max(l.temperature, -40), 40)
+                l.saturation = min(max(l.saturation, -35), 30)
+                l.vibrance = min(max(l.vibrance, -20), 40)
+                l.structure = min(max(l.structure, -20), 35)
+                l.dehaze = min(max(l.dehaze, 0), 35)
+                l.opacity = min(max(l.opacity, 30), 100)
+                if let lx = l.x { l.x = min(max(lx, 0), 1) }
+                if let ly = l.y { l.y = min(max(ly, 0), 1) }
+                return l
+            }
+        }
         return decoded
+    }
+}
+
+struct VLMZoneSummary: Encodable, Sendable {
+    let area_pct: Float
+    let p50: Float
+    let p95: Float
+    let clip_pct: Float
+
+    init(_ s: pc_zone_stats_t) {
+        area_pct = (s.area_frac * 1000).rounded() / 10
+        p50 = (s.p50 * 100).rounded() / 100
+        p95 = (s.p95 * 100).rounded() / 100
+        clip_pct = (s.hi_clip_pct * 10).rounded() / 10
+    }
+}
+
+struct VLMZonesTelemetry: Encodable, Sendable {
+    let sky: VLMZoneSummary
+    let subject: VLMZoneSummary
+    let background: VLMZoneSummary
+    let highlights: VLMZoneSummary
+    let shadows: VLMZoneSummary
+
+    init(_ report: pc_auto_layers_report_t) {
+        sky = VLMZoneSummary(report.sky)
+        subject = VLMZoneSummary(report.subject)
+        background = VLMZoneSummary(report.background)
+        highlights = VLMZoneSummary(report.highlights)
+        shadows = VLMZoneSummary(report.shadows)
     }
 }
 
@@ -165,6 +274,7 @@ struct VLMPhotoTelemetry: Encodable, Sendable {
     let aperture: Double
     let focal_mm: Double
     let is_raw: Bool
+    var zones: VLMZonesTelemetry? = nil
 }
 
 enum VLMRetouchApplier {
@@ -229,7 +339,8 @@ enum VLMRetouchApplier {
 
         if abs(p.exposure) > 0.01 || abs(p.contrast) > 0.01 || abs(p.highlights) > 0.01 ||
             abs(p.shadows) > 0.01 || abs(p.whites) > 0.01 || abs(p.blacks) > 0.01 ||
-            abs(p.temperature) > 0.01 || abs(p.tint) > 0.01 {
+            abs(p.temperature) > 0.01 || abs(p.tint) > 0.01 || adj.hdr_fusion > 0.5 {
+            p.hdr_fusion = adj.hdr_fusion
             p.enabled_tools |= UInt32(PC_TOOL_DEVELOP)
         }
         if abs(p.saturation) > 0.01 || abs(p.vibrance) > 0.01 {
@@ -295,6 +406,103 @@ enum VLMRetouchApplier {
             }
         }
 
+        // Compile VLM-requested local layers into editable pc_mask_layer_t slots
+        if let vlmLayers = plan.layers, !vlmLayers.isEmpty {
+            let needsSubject = vlmLayers.contains {
+                let t = $0.target.lowercased()
+                return t == "subject" || t == "background"
+            }
+            var subjectID: UInt32 = 0
+            if needsSubject {
+                subjectID = UInt32.random(in: 1...UInt32.max)
+                if let src = workingImage {
+                    let alpha = SubjectMask.detect(in: src)
+                    SubjectMask.store(alpha, for: subjectID)
+                } else {
+                    SubjectMask.store(nil, for: subjectID)
+                }
+            }
+
+            for layer in vlmLayers.prefix(4) {
+                guard Int(p.mask_count) < Int(PC_MAX_MASKS) else { break }
+                var m = pc_mask_layer_t()
+                m.id = UInt32.random(in: 1...UInt32.max)
+                m.enabled = 1
+                m.combine_op = Int32(PC_MASK_OP_ADD)
+                m.opacity = layer.opacity
+                m.feather = 45
+                m.range_min = 0
+                m.range_max = 1
+                m.range_hue = 210
+                m.range_hue_width = 35
+                m.is_auto = 1
+                m.luma_use_base = 1
+
+                let target = layer.target.lowercased()
+                let defaultLabel: String
+                switch target {
+                case "sky":
+                    m.type = Int32(PC_MASK_AI_SKY)
+                    defaultLabel = "VLM: Sky"
+                case "subject":
+                    m.type = Int32(PC_MASK_AI_SUBJECT)
+                    m.id = subjectID != 0 ? subjectID : m.id
+                    m.feather = 35
+                    defaultLabel = "VLM: Subject"
+                case "background":
+                    m.type = Int32(PC_MASK_AI_SUBJECT)
+                    m.id = subjectID != 0 ? subjectID : m.id
+                    m.inverted = 1
+                    m.feather = 45
+                    defaultLabel = "VLM: Background"
+                case "foreground":
+                    m.type = Int32(PC_MASK_AI_DEPTH)
+                    m.range_min = 0.52
+                    m.range_max = 1.0
+                    defaultLabel = "VLM: Foreground"
+                case "highlights":
+                    m.type = Int32(PC_MASK_LUMA_RANGE)
+                    m.range_min = 0.74
+                    m.range_max = 1.0
+                    m.feather = 55
+                    defaultLabel = "VLM: Highlights"
+                case "shadows":
+                    m.type = Int32(PC_MASK_LUMA_RANGE)
+                    m.range_min = 0.0
+                    m.range_max = 0.36
+                    m.feather = 60
+                    defaultLabel = "VLM: Shadows"
+                case "radial_light":
+                    m.type = Int32(PC_MASK_RADIAL)
+                    m.x0 = layer.x ?? 0.5
+                    m.y0 = layer.y ?? 0.4
+                    m.rx = 0.42
+                    m.ry = 0.42
+                    m.feather = 80
+                    defaultLabel = "VLM: Light"
+                default:
+                    continue
+                }
+                let label = layer.reason.isEmpty ? defaultLabel : "VLM: \(layer.reason)"
+                writeCString(String(label.prefix(31)), to: &m.name)
+                m.exposure = layer.exposure
+                m.highlights = layer.highlights
+                m.shadows = layer.shadows
+                m.whites = layer.whites
+                m.blacks = layer.blacks
+                m.contrast = layer.contrast
+                m.temperature = layer.temperature
+                m.saturation = layer.saturation
+                m.vibrance = layer.vibrance
+                m.structure = layer.structure
+                m.dehaze = layer.dehaze
+                _ = p.addMaskLayer(m)
+            }
+        }
+
+        // Faces and light spots were found on the whole photo
+        if let src = workingImage { p.followGeometry(from: nil, photoSize: src.size) }
+
         // C11 Self-Critique Pass: guard against highlight blowout & crushed shadows
         var notes: [String] = []
         if let src = workingImage {
@@ -305,6 +513,33 @@ enum VLMRetouchApplier {
                     p.highlights = max(-100, p.highlights - 18)
                     p.exposure = max(-2.0, p.exposure - 0.12)
                     p.enabled_tools |= UInt32(PC_TOOL_DEVELOP)
+                    var tightenedLayer = false
+                    for i in 0..<Int(p.mask_count) {
+                        var m = p.maskLayer(at: i)
+                        if m.type == Int32(PC_MASK_AI_SKY) || (m.type == Int32(PC_MASK_LUMA_RANGE) && m.range_min > 0.6) {
+                            m.highlights = max(-100, m.highlights - 20)
+                            m.exposure = max(-3, m.exposure - 0.25)
+                            p.setMaskLayer(m, at: i)
+                            tightenedLayer = true
+                        }
+                    }
+                    if !tightenedLayer && Int(p.mask_count) < Int(PC_MAX_MASKS) {
+                        var guardMask = pc_mask_layer_t()
+                        guardMask.id = UInt32.random(in: 1...UInt32.max)
+                        guardMask.enabled = 1
+                        guardMask.type = Int32(PC_MASK_LUMA_RANGE)
+                        guardMask.combine_op = Int32(PC_MASK_OP_ADD)
+                        guardMask.opacity = 100
+                        guardMask.feather = 55
+                        guardMask.range_min = 0.78
+                        guardMask.range_max = 1.0
+                        guardMask.is_auto = 1
+                        guardMask.luma_use_base = 1
+                        guardMask.highlights = -45
+                        guardMask.exposure = -0.35
+                        writeCString("Auto: HiGuard", to: &guardMask.name)
+                        _ = p.addMaskLayer(guardMask)
+                    }
                     notes.append("Protected highlights")
                 }
                 if testHist.shadowClipPct > 6.5 && origHist.shadowClipPct < 4.5 {

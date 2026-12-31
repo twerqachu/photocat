@@ -1,3 +1,4 @@
+import AppKit
 import CPhotoCatCore
 import SwiftUI
 
@@ -78,7 +79,7 @@ struct HistogramView: View {
                         Spacer()
                         Text("WHT")
                     }
-                    .font(.system(size: 7.5, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 10, weight: .semibold).monospacedDigit())
                     .foregroundColor(.white.opacity(0.42))
                     .padding(.horizontal, 6)
                     .padding(.bottom, 3)
@@ -147,9 +148,12 @@ struct VectorscopeView: View {
         Canvas { ctx, size in
             let w = size.width
             let h = size.height
-            let rad = min(w, h) * 0.44
+            let topInset: CGFloat = 24
+            let bottomInset: CGFloat = 8
+            let availH = max(40, h - topInset - bottomInset)
+            let rad = min(w - 16, availH) * 0.46
             let cx = w * 0.5
-            let cy = h * 0.5
+            let cy = topInset + availH * 0.5
 
             // Concentric graticule rings
             for frac in [0.33, 0.66, 1.0] {
@@ -175,6 +179,8 @@ struct VectorscopeView: View {
             // Vectorscope density plot
             if data.grid.count == 64 * 64 {
                 let invMax = 1.0 / Double(max(1, data.maxCount))
+                let dotR = max(1.1, min(2.4, rad / 54.0))
+                let dotD = dotR * 2.0
                 for gy in 0..<64 {
                     for gx in 0..<64 {
                         let v = data.grid[gy * 64 + gx]
@@ -187,18 +193,31 @@ struct VectorscopeView: View {
                         let r = max(0.0, min(1.0, 0.5 + cr * 0.9))
                         let b = max(0.0, min(1.0, 0.5 + cb * 0.9))
                         let g = max(0.0, min(1.0, 0.5 - cr * 0.35 - cb * 0.2))
-                        let rect = CGRect(x: px - 1.1, y: py - 1.1, width: 2.2, height: 2.2)
+                        let rect = CGRect(x: px - dotR, y: py - dotR, width: dotD, height: dotD)
                         ctx.fill(Path(ellipseIn: rect), with: .color(Color(red: r, green: g, blue: b).opacity(0.28 + norm * 0.72)))
                     }
                 }
             }
 
-            // Target dots
-            for (_, cb, cr, col) in targets {
+            // Target boxes and optional labels
+            let boxHalf = max(2.5, min(4.0, rad / 28.0))
+            let boxSize = boxHalf * 2.0
+            for (name, cb, cr, col) in targets {
                 let tx = cx + cb * 1.55 * rad
                 let ty = cy - cr * 1.55 * rad
-                let tr = CGRect(x: tx - 2.5, y: ty - 2.5, width: 5, height: 5)
+                let tr = CGRect(x: tx - boxHalf, y: ty - boxHalf, width: boxSize, height: boxSize)
                 ctx.stroke(Path(tr), with: .color(col.opacity(0.65)), lineWidth: 0.9)
+                if rad >= 52 {
+                    let dx = tx - cx
+                    let dy = ty - cy
+                    let len = max(1.0, hypot(dx, dy))
+                    let lx = tx + (dx / len) * (boxHalf + 7.0)
+                    let ly = ty + (dy / len) * (boxHalf + 7.0)
+                    let label = Text(name)
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
+                        .foregroundColor(col.opacity(0.85))
+                    ctx.draw(label, at: CGPoint(x: lx, y: ly), anchor: .center)
+                }
             }
         }
         .background(PCTheme.canvasBg)
@@ -211,49 +230,184 @@ struct LiveHistogramView: View {
     @ObservedObject var displayStore: RenderDisplayStore
     var showClipping: Bool = false
     var onToggleClipping: (() -> Void)? = nil
+
+    private static let histogramHeightKey = "photocat.histogramHeight"
+    private static let vectorscopeHeightKey = "photocat.vectorscopeHeight"
+    private static let defaultHistogramHeight: Double = 84
+    private static let defaultVectorscopeHeight: Double = 220
+    private static let histogramRange: ClosedRange<Double> = 64...220
+    private static let vectorscopeRange: ClosedRange<Double> = 140...360
+
     @State private var showVectorscope = false
+    @State private var histogramHeight: Double = {
+        let v = UserDefaults.standard.double(forKey: "photocat.histogramHeight")
+        return v > 0 ? min(max(v, 64), 220) : 84
+    }()
+    @State private var vectorscopeHeight: Double = {
+        let v = UserDefaults.standard.double(forKey: "photocat.vectorscopeHeight")
+        return v > 0 ? min(max(v, 140), 360) : 220
+    }()
+
+    private var activeHeightBinding: Binding<Double> {
+        showVectorscope ? $vectorscopeHeight : $histogramHeight
+    }
+
+    private var activeRange: ClosedRange<Double> {
+        showVectorscope ? Self.vectorscopeRange : Self.histogramRange
+    }
+
+    private var activeDefaultHeight: Double {
+        showVectorscope ? Self.defaultVectorscopeHeight : Self.defaultHistogramHeight
+    }
+
+    private var currentHeight: CGFloat {
+        CGFloat(showVectorscope ? vectorscopeHeight : histogramHeight)
+    }
 
     var body: some View {
-        ZStack(alignment: .top) {
-            if showVectorscope {
-                VectorscopeView(data: displayStore.vectorscope)
-            } else {
-                HistogramView(
-                    histogram: displayStore.histogram,
-                    showClipping: showClipping,
-                    onToggleClipping: onToggleClipping
-                )
-            }
-            HStack(spacing: 2) {
-                Button {
-                    showVectorscope = false
-                } label: {
-                    Text("Hist")
-                        .font(.system(size: 7.5, weight: .semibold))
-                        .foregroundColor(!showVectorscope ? PCTheme.accentForeground : PCTheme.textMuted)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(!showVectorscope ? PCTheme.accentWarm.opacity(0.9) : Color.black.opacity(0.45))
-                        .clipShape(Capsule())
+        VStack(spacing: 0) {
+            ZStack(alignment: .top) {
+                if showVectorscope {
+                    VectorscopeView(data: displayStore.vectorscope)
+                } else {
+                    HistogramView(
+                        histogram: displayStore.histogram,
+                        showClipping: showClipping,
+                        onToggleClipping: onToggleClipping
+                    )
                 }
-                .buttonStyle(.plain)
-                .pointingHand()
-                Button {
-                    showVectorscope = true
-                } label: {
-                    Text("Scope")
-                        .font(.system(size: 7.5, weight: .semibold))
-                        .foregroundColor(showVectorscope ? PCTheme.accentForeground : PCTheme.textMuted)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1.5)
-                        .background(showVectorscope ? PCTheme.accentWarm.opacity(0.9) : Color.black.opacity(0.45))
-                        .clipShape(Capsule())
+                HStack(spacing: 2) {
+                    Button {
+                        PCHaptics.tap()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showVectorscope = false
+                        }
+                    } label: {
+                        Text("Hist")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(!showVectorscope ? PCTheme.accentForeground : PCTheme.textMuted)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(!showVectorscope ? PCTheme.accentWarm.opacity(0.9) : Color.black.opacity(0.45))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .pointingHand()
+                    Button {
+                        PCHaptics.tap()
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            showVectorscope = true
+                        }
+                    } label: {
+                        Text("Scope")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundColor(showVectorscope ? PCTheme.accentForeground : PCTheme.textMuted)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(showVectorscope ? PCTheme.accentWarm.opacity(0.9) : Color.black.opacity(0.45))
+                            .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .pointingHand()
                 }
-                .buttonStyle(.plain)
-                .pointingHand()
+                .padding(.top, 4)
             }
-            .padding(.top, 3)
+            .frame(maxWidth: .infinity)
+            .frame(height: currentHeight)
+
+            ScopeResizeHandle(
+                value: activeHeightBinding,
+                range: activeRange,
+                defaultValue: activeDefaultHeight,
+                onCommit: {
+                    let key = showVectorscope ? Self.vectorscopeHeightKey : Self.histogramHeightKey
+                    let val = showVectorscope ? vectorscopeHeight : histogramHeight
+                    UserDefaults.standard.set(val, forKey: key)
+                }
+            )
         }
+    }
+}
+
+private struct ScopeResizeHandle: View {
+    @Binding var value: Double
+    let range: ClosedRange<Double>
+    let defaultValue: Double
+    var onCommit: (() -> Void)? = nil
+
+    @State private var isHovering = false
+    @State private var isDragging = false
+    @State private var isCursorPushed = false
+    @State private var dragStartValue: Double?
+    @State private var hitLimit = false
+
+    private var isActive: Bool { isHovering || isDragging }
+
+    private func syncCursor(forceOff: Bool = false) {
+        let shouldPush = !forceOff && isActive
+        if shouldPush && !isCursorPushed {
+            NSCursor.resizeUpDown.push()
+            isCursorPushed = true
+        } else if !shouldPush && isCursorPushed {
+            NSCursor.pop()
+            isCursorPushed = false
+        }
+    }
+
+    var body: some View {
+        ZStack {
+            Color.clear
+            Capsule()
+                .fill(isActive ? PCTheme.accentWarm : Color.white.opacity(0.16))
+                .frame(
+                    width: isDragging ? 42 : (isHovering ? 36 : 28),
+                    height: isDragging ? 3.5 : 2.5
+                )
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 10)
+        .contentShape(Rectangle())
+        .onHover { hovering in
+            isHovering = hovering
+            syncCursor()
+        }
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .onChanged { g in
+                    let base = dragStartValue ?? value
+                    dragStartValue = base
+                    isDragging = true
+                    let raw = base + Double(g.translation.height)
+                    let clamped = min(max(raw, range.lowerBound), range.upperBound)
+                    value = clamped
+                    let atBound = (raw <= range.lowerBound || raw >= range.upperBound)
+                    if atBound && !hitLimit {
+                        PCHaptics.alignment()
+                        hitLimit = true
+                    } else if !atBound {
+                        hitLimit = false
+                    }
+                    syncCursor()
+                }
+                .onEnded { _ in
+                    dragStartValue = nil
+                    isDragging = false
+                    hitLimit = false
+                    syncCursor()
+                    onCommit?()
+                }
+        )
+        .onTapGesture(count: 2) {
+            PCHaptics.alignment()
+            withAnimation(.easeOut(duration: 0.16)) {
+                value = min(max(defaultValue, range.lowerBound), range.upperBound)
+            }
+            onCommit?()
+        }
+        .onDisappear {
+            syncCursor(forceOff: true)
+        }
+        .help("Drag to resize · Double-click to reset")
     }
 }
 
@@ -362,7 +516,7 @@ struct ToneCurveView: View {
                     let inV = Int((Double(idx) * 255.0 / 4.0).rounded())
                     let outV = Int((Double(getPoint(idx)) * 255.0).rounded())
                     Text("\(inV) → \(outV)")
-                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10, weight: .semibold).monospacedDigit())
                         .foregroundColor(PCTheme.accentWarm)
                         .padding(.horizontal, 5)
                 }

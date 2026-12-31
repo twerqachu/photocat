@@ -502,6 +502,8 @@ struct CatalogSidebarView: View {
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundColor(PCTheme.textMuted)
                         }
+                        .accessibilityLabel("Import folder")
+                        .help("Import folder")
                         .buttonStyle(.plain)
                         .pointingHand()
                         .padding(.trailing, 8)
@@ -706,6 +708,8 @@ struct CatalogSidebarView: View {
                                 .font(.system(size: 10.5, weight: .semibold))
                                 .foregroundColor(PCTheme.textMuted)
                         }
+                        .accessibilityLabel("New album")
+                        .help("New album")
                         .buttonStyle(.plain)
                         .pointingHand()
                         .padding(.trailing, 8)
@@ -918,6 +922,7 @@ private struct CatalogPhotoGridView: View {
                 .padding(16)
                 .padding(.bottom, state.selectedPhotoIDs.count > 1 ? 56 : 0)
             }
+            .pcScrollHaptics(axis: .vertical, step: 110)
             .onAppear {
                 if let id = state.activePhotoID {
                     proxy.scrollTo(id, anchor: .center)
@@ -980,7 +985,7 @@ private struct CatalogFilterBar: View {
                         .font(.system(size: 11, weight: .medium))
                     if activeFilterCount > 0 {
                         Text("\(activeFilterCount)")
-                            .font(.system(size: 9.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                             .monospacedDigit()
                             .foregroundColor(PCTheme.accentForeground)
                             .padding(.horizontal, 5)
@@ -1053,7 +1058,7 @@ private struct CatalogFilterBar: View {
                     Text(state.sortField.title)
                         .font(.system(size: 11, weight: .medium))
                     Image(systemName: state.sortDesc ? "arrow.down" : "arrow.up")
-                        .font(.system(size: 8.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                 }
                 .foregroundColor(isDefaultSort ? PCTheme.textSecondary : PCTheme.accentWarm)
                 .padding(.horizontal, 8)
@@ -1129,6 +1134,8 @@ private struct CatalogFilterBar: View {
                             .font(.system(size: 10.5))
                             .foregroundColor(PCTheme.textMuted)
                     }
+                    .accessibilityLabel("Clear search")
+                    .help("Clear search")
                     .buttonStyle(.plain)
                     .pointingHand()
                 }
@@ -1175,7 +1182,7 @@ private struct CatalogFilterBar: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Text("MIN RATING")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .tracking(0.7)
                     .foregroundColor(PCTheme.textMuted)
                 HStack(spacing: 4) {
@@ -1201,7 +1208,7 @@ private struct CatalogFilterBar: View {
 
             VStack(alignment: .leading, spacing: 5) {
                 Text("FLAG")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .tracking(0.7)
                     .foregroundColor(PCTheme.textMuted)
                 HStack(spacing: 4) {
@@ -1356,7 +1363,7 @@ struct CatalogPhotoCard: View, Equatable {
                             }
                         } else if photo.flag == 1 {
                             Image(systemName: "flag.fill")
-                                .font(.system(size: 9.5))
+                                .font(.system(size: 10))
                                 .foregroundColor(PCTheme.pickGreen.opacity(0.9))
                                 .shadow(color: .black.opacity(0.6), radius: 2)
                         } else if photo.flag == -1 {
@@ -1370,7 +1377,7 @@ struct CatalogPhotoCard: View, Equatable {
                     HStack(spacing: 4) {
                         if !photo.copyName.isEmpty {
                             Text(photo.copyName)
-                                .font(.system(size: 8, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundColor(PCTheme.accentForeground)
                                 .padding(.horizontal, 4)
                                 .padding(.vertical, 1)
@@ -1379,7 +1386,7 @@ struct CatalogPhotoCard: View, Equatable {
                         }
                         if showBurstBadge && photo.aiIsBurstBest {
                             Text("BEST")
-                                .font(.system(size: 8.5, weight: .bold))
+                                .font(.system(size: 10, weight: .bold))
                                 .foregroundColor(.black)
                                 .padding(.horizontal, 4.5)
                                 .padding(.vertical, 2)
@@ -1393,7 +1400,7 @@ struct CatalogPhotoCard: View, Equatable {
                                 if let onTogglePick {
                                     Button(action: onTogglePick) {
                                         Image(systemName: "flag.fill")
-                                            .font(.system(size: 9))
+                                            .font(.system(size: 10))
                                             .foregroundColor(photo.flag == 1 ? PCTheme.pickGreen : .white.opacity(0.88))
                                             .frame(width: 20, height: 20)
                                             .background(Color.black.opacity(0.65))
@@ -1406,7 +1413,7 @@ struct CatalogPhotoCard: View, Equatable {
                                 if let onToggleReject {
                                     Button(action: onToggleReject) {
                                         Image(systemName: "xmark")
-                                            .font(.system(size: 8.5, weight: .bold))
+                                            .font(.system(size: 10, weight: .bold))
                                             .foregroundColor(photo.flag == -1 ? PCTheme.rejectRed : .white.opacity(0.88))
                                             .frame(width: 20, height: 20)
                                             .background(Color.black.opacity(0.65))
@@ -1419,7 +1426,7 @@ struct CatalogPhotoCard: View, Equatable {
                                 if let onToggleFav {
                                     Button(action: onToggleFav) {
                                         Image(systemName: photo.isFavorite ? "heart.fill" : "heart")
-                                            .font(.system(size: 9))
+                                            .font(.system(size: 10))
                                             .foregroundColor(photo.isFavorite ? .pink : .white.opacity(0.88))
                                             .frame(width: 20, height: 20)
                                             .background(Color.black.opacity(0.65))
@@ -1433,7 +1440,7 @@ struct CatalogPhotoCard: View, Equatable {
                             .transition(.opacity)
                         } else if photo.isFavorite {
                             Image(systemName: "heart.fill")
-                                .font(.system(size: 9.5))
+                                .font(.system(size: 10))
                                 .foregroundColor(.pink.opacity(0.9))
                                 .shadow(color: .black.opacity(0.7), radius: 2)
                         }
@@ -1470,7 +1477,7 @@ struct CatalogPhotoCard: View, Equatable {
                     HStack(spacing: 1) {
                         ForEach(1...photo.rating, id: \.self) { _ in
                             Image(systemName: "star.fill")
-                                .font(.system(size: 7))
+                                .font(.system(size: 10))
                                 .foregroundColor(PCTheme.accentWarm)
                         }
                     }
@@ -1479,11 +1486,9 @@ struct CatalogPhotoCard: View, Equatable {
             .frame(width: cardSize)
         }
         .task(id: "\(photo.thumbPath)#\(thumbRevision)#\(photo.isEdited)") {
-            if let hit = ThumbnailCache.shared.cached(for: photo) {
-                if thumb !== hit { thumb = hit }
-                return
+            if let ns = await ThumbnailCache.shared.load(for: photo), thumb !== ns {
+                thumb = ns
             }
-            if let ns = await ThumbnailCache.shared.load(for: photo) { thumb = ns }
         }
     }
 }
@@ -1532,17 +1537,15 @@ private struct InspectorPreviewCard: View {
                         .truncationMode(.middle)
                     Spacer()
                     Text("\(photo.width) × \(photo.height)")
-                        .font(.system(size: 9.5).monospacedDigit())
+                        .font(.system(size: 10).monospacedDigit())
                         .foregroundColor(PCTheme.textMuted)
                 }
             }
         }
         .task(id: "\(photo.thumbPath)#\(thumbRevision)#\(photo.isEdited)") {
-            if let hit = ThumbnailCache.shared.cached(for: photo) {
-                if thumb !== hit { thumb = hit }
-                return
+            if let ns = await ThumbnailCache.shared.load(for: photo), thumb !== ns {
+                thumb = ns
             }
-            if let ns = await ThumbnailCache.shared.load(for: photo) { thumb = ns }
         }
     }
 }
@@ -1590,6 +1593,7 @@ struct CatalogInspectorView: View {
                                         .font(.system(size: 12))
                                         .foregroundColor(star <= photo.rating ? PCTheme.accentWarm : PCTheme.textMuted)
                                 }
+                                .accessibilityLabel("\(star) star\(star == 1 ? "" : "s")")
                                 .buttonStyle(.plain)
                                 .pointingHand()
                             }
@@ -1599,12 +1603,16 @@ struct CatalogInspectorView: View {
                             Image(systemName: photo.isFavorite ? "heart.fill" : "heart")
                                 .foregroundColor(photo.isFavorite ? .pink : PCTheme.textMuted)
                         }
+                        .accessibilityLabel(photo.isFavorite ? "Remove from favorites" : "Add to favorites")
+                        .help(photo.isFavorite ? "Remove from favorites" : "Add to favorites")
                         .buttonStyle(.plain)
                         .pointingHand()
                         Button { state.setFlag(photo.flag == 1 ? 0 : 1, for: [photo.id]) } label: {
                             Image(systemName: "flag.fill")
                                 .foregroundColor(photo.flag == 1 ? PCTheme.pickGreen : PCTheme.textMuted)
                         }
+                        .accessibilityLabel(photo.flag == 1 ? "Remove pick flag" : "Pick")
+                        .help(photo.flag == 1 ? "Remove pick flag" : "Pick")
                         .buttonStyle(.plain)
                         .pointingHand()
                     }
@@ -1680,7 +1688,7 @@ struct CatalogInspectorView: View {
                                                     Task { await state.refreshCatalog() }
                                                 } label: {
                                                     Text(tag)
-                                                        .font(.system(size: 9.5, weight: .medium))
+                                                        .font(.system(size: 10, weight: .medium))
                                                         .foregroundColor(PCTheme.accentWarm)
                                                         .lineLimit(1)
                                                         .padding(.horizontal, 6)
@@ -1756,7 +1764,7 @@ private struct InspectorDisclosureSection<Content: View>: View {
             } label: {
                 HStack(spacing: 6) {
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(isHovering ? PCTheme.textSecondary : PCTheme.textMuted)
                         .frame(width: 10)
                         .rotationEffect(.degrees(isExpanded ? 90 : 0))

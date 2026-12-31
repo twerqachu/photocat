@@ -158,6 +158,7 @@ int pc_edit_params_is_identity(const pc_edit_params_t *p) {
     if (p->erase_stroke_count > 0) return 0;
     if (p->ai_denoise_amount > 1e-4f) return 0;
     if (p->optics_auto_profile != 0) return 0;
+    if (p->hdr_fusion > 1e-4f) return 0;
 
     return 1;
 }
@@ -400,6 +401,7 @@ void pc_edit_params_blend(const pc_edit_params_t *base,
     r.optics_profile_vr = base->optics_profile_vr;
     r.optics_profile_vb = base->optics_profile_vb;
     pc_copy_str(r.optics_profile_name, sizeof(r.optics_profile_name), base->optics_profile_name);
+    BLEND(hdr_fusion);
     #undef BLEND
 
     r.preset_amount = t;
@@ -412,6 +414,10 @@ void pc_edit_params_blend(const pc_edit_params_t *base,
  * Geometry + Optics + Transform Stage
  * ============================================================================ */
 
+static int pc_lens_profile_on(const pc_edit_params_t *p) {
+    return p->optics_auto_profile && (p->enabled_tools & PC_TOOL_DEVELOP);
+}
+
 static int pc_has_geometry(const pc_edit_params_t *p, int apply_crop) {
     int crop_on = apply_crop && (p->enabled_tools & PC_TOOL_CROP) &&
         (!pc_feq(p->crop_x, 0) || !pc_feq(p->crop_y, 0) ||
@@ -422,7 +428,11 @@ static int pc_has_geometry(const pc_edit_params_t *p, int apply_crop) {
         (!pc_feq(p->optics_distortion, 0) || !pc_feq(p->optics_ca, 0) ||
          !pc_feq(p->transform_vertical, 0) || !pc_feq(p->transform_horizontal, 0) ||
          !pc_feq(p->transform_aspect, 0));
-    return crop_on || optics_on;
+    return crop_on || optics_on || pc_lens_profile_on(p);
+}
+
+int pc_params_have_geometry(const pc_edit_params_t *p) {
+    return pc_has_geometry(p, 1);
 }
 
 static void pc_sample_bilinear(const pc_image_t *src, float fx, float fy, float out[4]) {
@@ -449,6 +459,12 @@ static pc_status_t pc_apply_geometry_and_optics(const pc_image_t *src,
     pc_image_t *work = NULL;
     pc_status_t st = pc_image_clone(src, &work);
     if (st != PC_OK) return st;
+
+    /* The lens profile is centred on the optical axis, so it goes before any rotation or crop */
+    if (pc_lens_profile_on(p)) {
+        st = pc_lens_apply_in_place(work, p);
+        if (st != PC_OK) { pc_image_free(work); return st; }
+    }
 
     int do_crop = apply_crop && (p->enabled_tools & PC_TOOL_CROP);
 
@@ -2163,7 +2179,7 @@ static void pc_stage2_rows(int y0, int y1, void *arg) {
                     const pc_db_stroke_t *s = &p->dodge_burn_strokes[i];
                     float dx = (nx - s->x) * aspect;
                     float dy = (ny - s->y);
-                    float rad = fmaxf(0.015f, s->radius);
+                    float rad = fmaxf(0.002f, s->radius);
                     float d2 = (dx * dx + dy * dy) / (rad * rad);
                     if (d2 < 3.5f) {
                         ev += s->strength * expf(-d2 * 1.6f);
@@ -2431,7 +2447,8 @@ static void pc_apply_point_color_in_place(pc_image_t *img, const pc_edit_params_
     pc_parallel_rows(img->height, pc_point_color_rows, &ctx);
 }
 
-static void pc_apply_post_feature_passes(pc_image_t **dev_io, const pc_edit_params_t *p) {
+static void pc_apply_post_feature_passes(pc_image_t **dev_io, const pc_edit_params_t *p,
+                                         const pc_mask_cache_t *mask_cache_opt) {
     pc_image_t *dev = *dev_io;
     if (!dev) return;
     dev->is_linear = 0;
@@ -2451,7 +2468,11 @@ static void pc_apply_post_feature_passes(pc_image_t **dev_io, const pc_edit_para
     pc_apply_calibration_in_place(dev, p);
     pc_apply_point_color_in_place(dev, p);
     if ((p->enabled_tools & PC_TOOL_MASKS) && p->mask_count > 0) {
-        pc_apply_masks_in_place(dev, p);
+        if (mask_cache_opt && mask_cache_opt->count > 0) {
+            pc_apply_masks_display_in_place(dev, p, mask_cache_opt);
+        } else {
+            pc_apply_masks_in_place(dev, p);
+        }
     }
     if ((p->enabled_tools & PC_TOOL_LENS_BLUR) && p->lens_blur_amount > 0.01f) {
         pc_apply_lens_blur_in_place(dev, p);
@@ -2471,6 +2492,9 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
         pc_strip_ai_base_sliders(&p);
     }
 
+    /* Shown without its crop, the photo still wants every local edit where it belongs */
+    if (!apply_crop) pc_edit_params_uncrop(&p, src->width, src->height);
+
     int has_geom = pc_has_geometry(&p, apply_crop);
     if (!has_geom && !src->is_linear && pc_edit_params_is_identity(&p)) {
         return pc_image_clone(src, out_dst);
@@ -2484,14 +2508,6 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
         st = pc_apply_geometry_and_optics(src, &p, apply_crop, &geom);
         if (st != PC_OK) return st;
         base = geom;
-    }
-    if (p.optics_auto_profile && (p.enabled_tools & PC_TOOL_DEVELOP)) {
-        if (!geom) {
-            st = pc_image_clone(base, &geom);
-            if (st != PC_OK) return st;
-            base = geom;
-        }
-        (void)pc_lens_apply_in_place(geom, &p);
     }
 
     int w = base->width, h = base->height;
@@ -2560,13 +2576,17 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
     /* Bradford WB Matrix */
     pc_bradford_wb_matrix(p.temperature / 100.0f, p.tint / 100.0f, ctx.wb_m);
 
-    /* Fast fused Metal GPU Stage 1 path (zero CPU lin_buf allocation when Denoise & Hi/Sh inactive) */
+    /* Fast fused Metal GPU Stage 1 path (zero CPU lin_buf allocation when Denoise, Hi/Sh, HDR Fusion & Linear Masks inactive) */
     int need_tone_map = ctx.use_develop && (fabsf(p.highlights) > 0.01f || fabsf(p.shadows) > 0.01f);
     int dev_optics_devig = ctx.use_develop && (fabsf(p.optics_devignette) > 0.01f);
+    int has_linear_masks = pc_masks_have_linear_ops(&p);
+    int has_hdr_fusion = ctx.use_develop && (p.hdr_fusion > 0.01f);
+    pc_mask_cache_t mask_cache;
+    memset(&mask_cache, 0, sizeof(mask_cache));
     pc_image_t *dev = NULL;
     int stage1_gpu_done = 0;
 
-    if (n >= 48000 && !ctx.use_denoise && !need_tone_map && !dev_optics_devig) {
+    if (n >= 48000 && !ctx.use_denoise && !need_tone_map && !dev_optics_devig && !has_linear_masks && !has_hdr_fusion) {
         ctx.pivot_lin = 0.18f;
         if (ctx.use_develop && fabsf(p.contrast) > 0.01f) {
             size_t step = n > 20000 ? n / 10000 : 1, cnt = 0;
@@ -2651,12 +2671,29 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
         free(dn_l_sm); free(dn_cr); free(dn_cg); free(dn_cb);
         ctx.dn_luma_sm = ctx.dn_cr = ctx.dn_cg = ctx.dn_cb = NULL;
 
+        /* Smart HDR Fusion (Mertens Laplacian Pyramid Exposure Fusion in linear RGB) */
+        if (has_hdr_fusion) {
+            pc_apply_hdr_fusion_linear_in_place(lin, w, h, pc_clampf(p.hdr_fusion / 100.0f, 0.0f, 1.0f));
+        }
+
         /* Guided Highlights/Shadows log2(Y) decomposition */
         float *tone_logY = NULL, *tone_base = NULL;
-        if (need_tone_map) {
+        if (need_tone_map || has_linear_masks) {
             tone_logY = (float *)malloc(n * sizeof(float));
             tone_base = (float *)malloc(n * sizeof(float));
             if (tone_logY && tone_base) {
+                pc_lin_scalar_ctx_t tctx = { lin, tone_logY, w };
+                pc_parallel_rows(h, pc_tone_logy_rows, &tctx);
+                int rt = pc_scaled_radius(0.035f, 8, 48, max_dim, w, h);
+                pc_guided_filter_scalar(tone_logY, tone_logY, tone_base, w, h, rt, 0.14f);
+            }
+        }
+
+        /* Stage 1.5: Linear local masks BEFORE filmic shoulder so RAW highlights recover cleanly */
+        if (has_linear_masks) {
+            pc_masks_prepare_from_linear(lin, w, h, base->is_linear, &p, &mask_cache);
+            pc_apply_masks_linear_in_place(lin, w, h, base->is_linear, tone_logY, tone_base, &p, &mask_cache);
+            if (need_tone_map && tone_logY && tone_base) {
                 pc_lin_scalar_ctx_t tctx = { lin, tone_logY, w };
                 pc_parallel_rows(h, pc_tone_logy_rows, &tctx);
                 int rt = pc_scaled_radius(0.035f, 8, 48, max_dim, w, h);
@@ -2806,7 +2843,8 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
                      ctx.use_mood || ctx.use_toning || ctx.use_dodge_burn || ctx.use_grain || ctx.use_vignette;
     if (!any_stage2) {
         pc_image_free(geom);
-        pc_apply_post_feature_passes(&dev, &p);
+        pc_apply_post_feature_passes(&dev, &p, &mask_cache);
+        pc_mask_cache_free(&mask_cache);
         dev->is_linear = 0;
         *out_dst = dev;
         return PC_OK;
@@ -3052,7 +3090,8 @@ static pc_status_t pc_process_core_impl(const pc_image_t *src,
     free(sun_buf);
     pc_lut_free(loaded_lut);
 
-    pc_apply_post_feature_passes(&dev, &p);
+    pc_apply_post_feature_passes(&dev, &p, &mask_cache);
+    pc_mask_cache_free(&mask_cache);
     dev->is_linear = 0;
     *out_dst = dev;
     return PC_OK;
@@ -3304,6 +3343,7 @@ pc_status_t pc_process_tile(const pc_image_t *full_aligned_src,
     tp.optics_distortion = 0.0f;
     tp.optics_devignette = 0.0f;
     tp.optics_ca = 0.0f;
+    tp.optics_auto_profile = 0;
     tp.transform_vertical = 0.0f;
     tp.transform_horizontal = 0.0f;
     tp.transform_aspect = 0.0f;
@@ -3346,6 +3386,8 @@ pc_status_t pc_process_tile(const pc_image_t *full_aligned_src,
         (((tp.enabled_tools & PC_TOOL_DODGE_BURN) != 0) && tp.dodge_burn_count > 0 && tp.dodge_burn_amount > 0.01f) ||
         (((tp.enabled_tools & PC_TOOL_ENHANCE) != 0) && (tp.accent > 0.01f || tp.sky_enhancer > 0.01f)) ||
         (((tp.enabled_tools & PC_TOOL_COLOR) != 0) && tp.remove_color_cast > 0.01f) ||
+        (((tp.enabled_tools & PC_TOOL_MASKS) != 0) && tp.mask_count > 0) ||
+        (((tp.enabled_tools & PC_TOOL_DEVELOP) != 0) && tp.hdr_fusion > 0.01f) ||
         has_portrait_face_tools;
 
     if (has_global_or_spatial && proxy_rendered != NULL) {
@@ -3358,7 +3400,9 @@ pc_status_t pc_process_tile(const pc_image_t *full_aligned_src,
                               (uint32_t)PC_TOOL_RELIGHT |
                               (uint32_t)PC_TOOL_ATMOSPHERE |
                               (uint32_t)PC_TOOL_DODGE_BURN |
-                              (uint32_t)PC_TOOL_ENHANCE);
+                              (uint32_t)PC_TOOL_ENHANCE |
+                              (uint32_t)PC_TOOL_MASKS);
+        tp.hdr_fusion = 0.0f;
         tp.remove_color_cast = 0.0f;
         /* Keep remapped heal_spots active at full sensor res, lock face-wide portrait tools to proxy */
         tp.portrait_face.valid = 0;
@@ -3539,6 +3583,7 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
     tp.optics_distortion = 0.0f;
     tp.optics_devignette = 0.0f;
     tp.optics_ca = 0.0f;
+    tp.optics_auto_profile = 0;
     tp.transform_vertical = 0.0f;
     tp.transform_horizontal = 0.0f;
     tp.transform_aspect = 0.0f;
@@ -3588,6 +3633,8 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
         (((tp.enabled_tools & PC_TOOL_DODGE_BURN) != 0) && tp.dodge_burn_count > 0 && tp.dodge_burn_amount > 0.01f) ||
         (((tp.enabled_tools & PC_TOOL_ENHANCE) != 0) && (tp.accent > 0.01f || tp.sky_enhancer > 0.01f)) ||
         (((tp.enabled_tools & PC_TOOL_COLOR) != 0) && tp.remove_color_cast > 0.01f) ||
+        (((tp.enabled_tools & PC_TOOL_MASKS) != 0) && tp.mask_count > 0) ||
+        (((tp.enabled_tools & PC_TOOL_DEVELOP) != 0) && tp.hdr_fusion > 0.01f) ||
         has_portrait_face_tools;
 
     if (has_global_or_spatial && proxy_rendered != NULL) {
@@ -3600,7 +3647,9 @@ pc_status_t pc_process_zoom_roi(const pc_image_t *roi_src,
                               (uint32_t)PC_TOOL_RELIGHT |
                               (uint32_t)PC_TOOL_ATMOSPHERE |
                               (uint32_t)PC_TOOL_DODGE_BURN |
-                              (uint32_t)PC_TOOL_ENHANCE);
+                              (uint32_t)PC_TOOL_ENHANCE |
+                              (uint32_t)PC_TOOL_MASKS);
+        tp.hdr_fusion = 0.0f;
         tp.remove_color_cast = 0.0f;
         tp.portrait_face.valid = 0;
         tp.portrait_skin_smooth = 0.0f;

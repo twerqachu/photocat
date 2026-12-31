@@ -29,9 +29,9 @@
   - Убрать принудительный `half_size = 1` в `pc_io_raw.c` для `workingProxy` (использовать AHD/PPG-дебайер).
   - Поднять `interactiveProxy` и hover-превью с `860px` до `1400px`, переключить `minificationFilter` в `CALayerImageView` с `.trilinear` на `.linear`.
   - Добавить лёгкий опциональный базовый RAW capture-sharpen (только для `is_linear == 1`, не меняя ползунок `Sharpness`).
-- [ ] **Иконка приложения и экран «О программе»**
-  - Собрать `AppIcon.icns` из выбранного варианта кота с камерой (из `logo_concepts.md`) и встроить в `scripts/build_app.sh`.
-  - Добавить компактное окно About с версиями ядра, GPU и установленных моделей (`MODELS.md`).
+- [x] **Иконка приложения и логотип**
+  - `AppIcon.icns` собирается из актуального `docs/images/logo.png` в `scripts/build_app.sh`.
+  - _Позже:_ компактное окно About с версиями ядра, GPU и установленных моделей (`MODELS.md`).
 - [x] **Открытая модель инпейнтинга LaMa ONNX (Apache-2.0)**
   - Подключена [LaMa](https://huggingface.co/Carve/LaMa-ONNX) (`lama.onnx` в `pc_ai.c` / `pc_masks.c`) для GenErase с fallback на MI-GAN.
 - [x] **HDR / EDR отображение и экспорт**
@@ -40,10 +40,10 @@
 
 ### P1 — Главные фичи редактирования (паритет с Lightroom / Luminar / Capture One)
 
-- [x] **Движок локального маскирования (Masking Engine)**
-  - Стек масок на фото: Кисть, Линейный градиент, Радиальный градиент, Диапазон яркости (Luminance), Диапазон цвета (Color).
-  - Комбинация масок: Add / Subtract / Intersect / Invert, слайдер Feather и красный оверлей маски.
-  - Локальный набор параметров для каждой маски: Exposure, Contrast, Highlights, Shadows, Temp/Tint, Saturation, Clarity/Structure, Sharpness, Denoise.
+- [x] **Движок локального маскирования (Masking Engine) + Auto Multi-Layer + Smart HDR**
+  - Стек до `10` масок на фото: Кисть, Линейный градиент, Радиальный градиент, Диапазон яркости (с `Edge-Aware Base`), Диапазон цвета.
+  - Двухфазное применение: **Linear Stage 1.5** (`Exposure`, `Highlights`, `Shadows`, `Temp`/`Tint` до filmic rolloff) + **Display Stage 2** на Metal (`Contrast`, `Whites`, `Blacks`, `Dehaze`, `Structure`, `Sharpness`, `Denoise`, `Saturation`, `Vibrance`), guided-края.
+  - **Auto Multi-Layer** (зональный решатель `Sky` / `Subject` / `Background` / `Shadows` / `Highlights` / `Light Sculpt`), **Smart HDR Fusion** (Mertens Laplacian Pyramid из 1 RAW) и **VLM Multi-Layer Director** (`Qwen3.5-4B` генерирует `layers[]` по `zones`-телеметрии).
 - [x] **Локальные AI-маски (Apple Vision + CoreML)**
   - `Select Subject` через `VNGenerateForegroundInstanceMaskRequest`.
   - `Select Sky` и **AI Depth Mask** на базе `Depth Anything V2 Small` ONNX (выделение переднего, среднего и заднего плана).

@@ -25,7 +25,10 @@ pkg_check_modules(ZLIB REQUIRED IMPORTED_TARGET zlib)
 pkg_check_modules(LIBHEIF QUIET IMPORTED_TARGET libheif)
 
 set(PHOTOCAT_CORE_SOURCES
+    Sources/CPhotoCatCore/pc_auto_layers.c
     Sources/CPhotoCatCore/pc_catalog.c
+    Sources/CPhotoCatCore/pc_demosaic.c
+    Sources/CPhotoCatCore/pc_placement.c
     Sources/CPhotoCatCore/pc_image.c
     Sources/CPhotoCatCore/pc_io_formats.c
     Sources/CPhotoCatCore/pc_io_raw.c

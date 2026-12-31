@@ -26,7 +26,7 @@ struct AICatalogSheetView: View {
                 Spacer()
                 if state.aiSummary.analyzed > 0 {
                     Text("\(state.aiSummary.analyzed) tagged")
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                         .foregroundColor(PCTheme.accentWarm)
                         .padding(.horizontal, 8)
                         .padding(.vertical, 3)
@@ -212,7 +212,7 @@ struct AICatalogSheetView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(PCTheme.textPrimary)
                     Text(subtitle)
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundColor(PCTheme.textMuted)
                 }
             }

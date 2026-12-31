@@ -61,11 +61,13 @@ struct ProToolCard<Content: View>: View {
                         .font(.system(size: 10))
                         .foregroundColor(isEnabled ? PCTheme.textSecondary : PCTheme.textMuted)
                 }
+                .accessibilityLabel(isEnabled ? "Turn off \(title)" : "Turn on \(title)")
+                .help(isEnabled ? "Turn off \(title)" : "Turn on \(title)")
                 .buttonStyle(.plain)
                 .pointingHand()
 
                 Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                    .font(.system(size: 9, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .foregroundColor(PCTheme.textMuted)
                     .onTapGesture {
                         withAnimation(.easeInOut(duration: 0.14)) {
@@ -227,7 +229,7 @@ struct PointColorSectionView: View {
                             p.setPointColor(empty, at: slot)
                         }, commit: true)
                     }
-                    .font(.system(size: 9.5, weight: .medium))
+                    .font(.system(size: 10, weight: .medium))
                     .foregroundColor(PCTheme.textMuted)
                     .buttonStyle(.plain)
                     .pointingHand()
@@ -302,6 +304,22 @@ struct MasksToolCard: View {
                 .pointingHand()
 
                 Button {
+                    state.applyAutoLayers()
+                } label: {
+                    Label("Auto", systemImage: "wand.and.stars")
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundColor(PCTheme.textPrimary)
+                        .padding(.horizontal, 8)
+                        .frame(height: 24)
+                        .background(PCTheme.cardBg)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(PCTheme.borderSubtle, lineWidth: 1))
+                }
+                .buttonStyle(.plain)
+                .pointingHand()
+                .help("Automatically create Sky / Subject / Background / Shadows / Highlights layers")
+
+                Button {
                     state.showMaskOverlay.toggle()
                 } label: {
                     Image(systemName: state.showMaskOverlay ? "eye.fill" : "eye.slash")
@@ -333,6 +351,8 @@ struct MasksToolCard: View {
                                     .font(.system(size: 10))
                                     .foregroundColor(m.enabled != 0 ? PCTheme.accentWarm : PCTheme.textMuted)
                             }
+                            .accessibilityLabel(m.enabled != 0 ? "Hide mask" : "Show mask")
+                            .help(m.enabled != 0 ? "Hide mask" : "Show mask")
                             .buttonStyle(.plain)
                             .pointingHand()
 
@@ -340,6 +360,14 @@ struct MasksToolCard: View {
                                 .font(.system(size: 10.5, weight: selected ? .semibold : .regular))
                                 .foregroundColor(selected ? PCTheme.textPrimary : PCTheme.textSecondary)
                                 .lineLimit(1)
+                            if m.is_auto != 0 {
+                                Text("AUTO")
+                                    .font(.system(size: 8, weight: .bold))
+                                    .foregroundColor(PCTheme.accentWarm)
+                                    .padding(.horizontal, 4)
+                                    .padding(.vertical, 1)
+                                    .background(Capsule().fill(PCTheme.accentWarmSoft))
+                            }
                             Spacer()
 
                             Button {
@@ -370,6 +398,8 @@ struct MasksToolCard: View {
                                     .font(.system(size: 10))
                                     .foregroundColor(PCTheme.textMuted)
                             }
+                            .accessibilityLabel("Delete mask")
+                            .help("Delete mask")
                             .buttonStyle(.plain)
                             .pointingHand()
                         }
@@ -453,6 +483,22 @@ struct MasksToolCard: View {
                     if m.type == Int32(PC_MASK_LUMA_RANGE) || m.type == Int32(PC_MASK_AI_DEPTH) {
                         StudioSlider(label: "Min", value: maskBinding(selIdx, \.range_min), range: 0...1, defaultValue: 0, precision: 2, onCommit: { state.commitUndoSnapshot() })
                         StudioSlider(label: "Max", value: maskBinding(selIdx, \.range_max), range: 0...1, defaultValue: 1, precision: 2, onCommit: { state.commitUndoSnapshot() })
+                        if m.type == Int32(PC_MASK_LUMA_RANGE) {
+                            Toggle("Edge-Aware Base", isOn: Binding(
+                                get: { m.luma_use_base != 0 },
+                                set: { on in
+                                    state.updateParams({ p in
+                                        var copy = p.maskLayer(at: selIdx)
+                                        copy.luma_use_base = on ? 1 : 0
+                                        p.setMaskLayer(copy, at: selIdx)
+                                    }, commit: true)
+                                    if state.showMaskOverlay { state.refreshMaskOverlay() }
+                                }
+                            ))
+                            .font(.system(size: 10.5))
+                            .toggleStyle(.switch)
+                            .controlSize(.mini)
+                        }
                     } else if m.type == Int32(PC_MASK_COLOR_RANGE) {
                         StudioSlider(label: "Hue", value: maskBinding(selIdx, \.range_hue), range: 0...360, defaultValue: 210, suffix: "°", onCommit: { state.commitUndoSnapshot() })
                         StudioSlider(label: "Width", value: maskBinding(selIdx, \.range_hue_width), range: 5...180, defaultValue: 35, suffix: "°", onCommit: { state.commitUndoSnapshot() })
@@ -463,8 +509,12 @@ struct MasksToolCard: View {
                     StudioSlider(label: "Contrast", value: maskBinding(selIdx, \.contrast), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
                     StudioSlider(label: "Highlights", value: maskBinding(selIdx, \.highlights), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
                     StudioSlider(label: "Shadows", value: maskBinding(selIdx, \.shadows), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
+                    StudioSlider(label: "Whites", value: maskBinding(selIdx, \.whites), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
+                    StudioSlider(label: "Blacks", value: maskBinding(selIdx, \.blacks), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
                     StudioSlider(label: "Temp", value: maskBinding(selIdx, \.temperature), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
                     StudioSlider(label: "Tint", value: maskBinding(selIdx, \.tint), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
+                    StudioSlider(label: "Dehaze", value: maskBinding(selIdx, \.dehaze), range: 0...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
+                    StudioSlider(label: "Vibrance", value: maskBinding(selIdx, \.vibrance), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
                     StudioSlider(label: "Saturation", value: maskBinding(selIdx, \.saturation), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
                     StudioSlider(label: "Structure", value: maskBinding(selIdx, \.structure), range: -100...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })
                     StudioSlider(label: "Sharpness", value: maskBinding(selIdx, \.sharpen), range: 0...100, defaultValue: 0, onCommit: { state.commitUndoSnapshot() })

@@ -39,6 +39,7 @@ static const char *const kVlmSystemPrompt =
     "  - \"shadows\" (-20 to 65; positive to open dark areas)\n"
     "  - \"whites\" (-45 to 35)\n"
     "  - \"blacks\" (-35 to 35)\n"
+    "  - \"hdr_fusion\" (0 to 70; only for extreme high-DR backlit/sunset/window scenes)\n"
     "  - \"temperature\" (-40 to 40; +warmer, -cooler)\n"
     "  - \"tint\" (-20 to 20; +magenta, -green)\n"
     "  - \"saturation\" (-35 to 30; <=10 for portraits)\n"
@@ -56,7 +57,12 @@ static const char *const kVlmSystemPrompt =
     "  - \"portrait_skin_smooth\" (0 to 45 if portrait, else 0)\n"
     "  - \"portrait_eye_enhance\" (0 to 50 if portrait, else 0)\n"
     "  - \"portrait_undereye\" (0 to 45 if portrait, else 0)\n"
-    "  - \"portrait_face_light\" (0 to 45 if portrait, else 0)\n\n"
+    "  - \"portrait_face_light\" (0 to 45 if portrait, else 0)\n"
+    "- \"layers\": optional array (0 to 4 items) of local adjustment layers driven by the image and `zones` telemetry (area_pct, p50, p95, clip_pct):\n"
+    "  Each item is an object with:\n"
+    "  - \"target\": one of [\"sky\",\"subject\",\"background\",\"foreground\",\"highlights\",\"shadows\",\"radial_light\"]\n"
+    "  - \"reason\": short 2-4 word label\n"
+    "  - optional numeric keys: \"exposure\" (-1.8..1.5), \"highlights\" (-85..40), \"shadows\" (-30..75), \"whites\" (-50..35), \"blacks\" (-40..35), \"contrast\" (-30..45), \"temperature\" (-40..40), \"saturation\" (-35..30), \"vibrance\" (-20..40), \"structure\" (-20..35), \"dehaze\" (0..35), \"opacity\" (30..100), and for \"radial_light\" optional \"x\"/\"y\" (0..1)\n\n"
     "Include ONLY JSON, no markdown fences, no commentary. Tailor every number to this exact photo.";
 
 static pthread_mutex_t g_vlm_mutex = PTHREAD_MUTEX_INITIALIZER;
@@ -426,7 +432,7 @@ pc_status_t pc_vlm_analyze(const pc_image_t *img,
     }
 
     const struct llama_vocab *vocab = llama_model_get_vocab(g_vlm_model);
-    const int max_tokens = 420;
+    const int max_tokens = 720;
     bool json_started = false;
     bool in_string = false;
     bool escape = false;

@@ -849,6 +849,7 @@ static int pc_heal_spots_generative(pc_image_t *img,
         float cx = spots[i].x * (float)W;
         float cy = spots[i].y * (float)H;
         float R = pc_clampf(spots[i].radius * (float)min_dim, 3.0f, 80.0f);
+        if (cx + R < 0.0f || cy + R < 0.0f || cx - R > (float)W || cy - R > (float)H) continue; /* cropped away */
         if (R > max_R) max_R = R;
         if (cx - R < bx0) bx0 = cx - R;
         if (cy - R < by0) by0 = cy - R;

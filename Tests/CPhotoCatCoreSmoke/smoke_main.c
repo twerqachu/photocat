@@ -20,6 +20,39 @@
     } \
 } while (0)
 
+/* Internal (pc_internal.h) */
+pc_status_t pc_demosaic_ahd(uint16_t (*image)[4], int w, int h, uint32_t filters, const float rgb_cam[3][4]);
+
+/* An RGGB mosaic of a smooth picture must come back within a small error, across tile borders too */
+static int smoke_demosaic(void) {
+    const int w = 1100, h = 700;
+    const uint32_t rggb = 0x94949494u;
+    static const float cam[3][4] = {{1, 0, 0, 0}, {0, 1, 0, 0}, {0, 0, 1, 0}};
+    uint16_t (*im)[4] = calloc((size_t)w * (size_t)h, sizeof(*im));
+    if (!im) return -1;
+    for (int pass = 0; pass < 2; pass++) {
+        int worst = 0;
+        for (int y = 0; y < h; y++) {
+            for (int x = 0; x < w; x++) {
+                int want[3] = { 8000 + x * 20, 12000 + y * 25, 30000 - x * 10 };
+                uint16_t *px = im[(size_t)y * (size_t)w + (size_t)x];
+                if (pass == 0) {
+                    int c = (int)(rggb >> (((y << 1 & 14) | (x & 1)) << 1) & 3);
+                    px[c] = (uint16_t)want[c];
+                } else {
+                    for (int c = 0; c < 3; c++) {
+                        int e = abs((int)px[c] - want[c]);
+                        if (e > worst) worst = e;
+                    }
+                }
+            }
+        }
+        if (pass == 0 && pc_demosaic_ahd(im, w, h, rggb, cam) != PC_OK) { free(im); return -1; }
+        if (pass == 1) { free(im); return worst; }
+    }
+    return -1;
+}
+
 static const char *smoke_platform(void) {
 #if defined(__APPLE__)
     return "macOS";
@@ -180,6 +213,11 @@ int main(void) {
     CHECK(pc_catalog_create_virtual_copy(cat, id1, "B&W Copy", &id_copy) == PC_OK && id_copy > 0 && id_copy != id1,
           "pc_catalog_create_virtual_copy");
     pc_catalog_close(cat);
+
+    /* 10. Demosaic */
+    int worst = smoke_demosaic();
+    if (worst < 0 || worst > 60) fprintf(stderr, "demosaic error: %d of 65535\n", worst);
+    CHECK(worst >= 0 && worst <= 60, "pc_demosaic_ahd");
 
     free(p);
     free(p2);

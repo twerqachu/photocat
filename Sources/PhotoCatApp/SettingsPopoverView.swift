@@ -15,7 +15,7 @@ struct SettingsPopoverView: View {
                     .foregroundColor(PCTheme.textPrimary)
                 Spacer()
                 Text(state.colorScheme.displayName)
-                    .font(.system(size: 9.5, weight: .semibold))
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundColor(PCTheme.accentWarm)
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2.5)
@@ -28,7 +28,7 @@ struct SettingsPopoverView: View {
             // Color Scheme picker
             VStack(alignment: .leading, spacing: 7) {
                 Text("COLOR SCHEME")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .tracking(0.8)
                     .foregroundColor(PCTheme.textMuted)
 
@@ -52,7 +52,7 @@ struct SettingsPopoverView: View {
             // Workspace quick toggles
             VStack(alignment: .leading, spacing: 8) {
                 Text("WORKSPACE")
-                    .font(.system(size: 9.5, weight: .bold))
+                    .font(.system(size: 10, weight: .bold))
                     .tracking(0.8)
                     .foregroundColor(PCTheme.textMuted)
 
@@ -70,6 +70,11 @@ struct SettingsPopoverView: View {
                     title: "Show Filmstrip",
                     subtitle: "Display thumbnail strip in Edit view",
                     isOn: $state.showFilmstrip
+                )
+                SettingsToggleRow(
+                    title: "Trackpad Haptics",
+                    subtitle: "Tactile feedback on scroll, sliders, and effects",
+                    isOn: $state.hapticsEnabled
                 )
             }
         }
@@ -202,7 +207,7 @@ private struct SettingsToggleRow: View {
                     .font(.system(size: 11.5, weight: .medium))
                     .foregroundColor(PCTheme.textPrimary)
                 Text(subtitle)
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 10))
                     .foregroundColor(PCTheme.textMuted)
                     .lineLimit(1)
             }

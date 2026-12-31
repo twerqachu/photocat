@@ -68,6 +68,7 @@ struct FilmstripView: View {
                         }
                     }
                 }
+                .pcScrollHaptics(axis: .horizontal, step: 64)
             }
 
             // Quick next button
@@ -195,11 +196,11 @@ private struct FilmstripThumb: View, Equatable {
                     Spacer()
                     if photo.flag == 1 {
                         Image(systemName: "flag.fill")
-                            .font(.system(size: 8))
+                            .font(.system(size: 10))
                             .foregroundColor(PCTheme.pickGreen)
                     } else if photo.flag == -1 {
                         Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 8.5))
+                            .font(.system(size: 10))
                             .foregroundColor(PCTheme.rejectRed)
                     }
                 }
@@ -214,7 +215,7 @@ private struct FilmstripThumb: View, Equatable {
                     }
                     if photo.isFavorite {
                         Image(systemName: "heart.fill")
-                            .font(.system(size: 8.5))
+                            .font(.system(size: 10))
                             .foregroundColor(.pink)
                             .shadow(color: .black.opacity(0.7), radius: 1.5)
                     }
@@ -233,11 +234,9 @@ private struct FilmstripThumb: View, Equatable {
         .opacity(photo.flag == -1 ? 0.42 : (isActive ? 1.0 : (isHovering ? 0.94 : 0.76)))
         .help(photo.filename)
         .task(id: "\(photo.thumbPath)#\(thumbRevision)#\(photo.isEdited)") {
-            if let hit = ThumbnailCache.shared.cached(for: photo) {
-                if thumb !== hit { thumb = hit }
-                return
+            if let ns = await ThumbnailCache.shared.load(for: photo), thumb !== ns {
+                thumb = ns
             }
-            if let ns = await ThumbnailCache.shared.load(for: photo) { thumb = ns }
         }
         .onHover { isHovering = $0 }
     }

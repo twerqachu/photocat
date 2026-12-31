@@ -96,6 +96,8 @@ struct AIMagicSheetView: View {
                     .frame(width: 24, height: 24)
                     .background(Circle().fill(PCTheme.elevatedBg))
             }
+            .accessibilityLabel("Close")
+            .help("Close")
             .buttonStyle(.plain)
             .pointingHand()
         }
@@ -173,6 +175,15 @@ struct AIMagicSheetView: View {
                         )
                         .disabled(!state.aiMagicOptions.enhancePhotos || !hasLAION)
                         .opacity((state.aiMagicOptions.enhancePhotos && hasLAION) ? 1 : 0.45)
+                        PCHairline().padding(.leading, 40)
+                        optionRow(
+                            icon: "square.stack.3d.up",
+                            title: "Auto Multi-Layer (Sky / Subject / Shadows)",
+                            subtitle: "Adds editable local layers to recover highlights and lift shadows",
+                            isOn: $state.aiMagicOptions.autoMultiLayer
+                        )
+                        .disabled(!state.aiMagicOptions.enhancePhotos)
+                        .opacity(state.aiMagicOptions.enhancePhotos ? 1 : 0.45)
                     }
                     .background(RoundedRectangle(cornerRadius: 10).fill(PCTheme.cardBg))
                     .overlay(RoundedRectangle(cornerRadius: 10).stroke(PCTheme.borderSubtle, lineWidth: 1))
@@ -341,7 +352,7 @@ struct AIMagicSheetView: View {
                          PCTheme.accentBlue)
                 Spacer()
                 Text(String(format: "%.1fs", report.durationSeconds))
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundColor(PCTheme.textMuted)
             }
             .padding(.horizontal, 18)
@@ -365,7 +376,7 @@ struct AIMagicSheetView: View {
                         HStack(spacing: 4) {
                             Text(f.rawValue)
                             Text("\(count)")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .font(.system(size: 10, weight: .semibold).monospacedDigit())
                                 .opacity(0.75)
                         }
                         .font(.system(size: 11.5, weight: reviewFilter == f ? .semibold : .medium))
@@ -506,7 +517,7 @@ struct AIMagicSheetView: View {
                 .font(.system(size: 10.5))
                 .foregroundColor(PCTheme.textSecondary)
             Text(value)
-                .font(.system(size: 11.5, weight: .bold, design: .monospaced))
+                .font(.system(size: 11.5, weight: .bold).monospacedDigit())
                 .foregroundColor(PCTheme.textPrimary)
         }
         .padding(.horizontal, 10)
@@ -554,14 +565,14 @@ private struct AIMagicResultCard: View {
 
                 HStack {
                     Text(String(format: "%.1f", result.laionScore))
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundColor(.white)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2.5)
                         .background(Capsule().fill(Color.black.opacity(0.72)))
                     Spacer()
                     Text(result.verdict.rawValue.uppercased())
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 10, weight: .bold))
                         .tracking(0.5)
                         .foregroundColor(.black)
                         .padding(.horizontal, 6)
@@ -585,7 +596,7 @@ private struct AIMagicResultCard: View {
                     .foregroundColor(PCTheme.accentWarm)
                     .lineLimit(1)
                 Text(result.verdictReason)
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 10))
                     .foregroundColor(PCTheme.textSecondary)
                     .lineLimit(1)
             }
@@ -595,8 +606,8 @@ private struct AIMagicResultCard: View {
                     onSetVerdict(.keep)
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "flag.fill").font(.system(size: 8.5))
-                        Text("Keep").font(.system(size: 9.5, weight: .semibold))
+                        Image(systemName: "flag.fill").font(.system(size: 10))
+                        Text("Keep").font(.system(size: 10, weight: .semibold))
                     }
                     .foregroundColor(result.verdict == .keep ? .black : PCTheme.pickGreen)
                     .frame(maxWidth: .infinity)
@@ -610,8 +621,8 @@ private struct AIMagicResultCard: View {
                     onSetVerdict(.remove)
                 } label: {
                     HStack(spacing: 3) {
-                        Image(systemName: "xmark.circle.fill").font(.system(size: 8.5))
-                        Text("Remove").font(.system(size: 9.5, weight: .semibold))
+                        Image(systemName: "xmark.circle.fill").font(.system(size: 10))
+                        Text("Remove").font(.system(size: 10, weight: .semibold))
                     }
                     .foregroundColor(result.verdict == .remove ? .black : PCTheme.rejectRed)
                     .frame(maxWidth: .infinity)

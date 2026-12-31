@@ -1,6 +1,7 @@
 import CPhotoCatCore
 import Foundation
 import ImageIO
+import SQLite3
 import XCTest
 
 final class PhotoCatCoreTests: XCTestCase {
@@ -1435,6 +1436,326 @@ final class PhotoCatCoreTests: XCTestCase {
         }
     }
 
+    /// Catalogs from before virtual copies have `path` UNIQUE and get their photos table rebuilt
+    private func makeOldCatalog(_ name: String, extraSQL: String = "") throws -> String {
+        let dir = tempDir.appendingPathComponent(name, isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let dbPath = dir.appendingPathComponent("catalog.sqlite3").path
+        var cat: OpaquePointer?
+        XCTAssertEqual(pc_catalog_open(dbPath, dir.path, &cat), PC_OK)
+        pc_catalog_close(cat)
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbPath, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let ddl = try XCTUnwrap(scalar(db, "SELECT sql FROM sqlite_master WHERE name='photos'"))
+        let start = try XCTUnwrap(ddl.firstIndex(of: "("))
+        let old = "CREATE TABLE old_photos " + ddl[start...].replacingOccurrences(of: "path TEXT NOT NULL,  folder_path", with: "path TEXT UNIQUE NOT NULL,  folder_path")
+        XCTAssertTrue(old.contains("path TEXT UNIQUE"), ddl)
+        let sql = old + "; DROP TABLE photos; ALTER TABLE old_photos RENAME TO photos;"
+            + "INSERT INTO photos (path, folder_path, filename, rating, flag, edits_json, format_name) VALUES "
+            + "('/p/a.jpg','/p','a.jpg',5,1,'{\"x\":1}','JPEG'),('/p/b.jpg','/p','b.jpg',3,-1,'','JPEG');" + extraSQL
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK, String(cString: sqlite3_errmsg(db)))
+        return dbPath
+    }
+
+    private func scalar(_ db: OpaquePointer?, _ sql: String) -> String? {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, sqlite3_step(stmt) == SQLITE_ROW,
+              let t = sqlite3_column_text(stmt, 0) else { return nil }
+        return String(cString: t)
+    }
+
+    func testCatalogUpgradeKeepsPhotosAndLeavesACopy() throws {
+        let content = "SELECT group_concat(path || rating || flag || edits_json) FROM photos"
+        let expected = "/p/a.jpg51{\"x\":1},/p/b.jpg3-1"
+        func check(_ path: String, _ sql: String) -> String? {
+            var db: OpaquePointer?
+            sqlite3_open(path, &db)
+            defer { sqlite3_close(db) }
+            return scalar(db, sql)
+        }
+        let ddl = "SELECT sql FROM sqlite_master WHERE name='photos'"
+
+        let good = try makeOldCatalog("good")
+        var cat: OpaquePointer?
+        XCTAssertEqual(pc_catalog_open(good, tempDir.path, &cat), PC_OK)
+        pc_catalog_close(cat)
+        XCTAssertEqual(check(good, content), expected)
+        XCTAssertEqual(check(good, ddl)?.contains("path TEXT UNIQUE"), false)
+        XCTAssertEqual(check(good + ".before-upgrade", content), expected)
+
+        // A step that fails (the new table's name is taken) must leave the photos alone
+        let stuck = try makeOldCatalog("stuck", extraSQL: "CREATE TABLE photos_v2 (x);")
+        cat = nil
+        _ = pc_catalog_open(stuck, tempDir.path, &cat)
+        pc_catalog_close(cat)
+        XCTAssertEqual(check(stuck, content), expected)
+        XCTAssertEqual(check(stuck, ddl)?.contains("path TEXT UNIQUE"), true)
+    }
+
+    func testXMPSaveKeepsWhatOtherProgramsWrote() throws {
+        let photo = tempDir.appendingPathComponent("shot.arw").path
+        let xmp = tempDir.appendingPathComponent("shot.xmp")
+        try """
+        <?xpacket begin="" id="W5M0MpCehiHzreSzNTczkc9d"?>
+        <x:xmpmeta xmlns:x="adobe:ns:meta/"><rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#">
+        <rdf:Description rdf:about="" xmlns:xmp="http://ns.adobe.com/xap/1.0/" xmlns:crs="http://ns.adobe.com/camera-raw-settings/1.0/" xmlns:dc="http://purl.org/dc/elements/1.1/" xmp:Rating="2" crs:Sharpness="40" crs:Temperature="5200">
+        <dc:subject><rdf:Bag><rdf:li>snow</rdf:li></rdf:Bag></dc:subject>
+        </rdf:Description></rdf:RDF></x:xmpmeta>
+        <?xpacket end="w"?>
+        """.write(to: xmp, atomically: true, encoding: .utf8)
+        var p = pc_edit_params_t()
+        pc_edit_params_default(&p)
+        p.exposure = 0.7
+        XCTAssertEqual(pc_xmp_write_sidecar(photo, &p, 4, 0, 0, 0, 0, 0), PC_OK)
+        let text = try String(contentsOf: xmp, encoding: .utf8)
+        XCTAssertTrue(text.contains("<rdf:li>snow</rdf:li>"))
+        XCTAssertTrue(text.contains("crs:Sharpness=\"40\""))
+        XCTAssertTrue(XMLParser(data: Data(text.utf8)).parse())
+        var q = pc_edit_params_t()
+        pc_edit_params_default(&q)
+        var r: Int32 = 0, f: Int32 = 0, fav: Int32 = 0, gps: Int32 = 0, lat = 0.0, lon = 0.0
+        XCTAssertEqual(pc_xmp_read_sidecar(photo, &q, &r, &f, &fav, &gps, &lat, &lon), PC_OK)
+        XCTAssertEqual(r, 4)
+        XCTAssertEqual(q.exposure, 0.7, accuracy: 0.001)
+        XCTAssertEqual(q.temperature, 0, accuracy: 0.001, "kelvin is not a slider position")
+
+        try "not xmp at all".write(to: xmp, atomically: true, encoding: .utf8)
+        XCTAssertEqual(pc_xmp_write_sidecar(photo, &p, 4, 0, 0, 0, 0, 0), PC_ERR_UNSUPPORTED)
+        XCTAssertEqual(try String(contentsOf: xmp, encoding: .utf8), "not xmp at all")
+    }
+
+    private func geometryCases() -> [(String, pc_edit_params_t)] {
+        func make(_ change: (inout pc_edit_params_t) -> Void) -> pc_edit_params_t {
+            var p = pc_edit_params_t()
+            pc_edit_params_default(&p)
+            p.enabled_tools |= UInt32(PC_TOOL_CROP) | UInt32(PC_TOOL_DEVELOP)
+            change(&p)
+            return p
+        }
+        func crop(_ p: inout pc_edit_params_t) { p.crop_x = 0.2; p.crop_y = 0.15; p.crop_w = 0.6; p.crop_h = 0.7 }
+        return [
+            ("crop", make { crop(&$0) }),
+            ("quarter turn", make { $0.rotate_steps = 1 }),
+            ("half turn, flipped", make { $0.rotate_steps = 2; $0.flip_h = 1 }),
+            ("three turns, crop, flip", make { $0.rotate_steps = 3; $0.flip_v = 1; crop(&$0) }),
+            ("straighten and crop", make { $0.straighten = 12; crop(&$0) }),
+            ("perspective", make { $0.transform_vertical = 40; $0.transform_horizontal = -25; $0.transform_aspect = 30 }),
+            ("distortion", make { $0.optics_distortion = 35; $0.straighten = -7 }),
+            ("lens profile, turn, crop", make {
+                $0.optics_auto_profile = 1
+                $0.optics_profile_a = 0.01; $0.optics_profile_b = -0.06; $0.optics_profile_c = 0.02
+                $0.rotate_steps = 1; crop(&$0)
+            })
+        ]
+    }
+
+    /// The placement formulas have to agree with what the renderer does to pixels
+    func testPlacedPointsMatchTheRenderedGeometry() throws {
+        let w = 480, h = 320
+        for (name, geometry) in geometryCases() {
+            var p = geometry
+            for (px, py) in [(0.5, 0.5), (0.36, 0.42), (0.62, 0.66)] {
+                var ptr: UnsafeMutablePointer<pc_image_t>?
+                XCTAssertEqual(pc_image_create(Int32(w), Int32(h), &ptr), PC_OK)
+                let img = try XCTUnwrap(ptr)
+                defer { pc_image_free(img) }
+                img.pointee.is_linear = 1
+                for y in 0..<h { for x in 0..<w {
+                    let dx = Double(x) + 0.5 - px * Double(w), dy = Double(y) + 0.5 - py * Double(h)
+                    let v = Float(exp(-(dx * dx + dy * dy) / 50))
+                    for c in 0..<3 { img.pointee.pixels[(y * w + x) * 4 + c] = v }
+                } }
+                var out: UnsafeMutablePointer<pc_image_t>?
+                XCTAssertEqual(pc_image_apply_geometry_only(img, &p, 1, &out), PC_OK)
+                let moved = try XCTUnwrap(out)
+                defer { pc_image_free(moved) }
+                let mw = Int(moved.pointee.width), mh = Int(moved.pointee.height)
+                var sum = 0.0, sx = 0.0, sy = 0.0
+                for y in 0..<mh { for x in 0..<mw {
+                    let v = Double(moved.pointee.pixels[(y * mw + x) * 4 + 1])
+                    sum += v; sx += v * (Double(x) + 0.5); sy += v * (Double(y) + 0.5)
+                } }
+                var u = Float(px), v = Float(py)
+                pc_edit_params_place_point(&p, Int32(w), Int32(h), &u, &v)
+                XCTAssertEqual(Double(u) * Double(mw), sx / sum, accuracy: 1.0, name)
+                XCTAssertEqual(Double(v) * Double(mh), sy / sum, accuracy: 1.0, name)
+            }
+        }
+    }
+
+    /// Cropping an edited photo must look the same as editing first and cropping the result
+    func testLocalEditsStayOnThePhotoWhenTheGeometryChanges() throws {
+        let w = 480, h = 320
+        var ptr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(Int32(w), Int32(h), &ptr), PC_OK)
+        let img = try XCTUnwrap(ptr)
+        defer { pc_image_free(img) }
+        for i in 0..<(w * h) { for c in 0..<4 { img.pointee.pixels[i * 4 + c] = c == 3 ? 1 : 0.35 } }
+
+        func mask(_ type: Int, _ change: (inout pc_mask_layer_t) -> Void) -> (inout pc_edit_params_t) -> Void {
+            var m = pc_mask_layer_t()
+            m.id = 1; m.enabled = 1; m.type = Int32(type); m.opacity = 100; m.feather = 60; m.exposure = 1.2
+            change(&m)
+            let layer = m
+            return { p in
+                p.enabled_tools |= UInt32(PC_TOOL_MASKS)
+                p.masks.0 = layer
+                p.mask_count = 1
+            }
+        }
+        let edits: [(String, (inout pc_edit_params_t) -> Void)] = [
+            ("brush", mask(PC_MASK_BRUSH) {
+                $0.stroke_count = 2
+                $0.strokes.0 = pc_mask_stroke_t(x: 0.45, y: 0.5, radius: 0.2, feather: 0.6, erase: 0)
+                $0.strokes.1 = pc_mask_stroke_t(x: 0.6, y: 0.4, radius: 0.12, feather: 0.6, erase: 0)
+            }),
+            ("radial", mask(PC_MASK_RADIAL) { $0.x0 = 0.45; $0.y0 = 0.55; $0.rx = 0.22; $0.ry = 0.14 }),
+            ("linear", mask(PC_MASK_LINEAR) { $0.x0 = 0.3; $0.y0 = 0.3; $0.x1 = 0.65; $0.y1 = 0.7 }),
+            ("dodge", { p in
+                p.enabled_tools |= UInt32(PC_TOOL_DODGE_BURN)
+                p.dodge_burn_amount = 100
+                p.dodge_burn_count = 1
+                p.dodge_burn_strokes.0 = pc_db_stroke_t(x: 0.48, y: 0.5, radius: 0.15, strength: 0.8)
+            })
+        ]
+        func render(_ src: UnsafeMutablePointer<pc_image_t>, _ q: pc_edit_params_t, crop: Int32) throws -> UnsafeMutablePointer<pc_image_t> {
+            var q = q
+            var out: UnsafeMutablePointer<pc_image_t>?
+            XCTAssertEqual(pc_process_image(src, &q, crop, &out), PC_OK)
+            return try XCTUnwrap(out)
+        }
+        /// Mean difference away from the border, where the renderer smears edge pixels
+        func difference(_ a: UnsafeMutablePointer<pc_image_t>, _ b: UnsafeMutablePointer<pc_image_t>) -> Double {
+            let aw = Int(a.pointee.width), ah = Int(a.pointee.height)
+            XCTAssertEqual(aw, Int(b.pointee.width)); XCTAssertEqual(ah, Int(b.pointee.height))
+            var d = 0.0, n = 0.0
+            for y in (ah / 8)..<(ah * 7 / 8) { for x in (aw / 8)..<(aw * 7 / 8) {
+                d += Double(abs(a.pointee.pixels[(y * aw + x) * 4 + 1] - b.pointee.pixels[(y * aw + x) * 4 + 1])); n += 1
+            } }
+            return d / n
+        }
+
+        for (editName, addEdit) in edits {
+            var whole = pc_edit_params_t()
+            pc_edit_params_default(&whole)
+            addEdit(&whole)
+            let edited = try render(img, whole, crop: 1)
+            defer { pc_image_free(edited) }
+            for (name, geometry) in geometryCases() {
+                // Perspective and lens curves bend shapes, which brushes and gradients can follow only roughly
+                let bends = name == "perspective" || name == "distortion" || name.hasPrefix("lens")
+                var geomOnly = geometry
+                var expectedPtr: UnsafeMutablePointer<pc_image_t>?
+                XCTAssertEqual(pc_image_apply_geometry_only(edited, &geomOnly, 1, &expectedPtr), PC_OK)
+                let expected = try XCTUnwrap(expectedPtr)
+                defer { pc_image_free(expected) }
+
+                var p = geometry
+                addEdit(&p)
+                let stale = try render(img, p, crop: 1)
+                defer { pc_image_free(stale) }
+                XCTAssertEqual(pc_edit_params_follow_geometry(&p, nil, Int32(w), Int32(h)), 1)
+                let followed = try render(img, p, crop: 1)
+                defer { pc_image_free(followed) }
+                let d = difference(followed, expected)
+                XCTAssertLessThan(d, bends ? 0.02 : 0.003, "\(editName), \(name)")
+                if name == "crop" || name == "quarter turn" {
+                    XCTAssertGreaterThan(difference(stale, expected), 0.006, "\(editName), \(name): the test must notice a shift")
+                }
+
+                // Shown without its crop (crop tool open), the edit is still where it was
+                if !bends {
+                    let uncropped = try render(img, p, crop: 0)
+                    defer { pc_image_free(uncropped) }
+                    XCTAssertLessThan(difference(uncropped, edited), 0.003, "\(editName), \(name), uncropped")
+                }
+
+                // And back again
+                var back = p
+                back.crop_x = 0; back.crop_y = 0; back.crop_w = 1; back.crop_h = 1
+                back.straighten = 0; back.rotate_steps = 0; back.flip_h = 0; back.flip_v = 0
+                back.optics_auto_profile = 0; back.optics_distortion = 0
+                back.transform_vertical = 0; back.transform_horizontal = 0; back.transform_aspect = 0
+                XCTAssertEqual(pc_edit_params_follow_geometry(&back, &p, Int32(w), Int32(h)), 1)
+                let restored = try render(img, back, crop: 1)
+                defer { pc_image_free(restored) }
+                XCTAssertLessThan(difference(restored, edited), 0.004, "\(editName), \(name), and back")
+            }
+        }
+    }
+
+    func testPlacementKeepsOldEditsAndSurvivesSaving() throws {
+        var old = pc_edit_params_t()
+        pc_edit_params_default(&old)
+        old.enabled_tools |= UInt32(PC_TOOL_CROP) | UInt32(PC_TOOL_ERASE) | UInt32(PC_TOOL_MASKS)
+        old.crop_w = 0.5
+        old.erase_stroke_count = 1
+        old.erase_strokes.0 = pc_erase_stroke_t(x: 0.25, y: 0.5, radius: 0.1)
+        old.mask_count = 1
+        old.masks.0.enabled = 1
+        old.masks.0.type = Int32(PC_MASK_RADIAL)
+        old.masks.0.x0 = 0.4; old.masks.0.y0 = 0.4; old.masks.0.rx = 0.3; old.masks.0.ry = 0.1
+
+        // Nothing moves while the crop stays the same
+        var same = old
+        same.exposure = 1
+        XCTAssertEqual(pc_edit_params_follow_geometry(&same, &old, 600, 400), 0)
+        XCTAssertEqual(same.erase_strokes.0.x, 0.25)
+        // Edits that came along with their own crop are already in place
+        var replaced = old
+        replaced.crop_w = 1
+        replaced.erase_strokes.0.x = 0.8
+        XCTAssertEqual(pc_edit_params_follow_geometry(&replaced, &old, 600, 400), 0)
+        XCTAssertEqual(replaced.erase_strokes.0.x, 0.8)
+
+        // Cropped away, tilted, saved, loaded, brought back
+        var moved = old
+        moved.crop_x = 0.5; moved.straighten = 10
+        XCTAssertEqual(pc_edit_params_follow_geometry(&moved, &old, 600, 400), 1)
+        XCTAssertLessThan(moved.erase_strokes.0.x, 0)
+        XCTAssertNotEqual(moved.masks.0.angle, 0)
+        var text: UnsafeMutablePointer<CChar>?
+        XCTAssertEqual(pc_edit_params_to_json(&moved, &text), PC_OK)
+        let json = try XCTUnwrap(text)
+        defer { pc_free_string(json) }
+        var loaded = pc_edit_params_t()
+        XCTAssertEqual(pc_edit_params_from_json(json, &loaded), PC_OK)
+        XCTAssertEqual(loaded.masks.0.angle, moved.masks.0.angle, accuracy: 0.01)
+        var back = loaded
+        back.crop_x = 0; back.straighten = 0
+        XCTAssertEqual(pc_edit_params_follow_geometry(&back, &loaded, 600, 400), 1)
+        XCTAssertEqual(back.erase_strokes.0.x, 0.25, accuracy: 0.001)
+        XCTAssertEqual(back.erase_strokes.0.radius, 0.1, accuracy: 0.001)
+        XCTAssertEqual(back.masks.0.x0, 0.4, accuracy: 0.001)
+        XCTAssertEqual(back.masks.0.rx, 0.3, accuracy: 0.002)
+        XCTAssertEqual(back.masks.0.angle, 0, accuracy: 0.05)
+    }
+
+    /// Sony raw files carry the lens correction as tables in the raw image's directory
+    func testSonyEmbeddedLensProfile() throws {
+        var d = Data([0x49, 0x49, 42, 0, 8, 0, 0, 0])
+        func u16(_ v: Int) { d.append(contentsOf: [UInt8(v & 255), UInt8((v >> 8) & 255)]) }
+        func u32(_ v: Int) { u16(v & 0xFFFF); u16(v >> 16) }
+        u16(1); u16(0x014A); u16(4); u32(1); u32(26); u32(0) // directory at 8, 18 bytes
+        u16(2)                                               // raw directory at 26, 30 bytes
+        u16(0x7032); u16(8); u32(17); u32(56)
+        u16(0x7037); u16(8); u32(17); u32(90)
+        u32(0)
+        u16(16); for i in 0..<16 { let r = (Double(i) + 0.5) / 15; u16(Int(8192 * r * r)) }
+        u16(16); for i in 0..<16 { let r = (Double(i) + 0.5) / 15; u16(Int(-600 * r * r) & 0xFFFF) }
+        let url = tempDir.appendingPathComponent("lens.arw")
+        try d.write(to: url)
+        var prof = pc_lens_profile_t()
+        XCTAssertEqual(pc_lens_read_embedded_profile(url.path, &prof), PC_OK)
+        XCTAssertEqual(prof.found, 1)
+        // 8192 at the corner means 1 / sqrt(2) of the light there
+        XCTAssertEqual(1 + prof.k1 + prof.k2 + prof.k3, 0.7071, accuracy: 0.02)
+        // source radius grows by 1 - 600/16384 r², normalised to 1 at the corner
+        XCTAssertEqual(prof.b, -0.0366 / 0.9634, accuracy: 0.004)
+    }
+
     func testCatalogAIColumnsQueriesCategoriesAndSummary() throws {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent("pc_ai_cat_\(UUID().uuidString)")
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -2259,5 +2580,289 @@ final class PhotoCatCoreTests: XCTestCase {
         pc_image_free(outBG); pc_image_free(outBC)
         pc_gpu_set_enabled(1)
         print(String(format: "[GPU Bench 2200x1467 heavy] GPU=%.1fms  CPU=%.1fms  speedup=%.2fx  s1Diff=%.5f  s2Diff=%.5f", gpuMs, cpuMs, cpuMs / max(0.1, gpuMs), d1, d2))
+    }
+
+    func testLinearRAWMaskHighlightRecoveryAndShadowLift() {
+        let w = 256, h = 192
+        let src = makeTestImage(w, h) { x, y in
+            if y < h / 2 {
+                // Blown sky with real cloud texture above 1.0 in linear RAW
+                let cloud = 2.4 + 0.8 * (0.5 + 0.5 * sin(Float(x) * 0.25) * cos(Float(y) * 0.25))
+                return (cloud * 0.92, cloud * 0.97, cloud * 1.05)
+            } else {
+                // Deep dark foreground shadow
+                return (0.015, 0.015, 0.018)
+            }
+        }
+        src.pointee.is_linear = 1
+        defer { pc_image_free(src) }
+
+        var p = pc_edit_params_t()
+        pc_edit_params_default(&p)
+        p.enabled_tools = UInt32(PC_TOOL_DEVELOP | PC_TOOL_MASKS)
+        p.mask_count = 2
+
+        withUnsafeMutableBytes(of: &p.masks) { raw in
+            let buf = raw.bindMemory(to: pc_mask_layer_t.self)
+            buf[0].id = 101
+            buf[0].enabled = 1
+            buf[0].type = Int32(PC_MASK_LINEAR)
+            buf[0].combine_op = Int32(PC_MASK_OP_ADD)
+            buf[0].opacity = 100
+            buf[0].feather = 30
+            buf[0].x0 = 0.5; buf[0].y0 = 0.42
+            buf[0].x1 = 0.5; buf[0].y1 = 0.56
+            buf[0].exposure = -1.8
+            buf[0].highlights = -60
+
+            buf[1].id = 102
+            buf[1].enabled = 1
+            buf[1].type = Int32(PC_MASK_LUMA_RANGE)
+            buf[1].combine_op = Int32(PC_MASK_OP_ADD)
+            buf[1].opacity = 100
+            buf[1].feather = 45
+            buf[1].range_min = 0.0
+            buf[1].range_max = 0.35
+            buf[1].luma_use_base = 1
+            buf[1].exposure = 0.8
+            buf[1].shadows = 65
+        }
+
+        var outBase: UnsafeMutablePointer<pc_image_t>?
+        var outCPU: UnsafeMutablePointer<pc_image_t>?
+        var outGPU: UnsafeMutablePointer<pc_image_t>?
+        var neutral = pc_edit_params_t()
+        pc_edit_params_default(&neutral)
+        neutral.enabled_tools = UInt32(PC_TOOL_DEVELOP)
+
+        XCTAssertEqual(pc_process_image(src, &neutral, 0, &outBase), PC_OK)
+        pc_gpu_set_enabled(0)
+        XCTAssertEqual(pc_process_image(src, &p, 0, &outCPU), PC_OK)
+        pc_gpu_set_enabled(1)
+        XCTAssertEqual(pc_process_image(src, &p, 0, &outGPU), PC_OK)
+        defer { pc_image_free(outBase); pc_image_free(outCPU); pc_image_free(outGPU) }
+
+        func regionStats(_ img: UnsafeMutablePointer<pc_image_t>, y0: Int, y1: Int) -> (mean: Double, std: Double) {
+            var vals: [Double] = []
+            for y in y0..<y1 {
+                for x in 0..<w {
+                    let i = (y * w + x) * 4
+                    let l = 0.2126 * Double(img.pointee.pixels[i]) + 0.7152 * Double(img.pointee.pixels[i + 1]) + 0.0722 * Double(img.pointee.pixels[i + 2])
+                    vals.append(l)
+                }
+            }
+            let mean = vals.reduce(0, +) / Double(vals.count)
+            let varSum = vals.reduce(0) { $0 + ($1 - mean) * ($1 - mean) }
+            return (mean, sqrt(varSum / Double(vals.count)))
+        }
+
+        let skyBase = regionStats(outBase!, y0: 4, y1: h / 3)
+        let skyMasked = regionStats(outCPU!, y0: 4, y1: h / 3)
+        let shBase = regionStats(outBase!, y0: (h * 2) / 3, y1: h - 4)
+        let shMasked = regionStats(outCPU!, y0: (h * 2) / 3, y1: h - 4)
+
+        XCTAssertLessThan(skyMasked.mean, 0.90, "Recovered sky should drop well below clipping")
+        XCTAssertLessThan(skyMasked.mean, skyBase.mean - 0.12)
+        XCTAssertGreaterThan(skyMasked.std, 0.02, "Recovered linear RAW sky must preserve real cloud texture")
+        XCTAssertGreaterThan(shMasked.mean, shBase.mean + 0.15, "Shadow mask must lift dark foreground cleanly")
+
+        // Verify CPU vs GPU parity
+        var maxDiff = 0.0
+        for i in 0..<(w * h * 4) {
+            maxDiff = max(maxDiff, abs(Double(outCPU!.pointee.pixels[i] - outGPU!.pointee.pixels[i])))
+        }
+        XCTAssertLessThan(maxDiff, 0.03)
+    }
+
+    func testGuidedMaskEdgeRefinementAndUpgradedSky() {
+        let w = 160, h = 120
+        let src = makeTestImage(w, h) { x, y in
+            if y < h / 2 {
+                return (0.45, 0.65, 0.95) // Blue sky connected to top edge
+            } else if y > (h * 3) / 4 && x > w / 3 && x < (w * 2) / 3 {
+                return (0.95, 0.95, 0.98) // Bright white object near bottom (NOT sky!)
+            } else {
+                return (0.12, 0.22, 0.09) // Dark green foliage/ground
+            }
+        }
+        defer { pc_image_free(src) }
+
+        var p = pc_edit_params_t()
+        pc_edit_params_default(&p)
+        p.enabled_tools = UInt32(PC_TOOL_MASKS)
+        p.mask_count = 1
+        withUnsafeMutableBytes(of: &p.masks) { raw in
+            let buf = raw.bindMemory(to: pc_mask_layer_t.self)
+            buf[0].id = 201
+            buf[0].enabled = 1
+            buf[0].type = Int32(PC_MASK_AI_SKY)
+            buf[0].opacity = 100
+            buf[0].feather = 35
+        }
+
+        var ovPtr: UnsafeMutablePointer<pc_rgba8_t>?
+        XCTAssertEqual(pc_mask_render_overlay(src, &p, 0, &ovPtr), PC_OK)
+        guard let ov = ovPtr else { XCTFail("overlay nil"); return }
+        defer { pc_rgba8_free(ov) }
+
+        func meanAlpha(_ x0: Int, _ x1: Int, _ y0: Int, _ y1: Int) -> Double {
+            var sum = 0.0, cnt = 0.0
+            for y in y0..<y1 {
+                for x in x0..<x1 {
+                    sum += Double(ov.pointee.pixels[(y * w + x) * 4 + 3]) / 135.0
+                    cnt += 1.0
+                }
+            }
+            return sum / max(1.0, cnt)
+        }
+
+        let topSky = meanAlpha(10, w - 10, 4, h / 3)
+        let botWhite = meanAlpha(w / 3 + 4, (w * 2) / 3 - 4, (h * 3) / 4 + 4, h - 4)
+        XCTAssertGreaterThan(topSky, 0.65, "AI Sky must strongly select top connected blue sky")
+        XCTAssertLessThan(botWhite, 0.15, "AI Sky must reject bright white patch at bottom via top-connected BFS")
+    }
+
+    func testAutoGenerateLayersAndJsonRoundTrip() {
+        let w = 160, h = 120
+        let src = makeTestImage(w, h) { x, y in
+            if y < h / 3 {
+                return (1.6, 1.9, 2.5) // Bright linear sky
+            } else if x > w / 3 && x < (w * 2) / 3 && y >= h / 3 && y < (h * 5) / 6 {
+                return (0.06, 0.05, 0.05) // Backlit dark subject
+            } else {
+                return (0.18, 0.20, 0.16) // Darker foreground/background
+            }
+        }
+        src.pointee.is_linear = 1
+        defer { pc_image_free(src) }
+
+        // Upload subject alpha mask
+        let subjID: UInt32 = 9091
+        var alpha = [UInt8](repeating: 0, count: w * h)
+        for y in (h / 3)..<((h * 5) / 6) {
+            for x in (w / 3)..<((w * 2) / 3) {
+                alpha[y * w + x] = 255
+            }
+        }
+        alpha.withUnsafeBufferPointer {
+            pc_mask_set_ai_alpha(subjID, $0.baseAddress, Int32(w), Int32(h))
+        }
+
+        var p = pc_edit_params_t()
+        pc_edit_params_default(&p)
+        // Seed one manual mask that must survive regeneration
+        p.mask_count = 1
+        withUnsafeMutableBytes(of: &p.masks) { raw in
+            let buf = raw.bindMemory(to: pc_mask_layer_t.self)
+            buf[0].id = 555
+            buf[0].enabled = 1
+            buf[0].type = Int32(PC_MASK_RADIAL)
+            buf[0].opacity = 85
+            buf[0].is_auto = 0
+            buf[0].whites = 12
+            buf[0].blacks = -8
+            buf[0].dehaze = 14
+            buf[0].vibrance = 18
+            buf[0].luma_use_base = 1
+        }
+        p.hdr_fusion = 42
+
+        var rep = pc_auto_layers_report_t()
+        XCTAssertEqual(pc_auto_generate_layers(src, 1600, subjID, nil, &p, &rep), PC_OK)
+        XCTAssertGreaterThanOrEqual(rep.layers_added, 2)
+        XCTAssertNotEqual(p.enabled_tools & UInt32(PC_TOOL_MASKS), 0)
+
+        let countFirst = p.mask_count
+        var manualKept = false
+        var autoCount = 0
+        withUnsafeBytes(of: p.masks) { raw in
+            let buf = raw.bindMemory(to: pc_mask_layer_t.self)
+            for i in 0..<Int(p.mask_count) {
+                if buf[i].id == 555 && buf[i].is_auto == 0 { manualKept = true }
+                if buf[i].is_auto != 0 { autoCount += 1 }
+            }
+        }
+        XCTAssertTrue(manualKept, "Manual mask must be preserved")
+        XCTAssertEqual(autoCount, Int(rep.layers_added))
+
+        // Re-running replaces previous auto layers without duplicating them
+        var rep2 = pc_auto_layers_report_t()
+        XCTAssertEqual(pc_auto_generate_layers(src, 1600, subjID, nil, &p, &rep2), PC_OK)
+        XCTAssertEqual(p.mask_count, countFirst, "Re-running auto layers must replace old auto layers")
+
+        // JSON round-trip preserves all new fields and up to 10 masks
+        var jsonPtr: UnsafeMutablePointer<CChar>?
+        XCTAssertEqual(pc_edit_params_to_json(&p, &jsonPtr), PC_OK)
+        guard let jp = jsonPtr else { XCTFail("json nil"); return }
+        defer { pc_free_string(jp) }
+
+        var decoded = pc_edit_params_t()
+        XCTAssertEqual(pc_edit_params_from_json(jp, &decoded), PC_OK)
+        XCTAssertEqual(decoded.hdr_fusion, 42, accuracy: 0.01)
+        XCTAssertEqual(decoded.mask_count, p.mask_count)
+        withUnsafeBytes(of: decoded.masks) { raw in
+            let buf = raw.bindMemory(to: pc_mask_layer_t.self)
+            XCTAssertEqual(buf[0].id, 555)
+            XCTAssertEqual(buf[0].whites, 12, accuracy: 0.01)
+            XCTAssertEqual(buf[0].blacks, -8, accuracy: 0.01)
+            XCTAssertEqual(buf[0].dehaze, 14, accuracy: 0.01)
+            XCTAssertEqual(buf[0].vibrance, 18, accuracy: 0.01)
+            XCTAssertEqual(buf[0].luma_use_base, 1)
+            XCTAssertEqual(buf[0].is_auto, 0)
+            XCTAssertEqual(buf[1].is_auto, 1)
+        }
+    }
+
+    func testSmartHDRFusionSingleRAW() {
+        let w = 160, h = 128
+        let src = makeTestImage(w, h) { x, y in
+            if y < h / 2 {
+                // Extreme highlight stripes above 1.0
+                let v: Float = (x % 8 < 4) ? 2.6 : 4.2
+                return (v, v, v)
+            } else {
+                // Deep shadow stripes
+                let v: Float = (x % 8 < 4) ? 0.005 : 0.025
+                return (v, v, v)
+            }
+        }
+        src.pointee.is_linear = 1
+        defer { pc_image_free(src) }
+
+        var pOff = pc_edit_params_t()
+        pc_edit_params_default(&pOff)
+        pOff.enabled_tools = UInt32(PC_TOOL_DEVELOP)
+        pOff.hdr_fusion = 0
+
+        var pOn = pOff
+        pOn.hdr_fusion = 80
+
+        var outOff: UnsafeMutablePointer<pc_image_t>?
+        var outOn: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_process_image(src, &pOff, 0, &outOff), PC_OK)
+        XCTAssertEqual(pc_process_image(src, &pOn, 0, &outOn), PC_OK)
+        defer { pc_image_free(outOff); pc_image_free(outOn) }
+
+        let n = w * h * 4
+        for i in 0..<n {
+            XCTAssertTrue(outOn!.pointee.pixels[i].isFinite, "Smart HDR Fusion must not produce NaN/Inf")
+        }
+
+        func stripeContrast(_ img: UnsafeMutablePointer<pc_image_t>, y: Int) -> Double {
+            var mn = 1.0, mx = 0.0
+            for x in 16..<(w - 16) {
+                let v = Double(img.pointee.pixels[(y * w + x) * 4])
+                if v < mn { mn = v }
+                if v > mx { mx = v }
+            }
+            return mx - mn
+        }
+
+        let shOff = stripeContrast(outOff!, y: (h * 3) / 4)
+        let shOn = stripeContrast(outOn!, y: (h * 3) / 4)
+        XCTAssertGreaterThan(shOn, shOff, "Smart HDR Fusion must boost shadow detail visibility")
+
+        let hiOnMean = (16..<(w - 16)).map { Double(outOn!.pointee.pixels[((h / 4) * w + $0) * 4]) }.reduce(0, +) / Double(w - 32)
+        XCTAssertLessThan(hiOnMean, 0.96, "Smart HDR Fusion must compress blown highlights below clipping")
     }
 }

@@ -46,6 +46,68 @@ struct PortraitReport {
     let faceUnderexposure: Float
 }
 
+extension PortraitReport {
+    /// Findings are made on the whole photo; this is where they are once it is cropped, rotated and lens-corrected.
+    /// Suggestions about something outside the frame are left out.
+    func placed(in params: pc_edit_params_t, photoSize: PhotoSize) -> PortraitReport {
+        withUnsafePointer(to: params) { p in
+            func face(_ f: pc_face_geom_t) -> pc_face_geom_t {
+                var f = f
+                pc_edit_params_place_face(p, photoSize.width, photoSize.height, &f)
+                return f
+            }
+            func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+                var fx = Float(x), fy = Float(y)
+                pc_edit_params_place_point(p, photoSize.width, photoSize.height, &fx, &fy)
+                return CGPoint(x: CGFloat(fx), y: CGFloat(fy))
+            }
+            let frame = CGRect(x: 0, y: 0, width: 1, height: 1)
+            var carrier = params
+            carrier.setHealSpots(blemishSpots)
+            carrier.followGeometry(from: nil, photoSize: photoSize)
+            let spots = carrier.healSpots
+            let firstVisible = spots.first { frame.contains(CGPoint(x: CGFloat($0.x), y: CGFloat($0.y))) }
+
+            let shown = suggestions.compactMap { s -> PortraitSuggestion? in
+                var at = point(s.anchorX, s.anchorY)
+                if s.kind == .blemishes {
+                    guard let spot = firstVisible else { return nil }
+                    if !frame.contains(at) { at = CGPoint(x: CGFloat(spot.x), y: CGFloat(spot.y)) }
+                }
+                guard frame.contains(at) else { return nil }
+                return PortraitSuggestion(kind: s.kind, title: s.title, anchorX: at.x, anchorY: at.y,
+                                          suggestedAmount: s.suggestedAmount, spotCount: s.spotCount)
+            }
+            return PortraitReport(
+                face: face(self.face), faces: faces.map(face), blemishSpots: spots,
+                blemishConfidences: blemishConfidences, suggestions: shown,
+                eyeDimness: eyeDimness, undereyeDarkness: undereyeDarkness,
+                skinUnevenness: skinUnevenness, faceUnderexposure: faceUnderexposure
+            )
+        }
+    }
+
+    var visibleFaces: [pc_face_geom_t] {
+        faces.filter { (0...1).contains($0.fx + $0.fw * 0.5) && (0...1).contains($0.fy + $0.fh * 0.5) }
+    }
+}
+
+extension pc_edit_params_t {
+    var healSpots: [pc_heal_spot_t] {
+        let count = max(0, min(Int(heal_spot_count), Int(PC_MAX_HEAL_SPOTS)))
+        return withUnsafeBytes(of: heal_spots) { Array($0.bindMemory(to: pc_heal_spot_t.self).prefix(count)) }
+    }
+
+    mutating func setHealSpots(_ spots: [pc_heal_spot_t]) {
+        let count = min(spots.count, Int(PC_MAX_HEAL_SPOTS))
+        withUnsafeMutableBytes(of: &heal_spots) { raw in
+            let base = raw.bindMemory(to: pc_heal_spot_t.self)
+            for i in 0..<count { base[i] = spots[i] }
+        }
+        heal_spot_count = Int32(count)
+    }
+}
+
 enum PortraitAdvisor {
     static func analyze(cgImage: CGImage, managedImage: ManagedImage) -> PortraitReport? {
         let request = VNDetectFaceLandmarksRequest()
@@ -488,7 +550,7 @@ struct PortraitAnnotationsOverlay: View {
     }
 
     var body: some View {
-        if state.showPortraitAnnotations, let report = state.portraitReport, !report.suggestions.isEmpty {
+        if state.showPortraitAnnotations, let report = state.framedPortraitReport, !report.suggestions.isEmpty {
             let laidOut = layoutPills(for: report)
             let blemishesApplied = state.isPortraitSuggestionApplied(
                 report.suggestions.first(where: { $0.kind == .blemishes })

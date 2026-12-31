@@ -56,10 +56,44 @@ extern float pc_lut_s2l[PC_COLOR_LUT_SIZE + 1];
 extern float pc_lut_l2s[PC_COLOR_LUT_SIZE + 1];
 void pc_init_fast_luts(void);
 
-/* Internal feature passes (pc_masks.c / pc_lens.c) */
+/* LibRaw's AHD demosaic (quality 3) on all cores (pc_demosaic.c) */
+pc_status_t pc_demosaic_ahd(uint16_t (*image)[4], int w, int h, uint32_t filters, const float rgb_cam[3][4]);
+
+/* Internal feature passes (pc_masks.c / pc_auto_layers.c / pc_lens.c) */
+/* Rotation, crop, transform or lens correction is active (pc_pipeline.c) */
+int pc_params_have_geometry(const pc_edit_params_t *p);
+
+/* Radial mask with its defaults filled in (pc_masks.c) */
+typedef struct pc_mask_radial { float cx, cy, rx, ry, angle; } pc_mask_radial_t;
+pc_mask_radial_t pc_mask_radial_of(const pc_mask_layer_t *m);
 void pc_apply_masks_in_place(pc_image_t *img, const pc_edit_params_t *p);
 void pc_apply_lens_blur_in_place(pc_image_t *img, const pc_edit_params_t *p);
 void pc_apply_gen_erase_in_place(pc_image_t *img, const pc_edit_params_t *p);
+
+/* Two-phase mask cache & helpers shared between pc_masks.c, pc_auto_layers.c, pc_pipeline.c */
+typedef struct pc_mask_cache {
+    int w, h;
+    int count;
+    float *alphas[PC_MAX_MASKS]; /* combined [0..1] alpha per enabled layer, NULL if disabled */
+    float *guide_luma;           /* perceptual [0..1] luma guide */
+    float *base_luma;            /* guided-filtered base luma */
+    float *depth;                /* optional Depth Anything V2 map */
+} pc_mask_cache_t;
+
+void pc_mask_cache_free(pc_mask_cache_t *cache);
+int pc_masks_have_linear_ops(const pc_edit_params_t *p);
+int pc_masks_have_display_ops(const pc_edit_params_t *p);
+void pc_masks_prepare_from_linear(const float *lin_rgb, int w, int h, int is_linear_src,
+                                  const pc_edit_params_t *p, pc_mask_cache_t *cache);
+void pc_apply_masks_linear_in_place(float *lin_rgb, int w, int h, int is_linear_src,
+                                    const float *tone_logY, const float *tone_base,
+                                    const pc_edit_params_t *p, const pc_mask_cache_t *cache);
+void pc_apply_masks_display_in_place(pc_image_t *img, const pc_edit_params_t *p,
+                                     const pc_mask_cache_t *cache_opt);
+void pc_apply_hdr_fusion_linear_in_place(float *lin_rgb, int w, int h, float amount_01);
+int pc_mask_sample_ai_alpha(uint32_t mask_id, int dst_w, int dst_h, float *out_buf);
+void pc_compute_sky_mask_rgba(const float *rgba, const float *guide_luma, const float *base_luma,
+                              const float *opt_depth, int w, int h, float *out_alpha);
 
 static inline float pc_srgb_to_linear_fast(float c) {
     if (c <= 0.0f) return 0.0f;
@@ -444,6 +478,11 @@ int pc_gpu_apply_lut_retouch(const pc_image_t *src, pc_image_t *dst,
                              int is_adaint, int d1, int d3,
                              const float *aux, const float *lut3d,
                              float amount);
+int pc_gpu_apply_mask_display(pc_image_t *img, const float *alpha,
+                              const float *blur_luma_opt,
+                              const pc_mask_layer_t *m,
+                              int apply_linear_fallback,
+                              const float wb_m[9], float exp_mult);
 
 /* ============================================================================
  * Internal I/O helpers shared between pc_io_raw.c and pc_io_formats.c

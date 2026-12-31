@@ -6,25 +6,89 @@ import SwiftUI
 /// Native macOS Force Touch trackpad haptic feedback helper.
 @MainActor
 enum PCHaptics {
+    private static let enabledKey = "photocat.hapticsEnabled"
     private static var lastDetentTime: CFTimeInterval = 0
+    private static var lastScrollTickTime: CFTimeInterval = 0
+    private static var lastSliderTickTime: CFTimeInterval = 0
+    private static var lastBoundaryTime: CFTimeInterval = 0
+    private static var lastEffectTime: CFTimeInterval = 0
+
+    static var isEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: enabledKey) == nil { return true }
+            return UserDefaults.standard.bool(forKey: enabledKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: enabledKey)
+        }
+    }
 
     static func alignment() {
+        guard isEnabled else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 
     static func tap() {
+        guard isEnabled else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
     }
 
     static func level() {
+        guard isEnabled else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
     }
 
     /// Rate-limited alignment tick for continuous drags crossing a snap detent.
     static func detent() {
+        guard isEnabled else { return }
         let now = CACurrentMediaTime()
         guard now - lastDetentTime >= 0.08 else { return }
         lastDetentTime = now
+        NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
+    }
+
+    /// Rate-limited generic tick for trackpad/wheel scrolling and card scrubbing.
+    static func scrollTick(minInterval: CFTimeInterval = 0.055) {
+        guard isEnabled else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastScrollTickTime >= minInterval else { return }
+        lastScrollTickTime = now
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    /// Crisp rate-limited mechanical dial micro-tick during slider drags.
+    static func sliderTick(minInterval: CFTimeInterval = 0.042) {
+        guard isEnabled else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastSliderTickTime >= minInterval else { return }
+        lastSliderTickTime = now
+        NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+    }
+
+    /// Rate-limited bump when hitting slider endpoints, zoom limits, or pan edges.
+    static func boundaryBump(minInterval: CFTimeInterval = 0.16) {
+        guard isEnabled else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastBoundaryTime >= minInterval else { return }
+        lastBoundaryTime = now
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+    }
+
+    /// Tactile pulse when an effect / Metal filter wash starts sweeping across the photo.
+    static func effectPulse(minInterval: CFTimeInterval = 0.08) {
+        guard isEnabled else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastEffectTime >= minInterval else { return }
+        lastEffectTime = now
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+    }
+
+    /// Subtle settle click when an effect / Metal filter wash finishes.
+    static func effectSettle(minInterval: CFTimeInterval = 0.08) {
+        guard isEnabled else { return }
+        let now = CACurrentMediaTime()
+        guard now - lastEffectTime >= minInterval else { return }
+        lastEffectTime = now
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
 }
@@ -406,10 +470,122 @@ struct PanelResizeHandle: View {
     }
 }
 
+/// Semantic canvas cursors for panning, zooming, cropping, brushes, and split handles.
+enum CanvasCursorKind: Equatable {
+    case arrow
+    case openHand
+    case closedHand
+    case zoomIn
+    case zoomOut
+    case crosshair
+    case resizeLeftRight
+}
+
+/// Centralized canvas cursor controller coordinated with `PointingHandCursorManager`.
+@MainActor
+enum CanvasCursorManager {
+    private(set) static var current: CanvasCursorKind = .arrow
+
+    private static let zoomInCursor: NSCursor = makeLoupeCursor(isPlus: true)
+    private static let zoomOutCursor: NSCursor = makeLoupeCursor(isPlus: false)
+
+    private static func makeLoupeCursor(isPlus: Bool) -> NSCursor {
+        let size = NSSize(width: 24, height: 24)
+        let image = NSImage(size: size, flipped: false) { _ in
+            let cx: CGFloat = 9.5
+            let cy: CGFloat = 14.5
+            let r: CGFloat = 6.5
+
+            // Angled handle (bottom-right)
+            let handle = NSBezierPath()
+            handle.lineCapStyle = .round
+            handle.move(to: NSPoint(x: cx + r * 0.72, y: cy - r * 0.72))
+            handle.line(to: NSPoint(x: 20.5, y: 3.5))
+
+            handle.lineWidth = 4.5
+            NSColor.black.withAlphaComponent(0.78).setStroke()
+            handle.stroke()
+
+            handle.lineWidth = 2.2
+            NSColor.white.setStroke()
+            handle.stroke()
+
+            // Lens circle
+            let lensRect = NSRect(x: cx - r, y: cy - r, width: r * 2, height: r * 2)
+            let lens = NSBezierPath(ovalIn: lensRect)
+            NSColor.black.withAlphaComponent(0.32).setFill()
+            lens.fill()
+
+            lens.lineWidth = 3.2
+            NSColor.black.withAlphaComponent(0.78).setStroke()
+            lens.stroke()
+
+            lens.lineWidth = 1.5
+            NSColor.white.setStroke()
+            lens.stroke()
+
+            // Plus / Minus glyph inside lens
+            let glyph = NSBezierPath()
+            glyph.lineCapStyle = .round
+            glyph.move(to: NSPoint(x: cx - 3.0, y: cy))
+            glyph.line(to: NSPoint(x: cx + 3.0, y: cy))
+            if isPlus {
+                glyph.move(to: NSPoint(x: cx, y: cy - 3.0))
+                glyph.line(to: NSPoint(x: cx, y: cy + 3.0))
+            }
+
+            glyph.lineWidth = 2.8
+            NSColor.black.withAlphaComponent(0.72).setStroke()
+            glyph.stroke()
+
+            glyph.lineWidth = 1.5
+            NSColor.white.setStroke()
+            glyph.stroke()
+
+            return true
+        }
+        return NSCursor(image: image, hotSpot: NSPoint(x: 9, y: 9))
+    }
+
+    static func nsCursor(for kind: CanvasCursorKind) -> NSCursor {
+        switch kind {
+        case .arrow: return .arrow
+        case .openHand: return .openHand
+        case .closedHand: return .closedHand
+        case .zoomIn: return zoomInCursor
+        case .zoomOut: return zoomOutCursor
+        case .crosshair: return .crosshair
+        case .resizeLeftRight: return .resizeLeftRight
+        }
+    }
+
+    static func set(_ kind: CanvasCursorKind, forceDuringDrag: Bool = false) {
+        current = kind
+        if forceDuringDrag || !PointingHandCursorManager.isActive {
+            nsCursor(for: kind).set()
+        }
+    }
+
+    static func clear() {
+        current = .arrow
+        if !PointingHandCursorManager.isActive {
+            NSCursor.arrow.set()
+        }
+    }
+
+    static func reapplyCurrent() {
+        if !PointingHandCursorManager.isActive {
+            nsCursor(for: current).set()
+        }
+    }
+}
+
 /// Ref-counted pointing-hand hover cursor manager (prevents stack imbalance & flicker across adjacent buttons).
 @MainActor
 enum PointingHandCursorManager {
     private static var activeCount = 0
+
+    static var isActive: Bool { activeCount > 0 }
 
     static func enter() {
         activeCount += 1
@@ -419,7 +595,7 @@ enum PointingHandCursorManager {
     static func exit() {
         activeCount = max(0, activeCount - 1)
         if activeCount == 0 {
-            NSCursor.arrow.set()
+            CanvasCursorManager.reapplyCurrent()
         }
     }
 }
@@ -517,6 +693,7 @@ struct StudioSlider: View {
     @State private var isHovering = false
     @State private var dragStartValue: Double?
     @State private var dragStartX: CGFloat?
+    @State private var lastTickBucket: Int?
 
     private var normalized: Double {
         let span = range.upperBound - range.lowerBound
@@ -556,7 +733,7 @@ struct StudioSlider: View {
                     .lineLimit(1)
                 Spacer()
                 Text(formattedValue)
-                    .font(.system(size: 11, weight: isModified ? .semibold : .regular, design: .monospaced))
+                    .font(.system(size: 11, weight: isModified ? .semibold : .regular).monospacedDigit())
                     .foregroundColor(isDragging ? accentColor : (isModified ? PCTheme.textPrimary : PCTheme.textMuted))
             }
             .contentShape(Rectangle())
@@ -653,16 +830,25 @@ struct StudioSlider: View {
                             if isBipolar && abs(v) < span * 0.014 {
                                 v = 0
                             }
+                            let notches: Double = fine ? 40.0 : 20.0
+                            let bucket = Int(((v - range.lowerBound) / max(span, 1e-6) * notches).rounded())
                             if (isBipolar && v == 0 && prev != 0) ||
                                 ((prev - defaultValue) * (v - defaultValue) < 0) {
                                 PCHaptics.detent()
+                            } else if (v <= range.lowerBound + 1e-6 && prev > range.lowerBound + 1e-6) ||
+                                      (v >= range.upperBound - 1e-6 && prev < range.upperBound - 1e-6) {
+                                PCHaptics.boundaryBump()
+                            } else if let last = lastTickBucket, bucket != last {
+                                PCHaptics.sliderTick()
                             }
+                            lastTickBucket = bucket
                             value = v
                         }
                         .onEnded { _ in
                             isDragging = false
                             dragStartValue = nil
                             dragStartX = nil
+                            lastTickBucket = nil
                             onCommit?()
                         }
                 )
@@ -672,6 +858,22 @@ struct StudioSlider: View {
         .padding(.vertical, 1.5)
         .onHover { isHovering = $0 }
         .help("Double-click to reset · Hold ⌥ for fine control")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(label)
+        .accessibilityValue(formattedValue)
+        .accessibilityAdjustableAction { direction in
+            let step = max((range.upperBound - range.lowerBound) / 40, precision == 0 ? 1 : 0)
+            switch direction {
+            case .increment: value = min(value + step, range.upperBound)
+            case .decrement: value = max(value - step, range.lowerBound)
+            @unknown default: return
+            }
+            onCommit?()
+        }
+        .accessibilityAction(named: "Reset") {
+            value = defaultValue
+            onCommit?()
+        }
         .contextMenu {
             Button("Reset \(label)") {
                 PCHaptics.alignment()
@@ -751,7 +953,7 @@ struct ToolCard<Content: View>: View {
                     }
 
                     Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9.5, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(isHoveringHeader ? PCTheme.textSecondary : PCTheme.textMuted)
                         .frame(width: 12)
                 }
@@ -892,7 +1094,7 @@ struct ShortcutKeycapBadge: View {
 
     var body: some View {
         Text(keys)
-            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+            .font(.system(size: 10, weight: .bold).monospacedDigit())
             .foregroundColor(PCTheme.accentWarm)
             .padding(.horizontal, 4)
             .padding(.vertical, 1.5)
@@ -987,5 +1189,140 @@ struct FloatingShortcutBar: View {
             .transition(.move(edge: .bottom).combined(with: .opacity))
             .allowsHitTesting(false)
         }
+    }
+}
+
+// MARK: - Passive Scroll Haptics Bridge (macOS 14+)
+
+enum ScrollHapticsAxis {
+    case horizontal
+    case vertical
+    case both
+}
+
+private final class PassiveScrollHapticsView: NSView {
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        nil
+    }
+}
+
+private struct ScrollHapticsBridge: NSViewRepresentable {
+    let axis: ScrollHapticsAxis
+    let step: CGFloat
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(axis: axis, step: step)
+    }
+
+    func makeNSView(context: Context) -> PassiveScrollHapticsView {
+        let view = PassiveScrollHapticsView()
+        context.coordinator.view = view
+        context.coordinator.axis = axis
+        context.coordinator.step = step
+        context.coordinator.installMonitor()
+        return view
+    }
+
+    func updateNSView(_ nsView: PassiveScrollHapticsView, context: Context) {
+        context.coordinator.view = nsView
+        context.coordinator.axis = axis
+        context.coordinator.step = step
+    }
+
+    static func dismantleNSView(_ nsView: PassiveScrollHapticsView, coordinator: Coordinator) {
+        coordinator.removeMonitor()
+    }
+
+    final class Coordinator {
+        weak var view: PassiveScrollHapticsView?
+        var axis: ScrollHapticsAxis
+        var step: CGFloat
+        private var accum: CGFloat = 0
+        private var monitor: Any?
+
+        init(axis: ScrollHapticsAxis, step: CGFloat) {
+            self.axis = axis
+            self.step = max(12, step)
+        }
+
+        func installMonitor() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .scrollWheel) { [weak self] event in
+                let eventWinID = event.window.map(ObjectIdentifier.init)
+                let loc = event.locationInWindow
+                let dx = event.scrollingDeltaX
+                let dy = event.scrollingDeltaY
+                let precise = event.hasPreciseScrollingDeltas
+                let phase = event.phase
+                let momentum = event.momentumPhase
+
+                MainActor.assumeIsolated {
+                    guard let self,
+                          PCHaptics.isEnabled,
+                          let view = self.view,
+                          !view.isHiddenOrHasHiddenAncestor,
+                          let win = view.window,
+                          let eventWinID,
+                          ObjectIdentifier(win) == eventWinID,
+                          win.isKeyWindow,
+                          win.attachedSheet == nil else {
+                        return
+                    }
+                    let pt = view.convert(loc, from: nil)
+                    guard view.bounds.contains(pt) else { return }
+
+                    // Ignore momentum coasting so ticks only feel physical while fingers scroll.
+                    guard momentum.isEmpty else { return }
+                    if phase == .began || phase == .ended || phase == .cancelled {
+                        self.accum = 0
+                        if phase != .began { return }
+                    }
+
+                    let adx = abs(dx)
+                    let ady = abs(dy)
+                    let delta: CGFloat
+                    switch self.axis {
+                    case .horizontal:
+                        guard adx >= ady * 0.7 else { return }
+                        delta = adx
+                    case .vertical:
+                        guard ady >= adx * 0.7 else { return }
+                        delta = ady
+                    case .both:
+                        delta = max(adx, ady)
+                    }
+
+                    guard delta > 0 else { return }
+                    if precise {
+                        self.accum += delta
+                        if self.accum >= self.step {
+                            self.accum = self.accum.truncatingRemainder(dividingBy: self.step)
+                            PCHaptics.scrollTick()
+                        }
+                    } else {
+                        PCHaptics.scrollTick(minInterval: 0.065)
+                    }
+                }
+                return event
+            }
+        }
+
+        func removeMonitor() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        deinit {
+            removeMonitor()
+        }
+    }
+}
+
+extension View {
+    /// Emits rate-limited native macOS Force Touch ticks during active trackpad/wheel scrolling.
+    func pcScrollHaptics(axis: ScrollHapticsAxis, step: CGFloat = 96) -> some View {
+        background(ScrollHapticsBridge(axis: axis, step: step).allowsHitTesting(false))
     }
 }

@@ -39,9 +39,9 @@ struct ExportSheetView: View {
                 if PhotoCatGPU.isAvailable {
                     HStack(spacing: 4) {
                         Image(systemName: "bolt.fill")
-                            .font(.system(size: 8.5, weight: .bold))
+                            .font(.system(size: 10, weight: .bold))
                         Text("Metal GPU")
-                            .font(.system(size: 9.5, weight: .semibold))
+                            .font(.system(size: 10, weight: .semibold))
                     }
                     .foregroundColor(PCTheme.accentWarm)
                     .padding(.horizontal, 7)
@@ -61,16 +61,16 @@ struct ExportSheetView: View {
                         VStack(alignment: .leading, spacing: 2) {
                             HStack(spacing: 4) {
                                 Image(systemName: preset.icon)
-                                    .font(.system(size: 9.5, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold))
                                     .foregroundColor(PCTheme.accentWarm)
                                 Text(preset.name)
                                     .font(.system(size: 10.5, weight: .semibold))
                                     .foregroundColor(PCTheme.textPrimary)
                             }
                             Text(preset.subtitle)
-                                .font(.system(size: 8.5))
+                                .font(.system(size: 10))
                                 .foregroundColor(PCTheme.textMuted)
-                                .lineLimit(1)
+                                .lineLimit(2, reservesSpace: true)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 8)
@@ -123,7 +123,7 @@ struct ExportSheetView: View {
                                     .tint(PCTheme.accentWarm)
                                     .frame(width: 170)
                                 Text("\(Int(state.exportSettings.quality))%")
-                                    .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 11, weight: .semibold).monospacedDigit())
                                     .foregroundColor(PCTheme.textPrimary)
                                     .frame(width: 36, alignment: .trailing)
                             }
@@ -203,7 +203,7 @@ struct ExportSheetView: View {
                     GridRow {
                         fieldLabel("Preview")
                         Text(previewFilename)
-                            .font(.system(size: 11, design: .monospaced))
+                            .font(.system(size: 11).monospacedDigit())
                             .foregroundColor(PCTheme.accentWarm)
                             .lineLimit(1)
                             .truncationMode(.middle)
@@ -242,7 +242,7 @@ struct ExportSheetView: View {
             if state.isExporting {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Exporting \(state.exportCurrentIndex) / \(max(1, state.exportTotalCount))...")
-                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .font(.system(size: 10.5, weight: .medium).monospacedDigit())
                         .foregroundColor(PCTheme.textSecondary)
                     ProgressView(value: state.exportProgress)
                         .tint(PCTheme.accentWarm)
@@ -305,7 +305,7 @@ struct ExportSheetView: View {
     private func groupCard<C: View>(_ title: String, @ViewBuilder content: @escaping () -> C) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Text(title)
-                .font(.system(size: 9.5, weight: .bold))
+                .font(.system(size: 10, weight: .bold))
                 .tracking(0.8)
                 .foregroundColor(PCTheme.textMuted)
             content()

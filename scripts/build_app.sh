@@ -267,7 +267,31 @@ if "@executable_path/../Frameworks" not in lcmds:
     subprocess.run(["install_name_tool", "-add_rpath", "@executable_path/../Frameworks", main_exe], check=True)
 
 print(f"Bundled {len(copied)} dynamic libraries.")
+
+# Every bundled library's licence has to travel with it
+lic_dir = os.path.join(os.path.dirname(fw_dir), "Resources", "ThirdPartyLicenses")
+for src in set(copied.values()):
+    m = re.match(r"(.*/Cellar/([^/]+)/[^/]+)/", src)
+    if not m:
+        continue
+    keg, formula = m.groups()
+    for fn in os.listdir(keg):
+        if re.match(r"(?i)(licen[sc]e|copying|copyright|notice)", fn) and os.path.isfile(os.path.join(keg, fn)):
+            os.makedirs(os.path.join(lic_dir, formula), exist_ok=True)
+            shutil.copyfile(os.path.join(keg, fn), os.path.join(lic_dir, formula, fn))
+    if not os.path.isdir(os.path.join(lic_dir, formula)):
+        print(f"warning: no licence file found for {formula}", file=sys.stderr)
 PY
+
+    # Homebrew libraries only run on the macOS they were built for or newer: say so in Info.plist,
+    # so an older system shows a clear message instead of a crash at launch
+    MIN_OS="$(for f in "$MACOS_DIR/PhotoCatApp" "$FRAMEWORKS_DIR"/*; do
+        otool -l "$f" | awk '$1 == "minos" { print $2; exit }'
+    done | sort -t. -k1,1n -k2,2n | tail -1)"
+    if [[ -n "$MIN_OS" ]]; then
+        /usr/libexec/PlistBuddy -c "Set :LSMinimumSystemVersion ${MIN_OS}" "$CONTENTS_DIR/Info.plist"
+        echo "==> Minimum macOS for this build: ${MIN_OS}"
+    fi
 
     echo "==> Ad-hoc code signing..."
     codesign --force --deep --sign - "$APP_DIR"

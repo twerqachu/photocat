@@ -2,14 +2,14 @@
 
 PhotoCat splits cleanly into two layers:
 
-- **`CPhotoCatCore`** (`Sources/CPhotoCatCore/`): pure C11 library (zero C++ in core code) handling RAW decoding, color management, non-destructive editing, masks, lens profiles, XMP sidecars, vectorscope, and SQLite3 catalog storage. Builds and passes smoke tests natively on **macOS**, **Linux**, and **Windows**.
+- **`CPhotoCatCore`** (`Sources/CPhotoCatCore/`): pure C11 library (zero C++ in core code) handling RAW decoding, color management, non-destructive editing, two-phase masks, Auto Multi-Layer zone solver, single-RAW Smart HDR Fusion (Mertens Laplacian Pyramid), lens profiles, XMP sidecars, vectorscope, and SQLite3 catalog storage. Builds and passes smoke tests natively on **macOS**, **Linux**, and **Windows**.
 - **`PhotoCatApp`** (`Sources/PhotoCatApp/`): native macOS SwiftUI + AppKit studio interface with Metal GPU compute shaders, CoreML/ONNX Runtime AI, and native `llama.cpp` + `libmtmd` VLM integration.
 
 ## Platform Matrix
 
 | Platform | Target | Build System | GPU / AI Backend | Artifact |
 |---|---|---|---|---|
-| **macOS 14+ (arm64)** | Full `PhotoCat.app` + `CPhotoCatCore` | SwiftPM (`Package.swift`) | Metal (15 compute kernels) + CoreML/ONNX + `llama.cpp` Metal | `PhotoCat-<ver>-macos-arm64.dmg` / `.zip` |
+| **macOS 14+ (arm64)** | Full `PhotoCat.app` + `CPhotoCatCore` | SwiftPM (`Package.swift`) | Metal (16 compute kernels) + CoreML/ONNX + `llama.cpp` Metal | `PhotoCat-<ver>-macos-arm64.dmg` / `.zip` |
 | **macOS 14+ (x86_64)** | Full `PhotoCat.app` + `CPhotoCatCore` | SwiftPM (`HOMEBREW_PREFIX=/usr/local`) | Metal + ONNX Runtime CPU | Build from source |
 | **Linux (x86_64)** | `libphotocat_core.a` + `photocat_core_smoke` | CMake + Ninja (`CMakeLists.txt`) | Portable multi-threaded C11 (`pthread`) | `CPhotoCatCore-<ver>-linux-x86_64.tar.gz` |
 | **Windows (x64, MSYS2 UCRT64)** | `libphotocat_core.a` + `photocat_core_smoke.exe` | CMake + Ninja (`CMakeLists.txt`) | Portable multi-threaded C11 (`pthread`) | `CPhotoCatCore-<ver>-windows-x64.zip` |

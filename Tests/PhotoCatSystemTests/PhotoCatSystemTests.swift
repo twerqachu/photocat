@@ -444,9 +444,24 @@ final class PhotoCatSystemTests: XCTestCase {
         let edgeClamped = state.clampPanOffset(CGSize(width: 500, height: 0), scale: edgeScale, canvasSize: canvas, fitSize: fit)
         XCTAssertLessThan(edgeClamped.width, 2.0, "Pan clamp must not jump discontinuously by 24pt at canvas boundary")
 
+        state.setZoom(0.6, canvasSize: canvas, fitSize: fit)
+        XCTAssertEqual(state.zoomScale, 0.6, accuracy: 0.001)
+        XCTAssertEqual(state.zoomOffset, .zero)
+        XCTAssertFalse(state.viewport.isFit)
+        XCTAssertEqual(state.viewport.formattedZoomLabel, "60%")
+
+        state.panBy(dx: 50, dy: 50, canvasSize: canvas, fitSize: fit)
+        XCTAssertEqual(state.zoomOffset, .zero)
+
+        state.setZoom(0.1, canvasSize: canvas, fitSize: fit)
+        XCTAssertEqual(state.zoomScale, CanvasViewport.minScale, accuracy: 0.001)
+        XCTAssertEqual(state.zoomOffset, .zero)
+
         state.resetZoom()
         XCTAssertEqual(state.zoomScale, 1.0, accuracy: 0.001)
         XCTAssertEqual(state.zoomOffset, .zero)
+        XCTAssertTrue(state.viewport.isFit)
+        XCTAssertEqual(state.viewport.formattedZoomLabel, "Fit")
 
         // Enter Compare Mode
         state.toggleCompareMode()
@@ -2287,6 +2302,10 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertEqual(state.zoomScale, zoomedOnce, accuracy: 0.01)
         XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x1D, modifiers: [.command], characters: "0", firstResponder: nil)) // ⌘0
         XCTAssertEqual(state.zoomScale, 1.0, accuracy: 0.01)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x1B, modifiers: [.command], characters: "-", firstResponder: nil)) // ⌘- below Fit
+        XCTAssertEqual(state.zoomScale, 0.8, accuracy: 0.01)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x1D, modifiers: [.command], characters: "0", firstResponder: nil)) // ⌘0 back to Fit
+        XCTAssertEqual(state.zoomScale, 1.0, accuracy: 0.01)
 
         let sidebarBefore = state.showSidebar
         XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x01, modifiers: [.command, .option], characters: "ы", firstResponder: nil)) // ⌥⌘S
@@ -2578,6 +2597,174 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertEqual(pc_lens_apply_in_place(hdrImg.ptr, &lensParams), PC_OK)
     }
 
+    @MainActor
+    func testEditHistorySurvivesSwitchingPhotosAndCoversBatches() async throws {
+        let (state, cat, _) = try await importedState("history", count: 3)
+        let a = state.photos[0], b = state.photos[1], c = state.photos[2]
+        func edits(_ id: Int64) async -> pc_edit_params_t { cat.waitForPendingWrites(); return await cat.loadEdits(photoID: id).0 }
+
+        cat.saveEdits(photoID: b.id, params: { var p = pc_edit_params_t.makeDefault(); p.exposure = -0.5; return p }(),
+                      presetID: 0, presetAmount: 1)
+        state.selectPhoto(a, openIn: .edit)
+        let aReady = await waitUntil { state.activePhotoID == a.id && state.renderedImage != nil }
+        XCTAssertTrue(aReady)
+        state.updateParams({ $0.exposure = 0.5 }, commit: true)
+
+        // One undo on the open photo takes the paste back everywhere
+        state.updateParams({ $0.contrast = 30 }, commit: true)
+        state.copyAdjustments()
+        state.undo()
+        state.selectedPhotoIDs = [a.id, b.id, c.id]
+        state.pasteAdjustments(toSelectedInCatalog: true)
+        await state.batchHistoryTask?.value
+        let pastedB = await edits(b.id), pastedC = await edits(c.id)
+        XCTAssertEqual(pastedB.contrast, 30, accuracy: 0.01)
+        XCTAssertEqual(pastedC.contrast, 30, accuracy: 0.01)
+        state.undo()
+        await state.batchHistoryTask?.value
+        XCTAssertEqual(state.editParams.contrast, 0, accuracy: 0.01)
+        let undoneB = await edits(b.id), undoneC = await edits(c.id)
+        XCTAssertEqual(undoneB.contrast, 0, accuracy: 0.01)
+        XCTAssertEqual(undoneB.exposure, -0.5, accuracy: 0.01, "undo must bring back the photo's own earlier edit")
+        XCTAssertEqual(undoneC.exposure, 0, accuracy: 0.01)
+        state.redo()
+        await state.batchHistoryTask?.value
+        let redoneB = await edits(b.id)
+        XCTAssertEqual(redoneB.contrast, 30, accuracy: 0.01)
+
+        // Leaving a photo and coming back keeps its steps
+        state.selectedPhotoIDs = [b.id]
+        state.selectPhoto(b, openIn: .edit)
+        let bReady = await waitUntil { state.activePhotoID == b.id && abs(state.editParams.contrast - 30) < 0.01 && !state.isLoadingPhoto }
+        XCTAssertTrue(bReady)
+        XCTAssertTrue(state.canUndo, "a photo changed by a batch can undo it once opened")
+        state.selectedPhotoIDs = [a.id]
+        state.selectPhoto(a, openIn: .edit)
+        let aAgain = await waitUntil { state.activePhotoID == a.id && abs(state.editParams.contrast - 30) < 0.01 && !state.isLoadingPhoto }
+        XCTAssertTrue(aAgain)
+        XCTAssertTrue(state.canUndo)
+        state.undo()
+        XCTAssertEqual(state.editParams.contrast, 0, accuracy: 0.01)
+        state.undo()
+        XCTAssertEqual(state.editParams.exposure, 0, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testExportConcurrencyAndProxySizeFollowTheMachine() {
+        let gb: UInt64 = 1 << 30
+        XCTAssertEqual(ExportSettings.concurrency(largestPixelCount: 60_000_000, memory: 16 * gb), 1)
+        XCTAssertEqual(ExportSettings.concurrency(largestPixelCount: 60_000_000, memory: 8 * gb), 1)
+        XCTAssertEqual(ExportSettings.concurrency(largestPixelCount: 24_000_000, memory: 16 * gb), 3)
+        XCTAssertEqual(ExportSettings.concurrency(largestPixelCount: 60_000_000, memory: 64 * gb), 4)
+        XCTAssertEqual(ExportSettings.concurrency(largestPixelCount: 0, memory: 16 * gb), 4)
+        XCTAssertEqual(AppState.proxyMaxDim(screenPixelWidth: 1440), 1800)
+        XCTAssertEqual(AppState.proxyMaxDim(screenPixelWidth: 3024), 2419)
+        XCTAssertEqual(AppState.proxyMaxDim(screenPixelWidth: 5120), 2880)
+    }
+
+    @MainActor
+    func testLocalEditsFollowTheCropInTheApp() async throws {
+        let (state, cat, _) = try await importedState("placement", count: 2)
+        let a = state.photos[0], b = state.photos[1]
+        state.selectPhoto(a, openIn: .edit)
+        let ready = await waitUntil { state.activePhotoID == a.id && state.renderedImage != nil && !state.isLoadingPhoto }
+        XCTAssertTrue(ready)
+        state.updateParams({ p in
+            p.enabled_tools |= UInt32(PC_TOOL_ERASE)
+            p.addEraseStroke(x: 0.75, y: 0.5, radius: 0.05)
+        }, commit: true)
+
+        state.updateParams({ $0.crop_x = 0.5; $0.crop_w = 0.5 }, commit: true)
+        XCTAssertEqual(state.editParams.eraseStroke(at: 0).x, 0.5, accuracy: 0.001)
+        state.dragCrop(to: CGRect(x: 0.7, y: 0, width: 0.3, height: 1))
+        state.commitUndoSnapshot()
+        XCTAssertEqual(state.editParams.eraseStroke(at: 0).x, 0.05 / 0.3, accuracy: 0.001)
+        state.undo()
+        XCTAssertEqual(state.editParams.eraseStroke(at: 0).x, 0.5, accuracy: 0.001)
+
+        // Copying only the crop to another photo leaves that photo's own strokes on their place
+        cat.saveEdits(photoID: b.id, params: {
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_DODGE_BURN)
+            p.dodge_burn_count = 1
+            p.dodge_burn_strokes.0 = pc_db_stroke_t(x: 0.6, y: 0.5, radius: 0.1, strength: 0.5)
+            return p
+        }(), presetID: 0, presetAmount: 1)
+        cat.waitForPendingWrites()
+        state.copyAdjustments()
+        var onlyCrop = EditSyncMask.none
+        onlyCrop.cropAndTransform = true
+        state.pasteAdjustments(explicitTargets: [b.id], mask: onlyCrop)
+        await state.batchHistoryTask?.value
+        cat.waitForPendingWrites()
+        let pasted = await cat.loadEdits(photoID: b.id).0
+        XCTAssertEqual(pasted.crop_x, 0.5, accuracy: 0.001)
+        XCTAssertEqual(pasted.dodge_burn_strokes.0.x, 0.2, accuracy: 0.001)
+    }
+
+    @MainActor
+    func testPortraitFindingsAreShownInTheCroppedFrame() {
+        var face = pc_face_geom_t()
+        face.valid = 1
+        face.fx = 0.6; face.fy = 0.4; face.fw = 0.2; face.fh = 0.2
+        let report = PortraitReport(
+            face: face, faces: [face],
+            blemishSpots: [pc_heal_spot_t(x: 0.7, y: 0.5, radius: 0.01, strength: 1)], blemishConfidences: [0.9],
+            suggestions: [
+                PortraitSuggestion(kind: .blemishes, title: "", anchorX: 0.7, anchorY: 0.5, suggestedAmount: 100, spotCount: 1),
+                PortraitSuggestion(kind: .skin, title: "", anchorX: 0.2, anchorY: 0.5, suggestedAmount: 40, spotCount: 0)
+            ],
+            eyeDimness: 0, undereyeDarkness: 0, skinUnevenness: 0, faceUnderexposure: 0
+        )
+        var p = pc_edit_params_t.makeDefault()
+        p.enabled_tools |= UInt32(PC_TOOL_CROP)
+        p.crop_x = 0.5; p.crop_w = 0.5
+        let placed = report.placed(in: p, photoSize: PhotoSize(600, 400))
+        XCTAssertEqual(placed.blemishSpots[0].x, 0.4, accuracy: 0.001)
+        XCTAssertEqual(placed.face.fx, 0.2, accuracy: 0.001)
+        XCTAssertEqual(placed.face.fw, 0.4, accuracy: 0.001)
+        XCTAssertEqual(placed.suggestions.map(\.kind), [.blemishes], "the other one is outside the frame")
+        XCTAssertEqual(placed.suggestions[0].anchorX, 0.4, accuracy: 0.001)
+        XCTAssertEqual(placed.visibleFaces.count, 1)
+    }
+
+    /// The subject alpha belongs to the whole photo, so a crop has to cut it the same way as the picture
+    func testSubjectMaskFollowsCrop() throws {
+        var ptr: UnsafeMutablePointer<pc_image_t>?
+        XCTAssertEqual(pc_image_create(200, 100, &ptr), PC_OK)
+        let img = ManagedImage(try XCTUnwrap(ptr))
+        for i in 0..<(200 * 100) {
+            for c in 0..<3 { img.ptr.pointee.pixels[i * 4 + c] = 0.3 }
+            img.ptr.pointee.pixels[i * 4 + 3] = 1
+        }
+        let alpha = (0..<(200 * 100)).map { UInt8($0 % 200 >= 100 ? 255 : 0) }
+        pc_mask_set_ai_alpha(7301, alpha, 200, 100)
+        XCTAssertNotEqual(pc_mask_has_ai_alpha(7301), 0)
+        XCTAssertEqual(pc_mask_has_ai_alpha(7302), 0)
+
+        var p = pc_edit_params_t.makeDefault()
+        var m = pc_mask_layer_t()
+        m.id = 7301; m.enabled = 1; m.type = Int32(PC_MASK_AI_SUBJECT)
+        m.opacity = 100
+        m.exposure = 1.0
+        p.setMaskLayer(m, at: 0)
+        p.mask_count = 1
+        p.enabled_tools |= UInt32(PC_TOOL_MASKS)
+        func ends(_ q: pc_edit_params_t) throws -> (Float, Float) {
+            let out = try XCTUnwrap(img.process(params: q, applyCrop: true))
+            let w = Int(out.ptr.pointee.width), row = Int(out.ptr.pointee.height) / 2 * w
+            return (out.ptr.pointee.pixels[(row + w / 8) * 4], out.ptr.pointee.pixels[(row + w * 7 / 8) * 4])
+        }
+        let whole = try ends(p)
+        XCTAssertEqual(whole.0, 0.3, accuracy: 0.02)
+        XCTAssertGreaterThan(whole.1, 0.38)
+        p.crop_x = 0.5; p.crop_w = 0.5; p.crop_y = 0; p.crop_h = 1
+        p.enabled_tools |= UInt32(PC_TOOL_CROP)
+        let cropped = try ends(p)
+        XCTAssertGreaterThan(cropped.0, 0.38, "the crop shows only the subject")
+        XCTAssertGreaterThan(cropped.1, 0.38)
+    }
+
     func testDepthLensBlurGenEraseAIDenoiseAndSuperResONNX() throws {
         let modelsDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("Resources/Models").path
@@ -2728,7 +2915,7 @@ final class PhotoCatSystemTests: XCTestCase {
             _ = pc_ai_init(modelsDir)
         }
 
-        let demoNames = ["alpine_sunrise.jpg", "portrait_golden.jpg", "tokyo_rain.jpg", "coastal_lighthouse.jpg"]
+        let demoNames = ["shasta_alpenglow.jpg", "trestle_bridge.jpg", "burney_falls.jpg", "shasta_blue.jpg"]
         let demoURLs = demoNames.map { URL(fileURLWithPath: demoDir).appendingPathComponent($0) }
         for u in demoURLs {
             XCTAssertTrue(FileManager.default.fileExists(atPath: u.path), "Missing demo image: \(u.path)")
@@ -2741,48 +2928,56 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertEqual(state.photos.count, 4)
 
         let byName = Dictionary(uniqueKeysWithValues: state.photos.map { ($0.filename, $0) })
-        if let alpine = byName["alpine_sunrise.jpg"] {
-            cat.setRating(photoID: alpine.id, rating: 5)
-            cat.setFlag(photoID: alpine.id, flag: Int(PC_FLAG_PICKED))
-            cat.setFavorite(photoID: alpine.id, isFavorite: true)
+        if let shasta = byName["shasta_alpenglow.jpg"] {
+            cat.setRating(photoID: shasta.id, rating: 5)
+            cat.setFlag(photoID: shasta.id, flag: Int(PC_FLAG_PICKED))
+            cat.setFavorite(photoID: shasta.id, isFavorite: true)
             var p = pc_edit_params_t.makeDefault()
             p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_ENHANCE | PC_TOOL_LANDSCAPE | PC_TOOL_CALIBRATION | PC_TOOL_MASKS)
-            p.exposure = 0.28
+            p.exposure = 0.45
             p.contrast = 16
-            p.highlights = -28
-            p.shadows = 32
-            p.accent = 24
-            p.golden_hour = 26
+            p.highlights = -32
+            p.shadows = 42
+            p.hdr_fusion = 35
+            p.accent = 22
+            p.golden_hour = 28
             p.dehaze = 12
-            p.cal_blue_hue = -12
+            p.cal_blue_hue = -10
             p.cal_red_sat = 14
             var m = pc_mask_layer_t()
             m.id = 101; m.enabled = 1; m.type = Int32(PC_MASK_RADIAL)
-            m.opacity = 100; m.feather = 45; m.x0 = 0.50; m.y0 = 0.36; m.rx = 0.42; m.ry = 0.32
-            m.exposure = 0.22; m.temperature = 14
+            m.opacity = 100; m.feather = 55; m.x0 = 0.48; m.y0 = 0.34; m.rx = 0.44; m.ry = 0.30
+            m.exposure = 0.25; m.temperature = 14; m.is_auto = 1
+            writeCString("Auto: Light", to: &m.name)
             p.addMaskLayer(m)
-            cat.saveEdits(photoID: alpine.id, params: p, presetID: 0, presetAmount: 1.0)
+            cat.saveEdits(photoID: shasta.id, params: p, presetID: 0, presetAmount: 1.0)
         }
-        if let portrait = byName["portrait_golden.jpg"] {
-            cat.setRating(photoID: portrait.id, rating: 5)
-            cat.setFlag(photoID: portrait.id, flag: Int(PC_FLAG_PICKED))
+        if let bridge = byName["trestle_bridge.jpg"] {
+            cat.setRating(photoID: bridge.id, rating: 5)
+            cat.setFlag(photoID: bridge.id, flag: Int(PC_FLAG_PICKED))
             var p = pc_edit_params_t.makeDefault()
             p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_LENS_BLUR)
-            p.exposure = 0.15; p.shadows = 18; p.lens_blur_amount = 42; p.lens_blur_focus_range = 28
-            cat.saveEdits(photoID: portrait.id, params: p, presetID: 0, presetAmount: 1.0)
+            p.exposure = 0.15; p.shadows = 20; p.lens_blur_amount = 45
+            p.lens_blur_focus_x = 0.50; p.lens_blur_focus_y = 0.62; p.lens_blur_focus_range = 24
+            cat.saveEdits(photoID: bridge.id, params: p, presetID: 0, presetAmount: 1.0)
         }
-        if let tokyo = byName["tokyo_rain.jpg"] {
-            cat.setRating(photoID: tokyo.id, rating: 4)
-            cat.setFlag(photoID: tokyo.id, flag: Int(PC_FLAG_PICKED))
-        }
-        if let lighthouse = byName["coastal_lighthouse.jpg"] {
-            cat.setRating(photoID: lighthouse.id, rating: 4)
-            if let copyID = await cat.createVirtualCopy(photoID: lighthouse.id, copyName: "B&W Edit") {
+        if let falls = byName["burney_falls.jpg"] {
+            cat.setRating(photoID: falls.id, rating: 4)
+            cat.setFlag(photoID: falls.id, flag: Int(PC_FLAG_PICKED))
+            if let copyID = await cat.createVirtualCopy(photoID: falls.id, copyName: "B&W Edit") {
                 var bp = pc_edit_params_t.makeDefault()
                 bp.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_BW | PC_TOOL_STRUCTURE)
-                bp.bw_enabled = 1; bp.contrast = 26; bp.structure_amount = 22
+                bp.bw_enabled = 1; bp.contrast = 26; bp.structure_amount = 22; bp.shadows = 24
                 cat.saveEdits(photoID: copyID, params: bp, presetID: 0, presetAmount: 1.0)
             }
+        }
+        if let blue = byName["shasta_blue.jpg"] {
+            cat.setRating(photoID: blue.id, rating: 4)
+            cat.setFlag(photoID: blue.id, flag: Int(PC_FLAG_PICKED))
+            var p = pc_edit_params_t.makeDefault()
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP)
+            p.highlights = -25; p.shadows = 24; p.contrast = 12
+            cat.saveEdits(photoID: blue.id, params: p, presetID: 0, presetAmount: 1.0)
         }
         cat.waitForPendingWrites()
         await state.refreshCatalog()
@@ -2814,14 +3009,19 @@ final class PhotoCatSystemTests: XCTestCase {
         win.contentView = hosting
         win.orderFrontRegardless()
 
-        func captureCurrentWindow(to outURL: URL) throws {
+        func captureCurrentWindow(to outURL: URL, jpegQuality: Double? = nil) throws {
             for _ in 0..<24 {
                 RunLoop.main.run(until: Date().addingTimeInterval(0.08))
                 hosting.layoutSubtreeIfNeeded()
             }
             if let rep = hosting.bitmapImageRepForCachingDisplay(in: hosting.bounds) {
                 hosting.cacheDisplay(in: hosting.bounds, to: rep)
-                if let png = rep.representation(using: .png, properties: [:]) {
+                if let q = jpegQuality {
+                    if let jpg = rep.representation(using: .jpeg, properties: [.compressionFactor: q]) {
+                        try jpg.write(to: outURL)
+                        return
+                    }
+                } else if let png = rep.representation(using: .png, properties: [:]) {
                     try png.write(to: outURL)
                     return
                 }
@@ -2829,22 +3029,32 @@ final class PhotoCatSystemTests: XCTestCase {
             XCTFail("Failed to capture \(outURL.lastPathComponent)")
         }
 
+        // Wait for all edited thumbnails to finish rendering so grid & filmstrip reflect edits
+        let editedReady = await waitUntil(timeout: 20.0) {
+            state.photos.filter(\.isEdited).allSatisfy { photo in
+                guard let path = photo.editedThumbPath else { return true }
+                return FileManager.default.fileExists(atPath: path)
+            }
+        }
+        XCTAssertTrue(editedReady, "Edited thumbnails should finish rendering before screenshot capture")
+        try await Task.sleep(nanoseconds: 1_000_000_000)
+
         // Warm thumbnails in catalog view first, then capture both views cleanly
         state.mode = .catalog
         state.showSidebar = true
-        if let alpine = state.photos.first(where: { $0.filename == "alpine_sunrise.jpg" }) {
-            state.selectPhoto(alpine, openIn: .catalog)
+        if let shasta = state.photos.first(where: { $0.filename == "shasta_alpenglow.jpg" }) {
+            state.selectPhoto(shasta, openIn: .catalog)
         }
         try await Task.sleep(nanoseconds: 2_000_000_000)
         try captureCurrentWindow(to: docsImgDir.appendingPathComponent("catalog-grid.png"))
 
         // Switch SAME live window to Edit Studio (filmstrip & preset thumbs already warm!)
-        if let alpine = state.photos.first(where: { $0.filename == "alpine_sunrise.jpg" }) {
-            state.selectPhoto(alpine, openIn: .edit)
+        if let shasta = state.photos.first(where: { $0.filename == "shasta_alpenglow.jpg" }) {
+            state.selectPhoto(shasta, openIn: .edit)
             state.showSidebar = false
         }
         try await Task.sleep(nanoseconds: 2_500_000_000)
-        try captureCurrentWindow(to: docsImgDir.appendingPathComponent("edit-studio.png"))
+        try captureCurrentWindow(to: docsImgDir.appendingPathComponent("edit-studio.jpg"), jpegQuality: 0.90)
 
         // Re-capture catalog grid now that inspector preview & thumbs are 100% warm
         state.mode = .catalog
@@ -2918,12 +3128,12 @@ final class PhotoCatSystemTests: XCTestCase {
         let rBL = CGRect(x: pad, y: pad, width: cardW, height: cardH)
         let rBR = CGRect(x: pad * 2 + cardW, y: pad, width: cardW, height: cardH)
 
-        // Card 1: Before / After Split on alpine_sunrise.jpg
+        // Card 1: Before / After Split on shasta_alpenglow.jpg
         if let src = ManagedImage.load(path: demoURLs[0].path, maxDim: 1024, halfSizeRaw: false) {
             var p = pc_edit_params_t.makeDefault()
             p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_ENHANCE | PC_TOOL_LANDSCAPE | PC_TOOL_CALIBRATION)
-            p.exposure = 0.35; p.contrast = 20; p.highlights = -35; p.shadows = 38
-            p.accent = 30; p.golden_hour = 38; p.dehaze = 14; p.cal_blue_hue = -18; p.cal_red_sat = 20
+            p.exposure = 0.50; p.contrast = 18; p.highlights = -35; p.shadows = 45; p.hdr_fusion = 40
+            p.accent = 26; p.golden_hour = 34; p.dehaze = 14; p.cal_blue_hue = -14; p.cal_red_sat = 18
             if let proc = src.process(params: p, applyCrop: false),
                let beforeCG = src.toCGImage(), let afterCG = proc.toCGImage() {
                 let w = beforeCG.width, h = beforeCG.height
@@ -2939,18 +3149,19 @@ final class PhotoCatSystemTests: XCTestCase {
                     sc.addLine(to: CGPoint(x: w / 2, y: h))
                     sc.strokePath()
                     if let comp = sc.makeImage() {
-                        drawCard(img: comp, rect: rTL, title: "Before / After · Non-Destructive Pipeline", subtitle: "Develop + Enhance + Golden Hour + Camera Calibration")
+                        drawCard(img: comp, rect: rTL, title: "Before / After · Linear Develop & Smart HDR", subtitle: "Develop + Smart HDR Fusion + Golden Hour + Calibration")
                     }
                 }
             }
         }
 
-        // Card 2: AI Depth Bokeh + Depth Map Inset on portrait_golden.jpg
+        // Card 2: AI Depth Bokeh + Depth Map Inset on trestle_bridge.jpg
         if let src = ManagedImage.load(path: demoURLs[1].path, maxDim: 1024, halfSizeRaw: false) {
             var p = pc_edit_params_t.makeDefault()
-            p.enabled_tools |= UInt32(PC_TOOL_LENS_BLUR)
-            p.lens_blur_amount = 72; p.lens_blur_focus_x = 0.5; p.lens_blur_focus_y = 0.38
-            p.lens_blur_focus_range = 24; p.lens_blur_bokeh_boost = 45
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_LENS_BLUR)
+            p.exposure = 0.15; p.shadows = 18
+            p.lens_blur_amount = 70; p.lens_blur_focus_x = 0.50; p.lens_blur_focus_y = 0.65
+            p.lens_blur_focus_range = 22; p.lens_blur_bokeh_boost = 45
             let rendered = src.process(params: p, applyCrop: false) ?? src
             if let mainCG = rendered.toCGImage() {
                 let w = mainCG.width, h = mainCG.height
@@ -2986,14 +3197,15 @@ final class PhotoCatSystemTests: XCTestCase {
             }
         }
 
-        // Card 3: Local Masking Engine + Red Overlay on coastal_lighthouse.jpg
-        if let src = ManagedImage.load(path: demoURLs[3].path, maxDim: 1024, halfSizeRaw: false) {
+        // Card 3: Local Masking Engine + Red Overlay on burney_falls.jpg
+        if let src = ManagedImage.load(path: demoURLs[2].path, maxDim: 1024, halfSizeRaw: false) {
             var p = pc_edit_params_t.makeDefault()
-            p.enabled_tools |= UInt32(PC_TOOL_MASKS)
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_MASKS)
+            p.shadows = 20
             var m = pc_mask_layer_t()
             m.id = 201; m.enabled = 1; m.type = Int32(PC_MASK_RADIAL)
-            m.opacity = 100; m.feather = 40; m.x0 = 0.67; m.y0 = 0.30; m.rx = 0.24; m.ry = 0.30
-            m.exposure = 0.55; m.temperature = 18
+            m.opacity = 100; m.feather = 42; m.x0 = 0.52; m.y0 = 0.45; m.rx = 0.28; m.ry = 0.36
+            m.exposure = 0.35; m.highlights = -35; m.dehaze = 14
             p.addMaskLayer(m)
             let proc = src.process(params: p, applyCrop: false) ?? src
             if let baseCG = proc.toCGImage() {
@@ -3011,19 +3223,19 @@ final class PhotoCatSystemTests: XCTestCase {
                         }
                     }
                     if let comp = sc.makeImage() {
-                        drawCard(img: comp, rect: rBL, title: "Local Masking Engine", subtitle: "Radial + Linear + Range + AI Subject · live red overlay")
+                        drawCard(img: comp, rect: rBL, title: "Local Masking Engine & Auto Layers", subtitle: "Linear Stage 1.5 + Guided Edges · live red overlay")
                     }
                 }
             }
         }
 
-        // Card 4: Point Color + BT.709 Vectorscope Inset on tokyo_rain.jpg
-        if let src = ManagedImage.load(path: demoURLs[2].path, maxDim: 1024, halfSizeRaw: false) {
+        // Card 4: Point Color + BT.709 Vectorscope Inset on shasta_blue.jpg
+        if let src = ManagedImage.load(path: demoURLs[3].path, maxDim: 1024, halfSizeRaw: false) {
             var p = pc_edit_params_t.makeDefault()
             p.enabled_tools |= UInt32(PC_TOOL_DEVELOP | PC_TOOL_POINT_COLOR)
-            p.contrast = 14
+            p.contrast = 12; p.shadows = 22; p.highlights = -20
             var slot = pc_point_color_t()
-            slot.enabled = 1; slot.src_h = 190; slot.src_s = 0.7; slot.src_l = 0.55; slot.range = 55; slot.shift_h = -22; slot.shift_s = 25
+            slot.enabled = 1; slot.src_h = 212; slot.src_s = 0.55; slot.src_l = 0.55; slot.range = 55; slot.shift_h = -10; slot.shift_s = 28; slot.shift_l = -14
             p.setPointColor(slot, at: 0)
             let proc = src.process(params: p, applyCrop: false) ?? src
             if let mainCG = proc.toCGImage() {
@@ -3143,5 +3355,378 @@ final class PhotoCatSystemTests: XCTestCase {
         XCTAssertTrue(gotBlue)
         let blueRGB = meanRGB(try XCTUnwrap(state.thumbStore.presetPreviews[firstPreset.id]))
         XCTAssertGreaterThan(blueRGB.2, blueRGB.0, "Blue photo preset preview must reflect blue photo, not stale red photo")
+    }
+
+    @MainActor
+    func testBrushSizeShortcutsAndStrokeAccessors() throws {
+        let (state, _, _, _) = makeIsolatedAppState(subpath: "brush-shortcuts")
+
+        // Bare [ and ] must not be consumed when no brush tool is active
+        state.mode = .edit
+        state.clearInteractiveCanvasTools()
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x21, modifiers: [], characters: "[", firstResponder: nil))
+        XCTAssertFalse(state.handleKeyShortcut(keyCode: 0x1E, modifiers: [], characters: "]", firstResponder: nil))
+
+        // GenErase brush sizing + clamping (8...140, step 8)
+        state.isErasingObjects = true
+        state.eraseBrushSize = 28
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x1E, modifiers: [], characters: "]", firstResponder: nil))
+        XCTAssertEqual(state.eraseBrushSize, 36, accuracy: 0.001)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x21, modifiers: [], characters: "[", firstResponder: nil))
+        XCTAssertEqual(state.eraseBrushSize, 28, accuracy: 0.001)
+        state.eraseBrushSize = 136
+        _ = state.handleKeyShortcut(keyCode: 0x1E, modifiers: [], characters: "]", firstResponder: nil)
+        XCTAssertEqual(state.eraseBrushSize, 140, accuracy: 0.001)
+        state.eraseBrushSize = 10
+        _ = state.handleKeyShortcut(keyCode: 0x21, modifiers: [], characters: "[", firstResponder: nil)
+        XCTAssertEqual(state.eraseBrushSize, 8, accuracy: 0.001)
+
+        // Mask brush sizing + clamping (8...140, step 8)
+        state.clearInteractiveCanvasTools()
+        state.isPaintingMask = true
+        state.maskBrushSize = 36
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x1E, modifiers: [], characters: "]", firstResponder: nil))
+        XCTAssertEqual(state.maskBrushSize, 44, accuracy: 0.001)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x21, modifiers: [], characters: "[", firstResponder: nil))
+        XCTAssertEqual(state.maskBrushSize, 36, accuracy: 0.001)
+
+        // Dodge & Burn brush sizing + clamping (5...100, step 6)
+        state.clearInteractiveCanvasTools()
+        state.isDodgeBurnActive = true
+        state.dodgeBurnBrushSize = 28
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x1E, modifiers: [], characters: "]", firstResponder: nil))
+        XCTAssertEqual(state.dodgeBurnBrushSize, 34, accuracy: 0.001)
+        XCTAssertTrue(state.handleKeyShortcut(keyCode: 0x21, modifiers: [], characters: "[", firstResponder: nil))
+        XCTAssertEqual(state.dodgeBurnBrushSize, 28, accuracy: 0.001)
+        state.dodgeBurnBrushSize = 98
+        _ = state.handleKeyShortcut(keyCode: 0x1E, modifiers: [], characters: "]", firstResponder: nil)
+        XCTAssertEqual(state.dodgeBurnBrushSize, 100, accuracy: 0.001)
+        state.dodgeBurnBrushSize = 7
+        _ = state.handleKeyShortcut(keyCode: 0x21, modifiers: [], characters: "[", firstResponder: nil)
+        XCTAssertEqual(state.dodgeBurnBrushSize, 5, accuracy: 0.001)
+
+        // Round-trip stroke accessors
+        var params = pc_edit_params_t.makeDefault()
+        params.addEraseStroke(x: 0.25, y: 0.60, radius: 0.075)
+        XCTAssertEqual(params.erase_stroke_count, 1)
+        let erase = params.eraseStroke(at: 0)
+        XCTAssertEqual(erase.x, 0.25, accuracy: 0.0001)
+        XCTAssertEqual(erase.y, 0.60, accuracy: 0.0001)
+        XCTAssertEqual(erase.radius, 0.075, accuracy: 0.0001)
+
+        var layer = pc_mask_layer_t()
+        layer.enabled = 1
+        layer.type = Int32(PC_MASK_BRUSH)
+        let maskIdx = try XCTUnwrap(params.addMaskLayer(layer))
+        params.addMaskStroke(maskIndex: maskIdx, x: 0.40, y: 0.50, radius: 0.12, feather: 0.45, erase: true)
+        let storedLayer = params.maskLayer(at: maskIdx)
+        XCTAssertEqual(storedLayer.stroke_count, 1)
+        let stroke = storedLayer.maskStroke(at: 0)
+        XCTAssertEqual(stroke.x, 0.40, accuracy: 0.0001)
+        XCTAssertEqual(stroke.y, 0.50, accuracy: 0.0001)
+        XCTAssertEqual(stroke.radius, 0.12, accuracy: 0.0001)
+        XCTAssertEqual(stroke.erase, 1)
+    }
+
+    @MainActor
+    func testEditHistoryDescribesAllTools() throws {
+        let (state, _, _, _) = makeIsolatedAppState(subpath: "history-labels")
+        let base = pc_edit_params_t.makeDefault()
+
+        // GenErase add, undo, clear
+        var erased1 = base
+        erased1.addEraseStroke(x: 0.2, y: 0.3, radius: 0.06)
+        erased1.addEraseStroke(x: 0.25, y: 0.35, radius: 0.06)
+        XCTAssertEqual(state.describeEditStep(from: base, to: erased1), "GenErase (+2)")
+        var erasedUndone = erased1
+        erasedUndone.undoLastEraseStroke()
+        XCTAssertEqual(state.describeEditStep(from: erased1, to: erasedUndone), "GenErase · Undo")
+        var erasedCleared = erased1
+        erasedCleared.erase_stroke_count = 0
+        erasedCleared.enabled_tools &= ~UInt32(PC_TOOL_ERASE)
+        XCTAssertEqual(state.describeEditStep(from: erased1, to: erasedCleared), "Reset")
+
+        var withDev = base
+        withDev.exposure = 0.5
+        var withDevAndErase = withDev
+        withDevAndErase.addEraseStroke(x: 0.2, y: 0.3, radius: 0.06)
+        var withDevCleared = withDevAndErase
+        withDevCleared.erase_stroke_count = 0
+        XCTAssertEqual(state.describeEditStep(from: withDevAndErase, to: withDevCleared), "GenErase · Clear")
+
+        // Masks add, brush, erase, invert, slider, remove
+        var maskAdded = base
+        var m = pc_mask_layer_t()
+        m.enabled = 1
+        m.type = Int32(PC_MASK_BRUSH)
+        writeCString("Brush 1", to: &m.name)
+        let mIdx = try XCTUnwrap(maskAdded.addMaskLayer(m))
+        XCTAssertEqual(state.describeEditStep(from: base, to: maskAdded), "Add Brush 1")
+
+        var maskPainted = maskAdded
+        maskPainted.addMaskStroke(maskIndex: mIdx, x: 0.4, y: 0.4, radius: 0.1, feather: 0.45, erase: false)
+        XCTAssertEqual(state.describeEditStep(from: maskAdded, to: maskPainted), "Brush 1 · Brush")
+
+        var maskErased = maskPainted
+        maskErased.addMaskStroke(maskIndex: mIdx, x: 0.45, y: 0.45, radius: 0.08, feather: 0.45, erase: true)
+        XCTAssertEqual(state.describeEditStep(from: maskPainted, to: maskErased), "Brush 1 · Erase")
+
+        var maskInverted = maskAdded
+        var mi = maskInverted.maskLayer(at: mIdx)
+        mi.inverted = 1
+        maskInverted.setMaskLayer(mi, at: mIdx)
+        XCTAssertEqual(state.describeEditStep(from: maskAdded, to: maskInverted), "Brush 1 · Invert")
+
+        var maskExposure = maskAdded
+        var me = maskExposure.maskLayer(at: mIdx)
+        me.exposure = 1.25
+        maskExposure.setMaskLayer(me, at: mIdx)
+        XCTAssertEqual(state.describeEditStep(from: maskAdded, to: maskExposure), "Brush 1 · Exposure +1.25")
+
+        var maskRemoved = maskAdded
+        maskRemoved.removeMaskLayer(at: mIdx)
+        XCTAssertEqual(state.describeEditStep(from: maskAdded, to: maskRemoved), "Remove Mask")
+
+        // Lens Blur & focus point
+        var lensAmt = base
+        lensAmt.lens_blur_amount = 55
+        XCTAssertEqual(state.describeEditStep(from: base, to: lensAmt), "Lens Blur 55")
+        var lensFocus = lensAmt
+        lensFocus.lens_blur_focus_x = 0.35
+        lensFocus.lens_blur_focus_y = 0.25
+        XCTAssertEqual(state.describeEditStep(from: lensAmt, to: lensFocus), "Lens Focus Point")
+
+        // Portrait Retouch
+        var smooth = base
+        smooth.portrait_skin_smooth = 40
+        XCTAssertEqual(state.describeEditStep(from: base, to: smooth), "Skin Smooth 40")
+        var multiPortrait = base
+        multiPortrait.portrait_skin_smooth = 40
+        multiPortrait.portrait_eye_enhance = 30
+        XCTAssertEqual(state.describeEditStep(from: base, to: multiPortrait), "Portrait Retouch")
+
+        // AI Denoise
+        var aiDenoise = base
+        aiDenoise.ai_denoise_amount = 65
+        XCTAssertEqual(state.describeEditStep(from: base, to: aiDenoise), "AI Denoise 65")
+
+        // Camera Calibration
+        var cal = base
+        cal.cal_red_hue = 15
+        XCTAssertEqual(state.describeEditStep(from: base, to: cal), "Cal Red Hue +15")
+
+        // Point Color pick & shift
+        var pcPick = base
+        var slot = pcPick.pointColor(at: 0)
+        slot.enabled = 1
+        slot.src_h = 120
+        pcPick.setPointColor(slot, at: 0)
+        XCTAssertEqual(state.describeEditStep(from: base, to: pcPick), "Point Color · Pick")
+        var pcShift = pcPick
+        slot.shift_h = -12
+        pcShift.setPointColor(slot, at: 0)
+        XCTAssertEqual(state.describeEditStep(from: pcPick, to: pcShift), "Point Color · Hue -12")
+
+        // Develop (exposure, curve, optics, transform)
+        XCTAssertEqual(state.describeEditStep(from: base, to: withDev), "Exposure +0.50")
+        var curve = base
+        curve.curve_rgb.2 = 0.62
+        XCTAssertEqual(state.describeEditStep(from: base, to: curve), "Tone Curve")
+        var optics = base
+        optics.optics_auto_profile = 1
+        XCTAssertEqual(state.describeEditStep(from: base, to: optics), "Lens Profile On")
+        var transform = base
+        transform.transform_vertical = -20
+        XCTAssertEqual(state.describeEditStep(from: base, to: transform), "Transform")
+
+        // Color & HSL
+        var sat = base
+        sat.saturation = 18
+        XCTAssertEqual(state.describeEditStep(from: base, to: sat), "Saturation +18")
+        var hsl = base
+        hsl.hsl_hue.0 = 10
+        XCTAssertEqual(state.describeEditStep(from: base, to: hsl), "HSL")
+
+        // Tool visibility toggle fallback
+        var toggled = base
+        toggled.enabled_tools ^= UInt32(PC_TOOL_VIGNETTE)
+        let toggleLabel = state.describeEditStep(from: base, to: toggled)
+        XCTAssertTrue(toggleLabel.contains("Vignette"), "Expected Vignette toggle label, got \(toggleLabel)")
+        XCTAssertNotEqual(toggleLabel, "Edit")
+        XCTAssertNotEqual(toggleLabel, "Adjust")
+
+        // Multi-tool summary stays accurate instead of generic Edit
+        var multi = base
+        multi.exposure = 0.4
+        multi.saturation = 10
+        multi.vignette_amount = -20
+        XCTAssertEqual(state.describeEditStep(from: base, to: multi), "Exposure +0.40, Saturation +10 +1")
+    }
+
+    @MainActor
+    func testCanvasZoomDirectionAndCursorManager() throws {
+        let viewport = CanvasViewport()
+        let canvas = CGSize(width: 800, height: 600)
+        let fit = CGSize(width: 720, height: 480)
+
+        viewport.setZoom(2.0, canvasSize: canvas, fitSize: fit)
+        XCTAssertEqual(viewport.activeZoomDirection, 1)
+
+        viewport.setZoom(0.6, canvasSize: canvas, fitSize: fit)
+        XCTAssertEqual(viewport.activeZoomDirection, -1)
+
+        viewport.resetZoom()
+        XCTAssertEqual(viewport.activeZoomDirection, 1)
+
+        viewport.setZoom(2.0, canvasSize: canvas, fitSize: fit)
+        viewport.resetZoom()
+        XCTAssertEqual(viewport.activeZoomDirection, -1)
+
+        let zoomIn = CanvasCursorManager.nsCursor(for: .zoomIn)
+        let zoomOut = CanvasCursorManager.nsCursor(for: .zoomOut)
+        XCTAssertTrue(zoomIn !== NSCursor.arrow)
+        XCTAssertTrue(zoomOut !== NSCursor.arrow)
+        XCTAssertTrue(zoomIn !== zoomOut)
+        XCTAssertEqual(zoomIn.image.size, NSSize(width: 24, height: 24))
+        XCTAssertEqual(zoomOut.image.size, NSSize(width: 24, height: 24))
+
+        CanvasCursorManager.set(.openHand)
+        XCTAssertEqual(CanvasCursorManager.current, .openHand)
+
+        PointingHandCursorManager.enter()
+        XCTAssertTrue(PointingHandCursorManager.isActive)
+        XCTAssertEqual(CanvasCursorManager.current, .openHand)
+        PointingHandCursorManager.exit()
+        XCTAssertFalse(PointingHandCursorManager.isActive)
+        XCTAssertEqual(CanvasCursorManager.current, .openHand)
+
+        CanvasCursorManager.clear()
+        XCTAssertEqual(CanvasCursorManager.current, .arrow)
+    }
+
+    func testVLMRetouchPlanParsesAndCompilesMultiLayers() throws {
+        let json = """
+        {
+          "scene": "Backlit mountain portrait",
+          "diagnosis": "Sky is bright and subject is underexposed.",
+          "plan": "Recover sky, lift subject, soften background.",
+          "base_model": "none",
+          "base_amount": 0,
+          "adjustments": {
+            "exposure": 0.1,
+            "highlights": -20,
+            "shadows": 25,
+            "hdr_fusion": 35
+          },
+          "layers": [
+            {"target": "sky", "reason": "Recover clouds", "exposure": -0.9, "highlights": -60, "dehaze": 16, "opacity": 90},
+            {"target": "subject", "reason": "Brighten face", "exposure": 0.5, "shadows": 35, "contrast": 12},
+            {"target": "background", "reason": "Add depth", "exposure": -0.3, "saturation": -10},
+            {"target": "shadows", "reason": "Clean lift", "shadows": 40, "blacks": -8}
+          ]
+        }
+        """
+        guard let plan = VLMRetouchPlan.parse(from: json) else {
+            XCTFail("Failed to parse VLM multi-layer JSON")
+            return
+        }
+        XCTAssertEqual(plan.adjustments.hdr_fusion, 35, accuracy: 0.01)
+        XCTAssertEqual(plan.layers?.count, 4)
+
+        var base = pc_edit_params_t.makeDefault()
+        let result = VLMRetouchApplier.buildAndCritiqueParams(
+            plan: plan,
+            baseParams: base,
+            workingImage: nil,
+            presetImage: nil,
+            portraitReport: nil
+        )
+        base = result.params
+        XCTAssertEqual(base.hdr_fusion, 35, accuracy: 0.01)
+        XCTAssertEqual(base.mask_count, 4)
+        XCTAssertNotEqual(base.enabled_tools & UInt32(PC_TOOL_MASKS), 0)
+        XCTAssertEqual(base.maskLayer(at: 0).type, Int32(PC_MASK_AI_SKY))
+        XCTAssertEqual(base.maskLayer(at: 0).exposure, -0.9, accuracy: 0.01)
+        XCTAssertEqual(base.maskLayer(at: 0).dehaze, 16, accuracy: 0.01)
+        XCTAssertEqual(base.maskLayer(at: 1).type, Int32(PC_MASK_AI_SUBJECT))
+        XCTAssertEqual(base.maskLayer(at: 2).type, Int32(PC_MASK_AI_SUBJECT))
+        XCTAssertEqual(base.maskLayer(at: 2).inverted, 1)
+        XCTAssertEqual(base.maskLayer(at: 1).id, base.maskLayer(at: 2).id)
+        XCTAssertEqual(base.maskLayer(at: 3).type, Int32(PC_MASK_LUMA_RANGE))
+        XCTAssertEqual(base.maskLayer(at: 3).luma_use_base, 1)
+        XCTAssertEqual(base.maskLayer(at: 3).blacks, -8, accuracy: 0.01)
+    }
+
+    @MainActor
+    func testPresetApplicationUpdatesEditedThumbnailAndCache() async throws {
+        let (state, _, _) = try await importedState("preset_thumb", count: 1)
+        let photo = state.photos[0]
+
+        func makePreset(id: Int64, name: String, exposure: Float) -> PresetItem {
+            var p = pc_edit_params_t.makeDefault()
+            p.exposure = exposure
+            p.enabled_tools |= UInt32(PC_TOOL_DEVELOP)
+            var rec = pc_preset_record_t()
+            rec.id = id
+            writeCString(name, to: &rec.name)
+            writeCString("Test", to: &rec.category)
+            rec.params = p
+            return PresetItem(record: rec)
+        }
+
+        func meanLuma(_ ns: NSImage) -> Float {
+            guard let cg = ns.cgImage(forProposedRect: nil, context: nil, hints: nil),
+                  let data = cg.dataProvider?.data,
+                  let ptr = CFDataGetBytePtr(data) else { return -1 }
+            let w = cg.width, h = cg.height, bpr = cg.bytesPerRow, bpp = cg.bitsPerPixel / 8
+            guard w > 0, h > 0, bpp >= 3 else { return -1 }
+            var sum: Double = 0
+            var count = 0
+            for y in stride(from: 0, to: h, by: max(1, h / 16)) {
+                for x in stride(from: 0, to: w, by: max(1, w / 16)) {
+                    let i = y * bpr + x * bpp
+                    let r = Double(ptr[i]) / 255.0
+                    let g = Double(ptr[i + 1]) / 255.0
+                    let b = Double(ptr[i + 2]) / 255.0
+                    sum += 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    count += 1
+                }
+            }
+            return count > 0 ? Float(sum / Double(count)) : -1
+        }
+
+        // Prime cache with original unedited thumbnail (reproduces the stale short-circuit bug)
+        let origNS = await ThumbnailCache.shared.load(for: photo)
+        let origLuma = origNS.map(meanLuma) ?? -1
+        XCTAssertGreaterThan(origLuma, 0)
+
+        state.selectPhoto(photo)
+        state.mode = .edit
+        let rev0 = state.thumbnailRevision
+
+        // 1. Apply a brightening preset
+        state.applyPreset(makePreset(id: 9001, name: "BrightTest", exposure: 1.6), amount: 1.0)
+
+        let brightUpdated = await waitUntil(timeout: 10) {
+            state.thumbnailRevision > rev0 &&
+            state.photos[0].editedThumbPath.map { FileManager.default.fileExists(atPath: $0) } == true
+        }
+        XCTAssertTrue(brightUpdated, "Bright preset should generate edited thumbnail and bump revision")
+        let brightNS = await ThumbnailCache.shared.load(for: state.photos[0])
+        let brightLuma = brightNS.map(meanLuma) ?? -1
+        XCTAssertGreaterThan(brightLuma, origLuma + 0.12, "Cache must serve brightened edited thumbnail, not stale original")
+
+        // 2. Immediately apply a darker preset (catches async saveEdits/dropEditedThumb race)
+        let rev1 = state.thumbnailRevision
+        state.applyPreset(makePreset(id: 9002, name: "DarkTest", exposure: -1.2), amount: 1.0)
+
+        let darkUpdated = await waitUntil(timeout: 10) {
+            state.thumbnailRevision > rev1 &&
+            state.photos[0].editedThumbPath.map { FileManager.default.fileExists(atPath: $0) } == true
+        }
+        XCTAssertTrue(darkUpdated, "Second preset should re-render edited thumbnail and bump revision")
+        let darkNS = await ThumbnailCache.shared.load(for: state.photos[0])
+        let darkLuma = darkNS.map(meanLuma) ?? -1
+        XCTAssertLessThan(darkLuma, origLuma - 0.05, "Second preset must replace first edited thumbnail in cache")
     }
 }

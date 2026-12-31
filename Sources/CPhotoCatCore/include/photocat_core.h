@@ -133,7 +133,7 @@ enum {
     PC_MASK_OP_INTERSECT = 2
 };
 
-#define PC_MAX_MASKS 6
+#define PC_MAX_MASKS 10
 #define PC_MAX_MASK_STROKES 16
 
 typedef struct pc_mask_stroke {
@@ -155,6 +155,7 @@ typedef struct pc_mask_layer {
     float x0, y0;        /* Linear start / Radial center */
     float x1, y1;        /* Linear end */
     float rx, ry;        /* Radial radii */
+    float angle;         /* Radial tilt in degrees, clockwise */
     float range_min;     /* 0..1 (luma or depth) */
     float range_max;     /* 0..1 */
     float range_hue;     /* 0..360 (color range) */
@@ -172,7 +173,13 @@ typedef struct pc_mask_layer {
     float structure;     /* -100..+100 */
     float sharpen;       /* 0..100 */
     float denoise;       /* 0..100 */
-    char name[24];
+    float whites;        /* -100..+100 */
+    float blacks;        /* -100..+100 */
+    float dehaze;        /* 0..100 */
+    float vibrance;      /* -100..+100 */
+    int is_auto;         /* 0=manual, 1=auto-generated */
+    int luma_use_base;   /* 1=guided base luma (halo-free, preserves micro-contrast) */
+    char name[32];
 } pc_mask_layer_t;
 
 #define PC_MAX_ERASE_STROKES 32
@@ -579,6 +586,9 @@ typedef struct pc_edit_params {
     float optics_profile_vb;
     char optics_profile_name[96];
 
+    /* Smart HDR Fusion (Mertens Laplacian Exposure Fusion on single linear RAW) */
+    float hdr_fusion;    /* 0..100 */
+
     /* Preset Metadata (UI/storage; pipeline applies exact parameter values) */
     float preset_amount; /* 0.0..1.0, default 1.0 */
 } pc_edit_params_t;
@@ -884,14 +894,58 @@ pc_status_t pc_ai_super_resolution(const pc_image_t *src, int scale, pc_image_t 
 
 /* Local Masks AI Alpha Registry & Overlay */
 void pc_mask_set_ai_alpha(uint32_t mask_id, const uint8_t *alpha, int w, int h);
+/* 1 when the subject alpha for this mask is loaded (it is not stored in the catalog) */
+int pc_mask_has_ai_alpha(uint32_t mask_id);
 void pc_mask_clear_ai_alphas(void);
 pc_status_t pc_mask_render_overlay(const pc_image_t *img, const pc_edit_params_t *params,
                                    int active_mask_index, pc_rgba8_t **out_overlay);
+
+/* Zone Analysis & Deterministic Auto Multi-Layer Solver */
+typedef struct pc_zone_stats {
+    float area_frac;    /* 0..1 fraction of image area */
+    float mean_luma;    /* perceptual [0..1] */
+    float p10;          /* perceptual [0..1] */
+    float p50;          /* perceptual [0..1] */
+    float p95;          /* perceptual [0..1] */
+    float hi_clip_pct;  /* 0..100 (% linear > 1.0 or sRGB > 0.98) */
+    float sh_clip_pct;  /* 0..100 (% perceptual < 0.04) */
+    float contrast_iqr; /* p95 - p10 */
+} pc_zone_stats_t;
+
+typedef struct pc_auto_layers_report {
+    pc_zone_stats_t sky;
+    pc_zone_stats_t subject;
+    pc_zone_stats_t background;
+    pc_zone_stats_t foreground;
+    pc_zone_stats_t highlights;
+    pc_zone_stats_t shadows;
+    float light_cx;     /* 0..1 brightness centroid X */
+    float light_cy;     /* 0..1 brightness centroid Y */
+    int layers_added;
+    char summary[192];
+} pc_auto_layers_report_t;
+
+pc_status_t pc_analyze_zones(const pc_image_t *img,
+                             const pc_edit_params_t *params_opt,
+                             uint32_t subject_mask_id,
+                             pc_auto_layers_report_t *out_report);
+
+pc_status_t pc_auto_generate_layers(const pc_image_t *img,
+                                    int iso,
+                                    uint32_t subject_mask_id,
+                                    const pc_face_geom_t *face_opt,
+                                    pc_edit_params_t *inout_params,
+                                    pc_auto_layers_report_t *out_report_opt);
 
 /* Pure C11 Lens Profiles (built-in + lensfun XML scanner) */
 pc_status_t pc_lens_match_profile(const char *camera_make, const char *camera_model,
                                   const char *lens_model, double focal_mm,
                                   pc_lens_profile_t *out_profile);
+pc_status_t pc_lens_match_profile_ex(const char *camera_make, const char *camera_model,
+                                     const char *lens_model, double focal_mm, double aperture,
+                                     pc_lens_profile_t *out_profile);
+/* Correction data written by the camera for this shot (Sony ARW); out_profile->found = 0 when there is none */
+pc_status_t pc_lens_read_embedded_profile(const char *photo_path, pc_lens_profile_t *out_profile);
 pc_status_t pc_lens_apply_in_place(pc_image_t *img, const pc_edit_params_t *params);
 
 /* Adobe-compatible XMP Sidecars */
@@ -949,6 +1003,20 @@ void pc_edit_params_blend(const pc_edit_params_t *base,
                           const pc_edit_params_t *target,
                           float amount,
                           pc_edit_params_t *out_params);
+
+/* Local edits are stored in coordinates of the frame as shown (cropped, rotated, lens-corrected).
+ * photo_w/photo_h: size of the uncropped photo at any scale. */
+
+/* After a geometry change in `params`: moves the local edits so that they stay on the same place of the photo.
+ * `before` holds the geometry they were placed in, NULL for the whole photo. Does nothing (returns 0) if the
+ * geometry is the same or the edits themselves differ from `before`, i.e. were already placed anew. */
+int pc_edit_params_follow_geometry(pc_edit_params_t *params, const pc_edit_params_t *before,
+                                   int photo_w, int photo_h);
+/* Switches the crop tool off and moves the local edits to match */
+void pc_edit_params_uncrop(pc_edit_params_t *params, int photo_w, int photo_h);
+/* Whole-photo coordinates -> coordinates in the frame of `params` */
+void pc_edit_params_place_point(const pc_edit_params_t *params, int photo_w, int photo_h, float *x, float *y);
+void pc_edit_params_place_face(const pc_edit_params_t *params, int photo_w, int photo_h, pc_face_geom_t *face);
 
 pc_status_t pc_process_image(const pc_image_t *src,
                              const pc_edit_params_t *params,

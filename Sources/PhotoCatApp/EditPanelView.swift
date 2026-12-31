@@ -65,11 +65,19 @@ struct EditPanelView: View {
                         state.isPlacingVignetteCenter = false
                         state.isPlacingSunCenter = false
                         state.isDodgeBurnActive = false
+                        // Brushes work on the cropped frame, which is not the one on screen while cropping
+                        state.isPaintingMask = false
+                        state.isErasingObjects = false
+                        state.isPickingLensFocus = false
                     }
                 }
                 if !open && flag == UInt32(PC_TOOL_VIGNETTE) { state.isPlacingVignetteCenter = false }
                 if !open && flag == UInt32(PC_TOOL_SUNRAYS) { state.isPlacingSunCenter = false }
                 if !open && flag == UInt32(PC_TOOL_DODGE_BURN) { state.isDodgeBurnActive = false }
+                if !open && flag == UInt32(PC_TOOL_MASKS) { state.isPaintingMask = false }
+                if !open && flag == UInt32(PC_TOOL_ERASE) { state.isErasingObjects = false }
+                if !open && flag == UInt32(PC_TOOL_LENS_BLUR) { state.isPickingLensFocus = false }
+                if !open && flag == UInt32(PC_TOOL_POINT_COLOR) { state.isPickingPointColor = false }
             }
         )
     }
@@ -122,8 +130,6 @@ struct EditPanelView: View {
                     onToggleClipping: { state.showClippingOverlay.toggle() }
                 )
                 .frame(maxWidth: .infinity)
-                .aspectRatio(4.0, contentMode: .fit)
-                .frame(minHeight: 60, maxHeight: 96)
 
                 HStack(spacing: 6) {
                     HStack(spacing: 2) {
@@ -136,7 +142,7 @@ struct EditPanelView: View {
                                     Text(tab.rawValue)
                                     if tab == .edits && modifiedCount > 0 {
                                         Text("\(modifiedCount)")
-                                            .font(.system(size: 9.5, weight: .bold))
+                                            .font(.system(size: 10, weight: .bold))
                                             .foregroundColor(PCTheme.accentForeground)
                                             .padding(.horizontal, 5)
                                             .padding(.vertical, 1)
@@ -256,7 +262,10 @@ struct EditPanelView: View {
                     if panelTab == .edits && (modifiedCount > 0 || state.canUndo || state.canRedo) {
                         // Quick Rollback Bar (Undo / Redo / Revert All)
                         HStack(spacing: 6) {
-                            Button { state.undo() } label: {
+                            Button {
+                                PCHaptics.tap()
+                                state.undo()
+                            } label: {
                                 Label("Undo", systemImage: "arrow.uturn.backward")
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundColor(state.canUndo ? PCTheme.textPrimary : PCTheme.textMuted)
@@ -270,7 +279,10 @@ struct EditPanelView: View {
                             .buttonStyle(.plain)
                             .disabled(!state.canUndo)
 
-                            Button { state.redo() } label: {
+                            Button {
+                                PCHaptics.tap()
+                                state.redo()
+                            } label: {
                                 Label("Redo", systemImage: "arrow.uturn.forward")
                                     .font(.system(size: 10.5, weight: .medium))
                                     .foregroundColor(state.canRedo ? PCTheme.textPrimary : PCTheme.textMuted)
@@ -315,10 +327,11 @@ struct EditPanelView: View {
                                                 .font(.system(size: 11, weight: step.isCurrent ? .semibold : .regular))
                                                 .foregroundColor(step.isCurrent ? .white : (step.isUndone ? PCTheme.textMuted : PCTheme.textSecondary))
                                                 .lineLimit(1)
+                                                .truncationMode(.tail)
                                             Spacer()
                                             if step.isCurrent {
                                                 Text("NOW")
-                                                    .font(.system(size: 8.5, weight: .bold))
+                                                    .font(.system(size: 10, weight: .bold))
                                                     .foregroundColor(PCTheme.accentWarm)
                                             }
                                         }
@@ -330,6 +343,7 @@ struct EditPanelView: View {
                                     }
                                     .buttonStyle(.plain)
                                     .pointingHand()
+                                    .help(step.label)
                                 }
                             }
                             .padding(4)
@@ -381,7 +395,7 @@ struct EditPanelView: View {
                             } label: {
                                 HStack(spacing: 6) {
                                     Image(systemName: showMoreTools ? "chevron.down" : "chevron.right")
-                                        .font(.system(size: 9.5, weight: .bold))
+                                        .font(.system(size: 10, weight: .bold))
                                     Text(showMoreTools ? "Hide More Tools" : "More Tools (\(hiddenSecondaryCount))")
                                         .font(.system(size: 11, weight: .semibold))
                                     Spacer()
@@ -478,6 +492,7 @@ struct EditPanelView: View {
                 }
                 .padding(10)
             }
+            .pcScrollHaptics(axis: .vertical, step: 110)
             .onChange(of: state.requestedExpandTool) { _, flag in
                 guard let flag else { return }
                 panelTab = .tools
@@ -517,7 +532,7 @@ struct EditPanelView: View {
                     .lineLimit(1)
                 if photo.iso > 0 || photo.aperture > 0 || photo.exposureTime > 0 {
                     Text("\(photo.formattedFocal) · \(photo.formattedAperture) · \(photo.formattedShutter) · ISO \(photo.iso)")
-                        .font(.system(size: 11, design: .monospaced))
+                        .font(.system(size: 11).monospacedDigit())
                         .foregroundColor(PCTheme.textSecondary)
                 }
                 PCHairline()
@@ -559,7 +574,7 @@ struct EditPanelView: View {
                     .font(.system(size: 13, weight: .bold))
                 Spacer()
                 Text("\(state.snapshots.count)")
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundColor(PCTheme.textMuted)
             }
 
@@ -609,6 +624,7 @@ struct EditPanelView: View {
                                         .font(.system(size: 10.5))
                                         .foregroundColor(PCTheme.textMuted)
                                 }
+                                .accessibilityLabel("Delete snapshot \(snap.name)")
                                 .buttonStyle(.plain)
                                 .pointingHand()
                             }
@@ -618,6 +634,7 @@ struct EditPanelView: View {
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                             .contentShape(Rectangle())
                             .onTapGesture {
+                                PCHaptics.tap()
                                 state.applySnapshot(snap)
                                 showSnapshotsPopover = false
                             }
@@ -636,7 +653,7 @@ struct EditPanelView: View {
 
     private func sectionLabel(_ title: String) -> some View {
         Text(title)
-            .font(.system(size: 9.5, weight: .bold))
+            .font(.system(size: 10, weight: .bold))
             .tracking(0.9)
             .foregroundColor(PCTheme.textMuted)
             .padding(.horizontal, 4)
@@ -700,6 +717,7 @@ struct EditPanelView: View {
             self.slider("Smart Contrast", \.contrast, range: -100...100)
             self.slider("Highlights", \.highlights, range: -100...100)
             self.slider("Shadows", \.shadows, range: -100...100)
+            self.slider("Smart HDR Fusion", \.hdr_fusion, range: 0...100)
             Divider().background(PCTheme.borderSubtle)
             // Blacks & Whites
             self.slider("Whites", \.whites, range: -100...100)
@@ -764,14 +782,17 @@ struct EditPanelView: View {
             subGroup("Optics", isOpen: $devOpticsOpen) {
                 Toggle("Auto Lens Profile", isOn: Binding(
                     get: { state.editParams.optics_auto_profile != 0 },
-                    set: { on in state.toggleAutoLensProfile(on) }
+                    set: { on in
+                        PCHaptics.tap()
+                        state.toggleAutoLensProfile(on)
+                    }
                 ))
                 .font(.system(size: 11))
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 if !cString(state.editParams.optics_profile_name).isEmpty {
                     Text(cString(state.editParams.optics_profile_name))
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundColor(PCTheme.textMuted)
                 }
                 self.slider("Distortion", \.optics_distortion, range: -100...100)
@@ -821,12 +842,16 @@ struct EditPanelView: View {
                         .background(state.editParams.flip_h != 0 ? PCTheme.accentWarm.opacity(0.3) : PCTheme.elevatedBg)
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                 }.buttonStyle(.plain).pointingHand()
+                .accessibilityLabel("Flip horizontally")
+                .help("Flip horizontally")
                 Button { state.updateParams({ $0.flip_v = $0.flip_v == 0 ? 1 : 0 }, commit: true) } label: {
                     Image(systemName: "arrow.up.and.down.righttriangle.up.righttriangle.down")
                         .frame(maxWidth: .infinity).padding(.vertical, 5)
                         .background(state.editParams.flip_v != 0 ? PCTheme.accentWarm.opacity(0.3) : PCTheme.elevatedBg)
                         .clipShape(RoundedRectangle(cornerRadius: 5))
                 }.buttonStyle(.plain).pointingHand()
+                .accessibilityLabel("Flip vertically")
+                .help("Flip vertically")
             }
             Button("Apply Crop") {
                 state.isCropToolExpanded = false
@@ -914,7 +939,10 @@ struct EditPanelView: View {
         toolCard(UInt32(PC_TOOL_BW), icon: "circle.lefthalf.filled", title: "Black & White") {
             Toggle("Convert to B&W", isOn: Binding(
                 get: { state.editParams.bw_enabled != 0 },
-                set: { on in state.updateParams({ $0.bw_enabled = on ? 1 : 0 }, commit: true) }
+                set: { on in
+                    PCHaptics.tap()
+                    state.updateParams({ $0.bw_enabled = on ? 1 : 0 }, commit: true)
+                }
             ))
             .font(.system(size: 11.5))
             .toggleStyle(.switch)
@@ -1199,7 +1227,13 @@ struct EditPanelView: View {
     private var portraitRetouchCard: some View {
         toolCard(UInt32(PC_TOOL_PORTRAIT), icon: "face.smiling", title: "Portrait Retouch") {
             HStack(spacing: 6) {
-                Toggle("Annotations", isOn: $state.showPortraitAnnotations)
+                Toggle("Annotations", isOn: Binding(
+                    get: { state.showPortraitAnnotations },
+                    set: { on in
+                        PCHaptics.tap()
+                        state.showPortraitAnnotations = on
+                    }
+                ))
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11))
                     .foregroundColor(PCTheme.textSecondary)
@@ -1348,7 +1382,7 @@ struct EditPanelView: View {
 
             HStack {
                 Text("\(state.editParams.dodge_burn_count) / \(Int(PC_MAX_DB_STROKES)) strokes")
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 10).monospacedDigit())
                     .foregroundColor(PCTheme.textMuted)
                 Spacer()
                 Button("Clear Strokes") {
@@ -1383,7 +1417,7 @@ private struct SubGroupSection<Content: View>: View {
                         .foregroundColor(isHovering || isOpen ? PCTheme.textPrimary : PCTheme.textSecondary)
                     Spacer()
                     Image(systemName: isOpen ? "chevron.down" : "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(isHovering ? PCTheme.textSecondary : PCTheme.textMuted)
                 }
                 .frame(maxWidth: .infinity, alignment: .leading)

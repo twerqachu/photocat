@@ -87,3 +87,13 @@ int pc_gpu_apply_lut_retouch(const pc_image_t *src, pc_image_t *dst,
     (void)aux; (void)lut3d; (void)amount;
     return 0;
 }
+
+int pc_gpu_apply_mask_display(pc_image_t *img, const float *alpha,
+                              const float *blur_luma_opt,
+                              const pc_mask_layer_t *m,
+                              int apply_linear_fallback,
+                              const float wb_m[9], float exp_mult) {
+    (void)img; (void)alpha; (void)blur_luma_opt; (void)m;
+    (void)apply_linear_fallback; (void)wb_m; (void)exp_mult;
+    return 0;
+}

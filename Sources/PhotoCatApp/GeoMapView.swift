@@ -33,7 +33,7 @@ struct PhotoMiniMapCard: View {
                 Spacer()
                 if photo.hasGPS {
                     Text(photo.geoSourceBadge)
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundColor(
                             photo.geoSource == 1 ? PCTheme.pickGreen :
                             (photo.geoSource == 3 ? PCTheme.accentBlue : PCTheme.accentWarm)
@@ -80,7 +80,7 @@ struct PhotoMiniMapCard: View {
                         .foregroundColor(PCTheme.textPrimary)
                         .lineLimit(1)
                     Text(String(format: "%.4f°, %.4f°", photo.gpsLat, photo.gpsLon))
-                        .font(.system(size: 9.5, design: .monospaced))
+                        .font(.system(size: 10).monospacedDigit())
                         .foregroundColor(PCTheme.textMuted)
                 }
 
@@ -375,7 +375,7 @@ struct GeoCorrectionSheetView: View {
                                             .foregroundColor(PCTheme.textPrimary)
                                             .lineLimit(1)
                                         Text(String(format: "%.4f°, %.4f°", item.lat, item.lon))
-                                            .font(.system(size: 9.5, design: .monospaced))
+                                            .font(.system(size: 10).monospacedDigit())
                                             .foregroundColor(PCTheme.textMuted)
                                     }
                                     Spacer()
@@ -426,7 +426,7 @@ struct GeoCorrectionSheetView: View {
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundColor(PCTheme.textPrimary)
                     Text("Saves visual embeddings locally so future similar shots resolve here automatically")
-                        .font(.system(size: 9.5))
+                        .font(.system(size: 10))
                         .foregroundColor(PCTheme.textMuted)
                 }
             }
@@ -476,7 +476,7 @@ struct CatalogMapSheet: View {
                     .font(.system(size: 15, weight: .bold))
                     .foregroundColor(PCTheme.textPrimary)
                 Text("\(state.locations.count) place(s)")
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 11).monospacedDigit())
                     .foregroundColor(PCTheme.textMuted)
                 Spacer()
                 if state.geoPrototypeCount > 0 {
@@ -555,7 +555,7 @@ struct CatalogMapSheet: View {
                                         .font(.system(size: 10.5, weight: .semibold))
                                         .foregroundColor(.white)
                                     Text("\(loc.count)")
-                                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                        .font(.system(size: 10, weight: .bold).monospacedDigit())
                                         .foregroundColor(PCTheme.accentForeground)
                                         .padding(.horizontal, 5)
                                         .padding(.vertical, 1)

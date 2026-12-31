@@ -16,6 +16,7 @@ struct AIMagicOptions: Equatable, Sendable {
     var recommendCull: Bool = true
     var autoApplyFlagsAndRatings: Bool = false
     var deepAestheticCandidateRanking: Bool = false
+    var autoMultiLayer: Bool = true
 }
 
 enum AIMagicVerdict: String, CaseIterable, Identifiable, Sendable {
@@ -207,12 +208,14 @@ enum AIMagicEngine {
         if options.enhancePhotos && (options.overwriteExistingEdits || !photo.isEdited) {
             let result = computeBestEnhancement(
                 img: img,
+                iso: photo.iso,
                 scene: scene,
                 baseHist: baseHist,
                 analysis: analysis,
                 existingBox: existingBox,
                 outBox: chosenBox,
-                deepRanking: options.deepAestheticCandidateRanking
+                deepRanking: options.deepAestheticCandidateRanking,
+                autoMultiLayer: options.autoMultiLayer
             )
             chosenLookName = result.lookName
             editSummary = result.summary
@@ -377,14 +380,47 @@ enum AIMagicEngine {
         }
     }
 
+    private static func applyAutoMultiLayers(
+        _ p: inout pc_edit_params_t,
+        img: ManagedImage,
+        iso: Int,
+        scaleOpacity: Float,
+        tagsOut: inout [String]
+    ) {
+        let subjectID = UInt32.random(in: 1...UInt32.max)
+        let alpha = SubjectMask.detect(in: img)
+        SubjectMask.store(alpha, for: subjectID)
+        let report = img.generateAutoLayers(
+            iso: iso,
+            subjectMaskID: alpha == nil ? 0 : subjectID,
+            face: p.portrait_face.valid != 0 ? p.portrait_face : nil,
+            params: &p
+        )
+        let added = Int(report.layers_added)
+        guard added > 0 else { return }
+        if scaleOpacity < 0.999 {
+            let count = Int(p.mask_count)
+            for i in 0..<count {
+                var m = p.maskLayer(at: i)
+                if m.is_auto != 0 {
+                    m.opacity = max(20, min(100, m.opacity * scaleOpacity))
+                    p.setMaskLayer(m, at: i)
+                }
+            }
+        }
+        tagsOut.append("Layers(\(added))")
+    }
+
     private static func computeBestEnhancement(
         img: ManagedImage,
+        iso: Int,
         scene: SceneAnalysis,
         baseHist: HistogramData,
         analysis: AICatalogPhotoAnalysis,
         existingBox: EditParamsBox,
         outBox: EditParamsBox,
-        deepRanking: Bool
+        deepRanking: Bool,
+        autoMultiLayer: Bool
     ) -> (lookName: String, summary: String) {
         let evalSrc: ManagedImage = img.resized(maxDim: 256) ?? img
         let candidates = candidateStyles(for: analysis)
@@ -434,6 +470,11 @@ enum AIMagicEngine {
                 applySubtlePortraitCleanup(&bestBox.value, img: img, tagsOut: &bestTags)
             }
 
+            if autoMultiLayer {
+                applyAutoMultiLayers(&bestBox.value, img: img, iso: iso, scaleOpacity: 0.75, tagsOut: &bestTags)
+            }
+            bestBox.value.followGeometry(from: nil, photoSize: img.size) // found on the whole photo
+
             // Highlight clipping guard
             if let check = withUnsafePointer(to: &bestBox.value, { evalSrc.process(paramsPtr: $0, applyCrop: false) }) {
                 let ch = check.computeHistogram()
@@ -463,6 +504,10 @@ enum AIMagicEngine {
             if analysis.faceCount >= 1 {
                 applySubtlePortraitCleanup(&outBox.value, img: img, tagsOut: &tags)
             }
+            if autoMultiLayer {
+                applyAutoMultiLayers(&outBox.value, img: img, iso: iso, scaleOpacity: 0.75, tagsOut: &tags)
+            }
+            outBox.value.followGeometry(from: nil, photoSize: img.size) // found on the whole photo
             let summary = tags.isEmpty ? pred.sceneSummary : tags.joined(separator: " · ")
             return ("AI Auto", summary)
         }
@@ -490,6 +535,10 @@ enum AIMagicEngine {
         if analysis.faceCount >= 1 {
             applySubtlePortraitCleanup(&outBox.value, img: img, tagsOut: &tags)
         }
+        if autoMultiLayer {
+            applyAutoMultiLayers(&outBox.value, img: img, iso: iso, scaleOpacity: 1.0, tagsOut: &tags)
+        }
+        outBox.value.followGeometry(from: nil, photoSize: img.size) // found on the whole photo
         let summary = tags.isEmpty ? "Balanced tone" : tags.joined(separator: " · ")
         return ("Auto Tone", summary)
     }

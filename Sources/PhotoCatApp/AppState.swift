@@ -47,9 +47,21 @@ struct ResolvedGeoPlace: Identifiable, Hashable, Sendable {
 final class CanvasViewport: ObservableObject {
     @Published var transform = ViewportTransform()
     @Published var showHUD: Bool = false
+    @Published var activeZoomDirection: Int = 0 // +1 zooming in, -1 zooming out, 0 idle
 
     private var hudHideWork: DispatchWorkItem?
     private var pinchSettleWork: DispatchWorkItem?
+    private var zoomDirClearWork: DispatchWorkItem?
+
+    private func flashZoomDirection(_ dir: Int) {
+        activeZoomDirection = dir
+        zoomDirClearWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            self?.activeZoomDirection = 0
+        }
+        zoomDirClearWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.26, execute: work)
+    }
 
     var scale: CGFloat {
         get { transform.scale }
@@ -77,16 +89,31 @@ final class CanvasViewport: ObservableObject {
         )
     }
 
+    static let minScale: CGFloat = 0.4
     static let maxScale: CGFloat = 64.0
 
+    var isFit: Bool { abs(transform.scale - 1.0) <= 0.01 }
+    var formattedZoomLabel: String { isFit ? "Fit" : "\(Int((transform.scale * 100).rounded()))%" }
+
     func setZoom(_ targetScale: CGFloat, anchor: CGPoint? = nil, canvasSize: CGSize = .zero, fitSize: CGSize = .zero, fromPinch: Bool = false) {
-        let newScale = min(max(targetScale, 1.0), Self.maxScale)
+        let prevScale = transform.scale
+        let newScale = min(max(targetScale, Self.minScale), Self.maxScale)
+        if newScale > prevScale + 0.001 {
+            flashZoomDirection(1)
+        } else if newScale < prevScale - 0.001 {
+            flashZoomDirection(-1)
+        }
         if newScale <= 1.001 {
-            pinchSettleWork?.cancel()
-            if transform.scale != 1.0 || transform.offset != .zero {
-                transform = ViewportTransform(scale: 1.0, offset: .zero)
+            let snappedScale: CGFloat = abs(newScale - 1.0) <= 0.001 ? 1.0 : newScale
+            if transform.scale != snappedScale || transform.offset != .zero {
+                transform = ViewportTransform(scale: snappedScale, offset: .zero)
             }
             flashHUD()
+            if fromPinch {
+                schedulePinchSettle()
+            } else {
+                pinchSettleWork?.cancel()
+            }
             return
         }
 
@@ -148,8 +175,14 @@ final class CanvasViewport: ObservableObject {
     }
 
     func resetZoom() {
+        let prevScale = transform.scale
         pinchSettleWork?.cancel()
         transform = ViewportTransform(scale: 1.0, offset: .zero)
+        if prevScale > 1.01 {
+            flashZoomDirection(-1)
+        } else if prevScale < 0.99 {
+            flashZoomDirection(1)
+        }
         flashHUD()
     }
 
@@ -171,7 +204,7 @@ final class CanvasViewport: ObservableObject {
         pinchSettleWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
-            if self.transform.scale > 1.001 && self.transform.scale < 1.06 {
+            if abs(self.transform.scale - 1.0) > 0.001 && abs(self.transform.scale - 1.0) < 0.04 {
                 withAnimation(.spring(response: 0.18, dampingFraction: 0.88)) {
                     self.transform = ViewportTransform(scale: 1.0, offset: .zero)
                 }
@@ -364,6 +397,15 @@ final class AppState: ObservableObject {
     @Published var showSettingsPopover = false
     @Published var colorScheme: PCColorScheme = PCThemeStore.shared.scheme
     @Published var showFilmstrip = true
+    @Published var hapticsEnabled: Bool = PCHaptics.isEnabled {
+        didSet {
+            guard oldValue != hapticsEnabled else { return }
+            PCHaptics.isEnabled = hapticsEnabled
+            if hapticsEnabled {
+                PCHaptics.alignment()
+            }
+        }
+    }
 
     func setColorScheme(_ scheme: PCColorScheme) {
         PCThemeStore.shared.select(scheme)
@@ -649,6 +691,34 @@ final class AppState: ObservableObject {
     private var clipboardPresetAmount: Float = 1.0
     private var lastCommittedParams: pc_edit_params_t = .makeDefault()
 
+    /// Undo history of photos other than the open one, for this app run
+    private struct EditHistory {
+        var undo: [pc_edit_params_t]
+        var redo: [pc_edit_params_t]
+        var current: pc_edit_params_t
+    }
+    private var editHistories: [Int64: EditHistory] = [:]
+    private var editHistoryOrder: [Int64] = []
+    private var historyPhotoID: Int64?
+
+    struct BatchEdit: Sendable {
+        let photoID: Int64
+        let before: pc_edit_params_t
+        let after: pc_edit_params_t
+        let beforePreset: (id: Int64, amount: Float)
+        let afterPreset: (id: Int64, amount: Float)
+    }
+    /// An edit of the open photo that also changed other photos. `depth` is its place in the undo stack,
+    /// so stepping back or forward over it moves the other photos too.
+    private struct BatchStep {
+        let photoID: Int64
+        var depth: Int
+        let work: Task<[BatchEdit], Never>
+    }
+    private var batchSteps: [BatchStep] = []
+    private var lastCommitAddedStep = false
+    private(set) var batchHistoryTask: Task<Void, Never>?
+
     let catalog: CatalogBridge
 
     // Internal rendering state (dual-resolution proxies for 60fps sliders)
@@ -804,13 +874,19 @@ final class AppState: ObservableObject {
             editedThumbsDirty = true
             return
         }
-        let edited = photos.filter(\.isEdited)
-        guard !edited.isEmpty else { return }
+        let activeID = activePhotoID
+        guard !photos.filter(\.isEdited).isEmpty else { return }
         editedThumbsDirty = false
         let cat = catalog
         editedThumbTask = Task { [weak self] in
+            // Ensure queued saveEdits + dropEditedThumb finish before checking disk mtimes
+            await cat.waitForPendingWritesAsync()
+            guard let self else { return }
+            let edited = self.photos.filter(\.isEdited)
             let missing = await Task.detached(priority: .utility) {
-                edited.filter { CatalogBridge.needsEditedThumbnail($0) }
+                edited
+                    .filter { CatalogBridge.needsEditedThumbnail($0) }
+                    .sorted { ($0.id == activeID ? 0 : 1) < ($1.id == activeID ? 0 : 1) }
             }.value
             var fresh = 0
             for photo in missing {
@@ -818,12 +894,11 @@ final class AppState: ObservableObject {
                     await cat.renderEditedThumbnail(for: photo)
                 }.value
                 if ok { fresh += 1 }
-                if fresh == 8 {
+                if ok && (photo.id == activeID || fresh == 8) {
                     fresh = 0
-                    self?.thumbnailRevision += 1
+                    self.thumbnailRevision += 1
                 }
             }
-            guard let self else { return }
             if fresh > 0 { self.thumbnailRevision += 1 }
             self.editedThumbTask = nil
             if self.editedThumbsDirty { self.updateEditedThumbnails() }
@@ -1130,7 +1205,7 @@ final class AppState: ObservableObject {
         if isErasingObjects { isErasingObjects = false; return true }
         if isPickingPointColor { isPickingPointColor = false; return true }
         if mode != .catalog {
-            if viewport.scale > 1.05 {
+            if !viewport.isFit {
                 viewport.resetZoom()
                 return true
             }
@@ -1168,7 +1243,9 @@ final class AppState: ObservableObject {
         static let equal: UInt16 = 0x18
         static let minus: UInt16 = 0x1B
         static let n0: UInt16 = 0x1D
+        static let rightBracket: UInt16 = 0x1E
         static let u: UInt16 = 0x20
+        static let leftBracket: UInt16 = 0x21
         static let i: UInt16 = 0x22
         static let p: UInt16 = 0x23
         static let returnKey: UInt16 = 0x24
@@ -1299,6 +1376,17 @@ final class AppState: ObservableObject {
             case KeyCode.downArrow:
                 guard mode != .catalog, activePhoto != nil, !presets.isEmpty else { return false }
                 navigatePreset(delta: 1)
+                return true
+            case KeyCode.leftBracket, KeyCode.rightBracket:
+                guard mode == .edit && (isErasingObjects || isPaintingMask || isDodgeBurnActive) else { return false }
+                let delta: Double = (keyCode == KeyCode.rightBracket) ? 1 : -1
+                if isErasingObjects {
+                    eraseBrushSize = min(140, max(8, eraseBrushSize + delta * 8))
+                } else if isPaintingMask {
+                    maskBrushSize = min(140, max(8, maskBrushSize + delta * 8))
+                } else if isDodgeBurnActive {
+                    dodgeBurnBrushSize = min(100, max(5, dodgeBurnBrushSize + delta * 6))
+                }
                 return true
             default:
                 return false
@@ -2128,8 +2216,7 @@ final class AppState: ObservableObject {
         interactiveProxy = nil
         presetProxy = nil
         proxyPhotoID = nil
-        if !undoStack.isEmpty { undoStack.removeAll() }
-        if !redoStack.isEmpty { redoStack.removeAll() }
+        switchEditHistory(to: photoID)
         if !thumbStore.presetPreviews.isEmpty { thumbStore.presetPreviews.removeAll() }
         if !thumbStore.rsfnetPreviews.isEmpty { thumbStore.rsfnetPreviews.removeAll() }
         rsfnetFittedCache.removeAll()
@@ -2167,6 +2254,7 @@ final class AppState: ObservableObject {
             guard !Task.isCancelled, self.activePhotoID == photoID else { return }
 
             if !userModifiedDuringLoad {
+                reconcileEditHistory(photoID: photoID, saved: savedParams)
                 editParams = savedParams
                 lastCommittedParams = savedParams
                 lastPersisted = (photoID, savedParams)
@@ -2243,18 +2331,30 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Long side of the RAW working image: about what the canvas can show between the side panels,
+    /// so a Retina display gets real pixels instead of an enlarged 1800 px image.
+    static func proxyMaxDim(for screen: NSScreen?) -> Int {
+        guard let screen else { return 1800 }
+        return proxyMaxDim(screenPixelWidth: screen.frame.width * screen.backingScaleFactor)
+    }
+
+    nonisolated static func proxyMaxDim(screenPixelWidth: CGFloat) -> Int {
+        min(max(Int(screenPixelWidth * 0.8), 1800), 2880)
+    }
+
     private func scheduleRawUpgradeIfNeeded(for photo: PhotoItem) {
         guard photo.isRaw, self.mode != .catalog, fullRawLoadedPhotoID != photo.id else { return }
         let photoID = photo.id
         let path = photo.path
         let gen = previewGeneration
+        let maxDim = Self.proxyMaxDim(for: (NSApp as NSApplication?)?.mainWindow?.screen ?? NSScreen.main)
         rawUpgradeTask?.cancel()
         rawUpgradeTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(160))
             guard let self, !Task.isCancelled, self.activePhotoID == photoID, self.previewGeneration == gen else { return }
             let hq: (ManagedImage, ManagedImage, ManagedImage, CGImage?)? =
                 await Task.detached(priority: .utility) {
-                    guard let full = ManagedImage.load(path: path, maxDim: 1800, halfSizeRaw: true) else {
+                    guard let full = ManagedImage.load(path: path, maxDim: Int32(maxDim), halfSizeRaw: true) else {
                         return nil
                     }
                     let inter = full.resized(maxDim: 860) ?? full
@@ -2364,7 +2464,7 @@ final class AppState: ObservableObject {
     }
 
     func toggleBlemishSpot(_ spot: pc_heal_spot_t) {
-        guard let report = portraitReport else { return }
+        guard let report = framedPortraitReport else { return }
         PCHaptics.alignment()
         let removing = isBlemishSpotApplied(spot)
         armFilterWash(direction: removing ? -1.0 : 1.0)
@@ -2397,7 +2497,7 @@ final class AppState: ObservableObject {
     }
 
     func togglePortraitSuggestion(_ suggestion: PortraitSuggestion) {
-        guard let report = portraitReport else { return }
+        guard let report = framedPortraitReport else { return }
         PCHaptics.alignment()
         let removing = isPortraitSuggestionApplied(suggestion)
         armFilterWash(direction: removing ? -1.0 : 1.0)
@@ -2435,7 +2535,7 @@ final class AppState: ObservableObject {
     }
 
     func applyAllPortraitSuggestions() {
-        guard let report = portraitReport, !report.suggestions.isEmpty else { return }
+        guard let report = framedPortraitReport, !report.suggestions.isEmpty else { return }
         PCHaptics.alignment()
         armFilterWash(direction: 1.0)
         updateParams({ p in
@@ -3056,13 +3156,40 @@ final class AppState: ObservableObject {
         endHoverPreview()
         hoverPreviewCache.removeAll()
         userModifiedDuringLoad = true
-        mutate(&editParams)
+        let before = editParams
+        var params = before
+        mutate(&params)
+        params.followGeometry(from: before, photoSize: photoSize)
+        editParams = params
         scheduleRender(interactive: !commit)
         if commit {
             commitUndoSnapshot(syncSelection: syncSelection)
         } else {
             scheduleSave()
         }
+    }
+
+    /// The open photo without its crop
+    var photoSize: PhotoSize {
+        if proxyPhotoID == activePhotoID, let img = workingProxy ?? interactiveProxy { return img.size }
+        return activePhoto.map(\.uncroppedSize) ?? PhotoSize(3, 2)
+    }
+
+    /// Crop frame while it is being dragged; the caller commits when the drag ends
+    func dragCrop(to rect: CGRect) {
+        let before = editParams
+        var params = before
+        params.crop_x = Float(rect.minX)
+        params.crop_y = Float(rect.minY)
+        params.crop_w = Float(rect.width)
+        params.crop_h = Float(rect.height)
+        params.followGeometry(from: before, photoSize: photoSize)
+        editParams = params
+    }
+
+    /// Portrait findings where they are in the photo as cropped now
+    var framedPortraitReport: PortraitReport? {
+        portraitReport?.placed(in: editParams, photoSize: photoSize)
     }
 
     func applyDodgeBurnAt(nx: Float, ny: Float, commit: Bool = false) {
@@ -3119,51 +3246,161 @@ final class AppState: ObservableObject {
     func commitUndoSnapshot(syncSelection: Bool = true) {
         let prev = lastCommittedParams
         let cur = editParams
-        if !paramsRoughlyEqual(prev, cur) {
+        lastCommitAddedStep = !paramsRoughlyEqual(prev, cur)
+        if lastCommitAddedStep {
             undoStack.append(prev)
-            if undoStack.count > 40 { undoStack.removeFirst() }
+            let open = historyPhotoID
+            // A new edit replaces whatever had been undone, including its effect on other photos
+            batchSteps.removeAll { $0.photoID == open && $0.depth >= undoStack.count }
+            if undoStack.count > 40 {
+                undoStack.removeFirst()
+                for i in batchSteps.indices where batchSteps[i].photoID == open { batchSteps[i].depth -= 1 }
+                batchSteps.removeAll { $0.depth < 1 }
+            }
             redoStack.removeAll()
             lastCommittedParams = cur
             if syncSelection, selectedPhotoIDs.count > 1,
                let aid = activePhotoID, selectedPhotoIDs.contains(aid) {
                 let changed = cur.changedGroups(comparedTo: prev)
                 if changed.anySelected {
-                    propagateEditsToOtherSelected(from: cur, mask: changed, presetID: nil, presetAmount: nil)
+                    let sizes = photoSizes(of: selectedPhotoIDs)
+                    applyToOtherSelected { id, existing, preset in
+                        (existing.applying(from: cur, mask: changed, photoSize: sizes[id] ?? PhotoSize(3, 2)), preset)
+                    }
                 }
             }
         }
         scheduleSave()
     }
 
-    private func propagateEditsToOtherSelected(
-        from source: pc_edit_params_t,
-        mask: EditSyncMask,
-        presetID: Int64?,
-        presetAmount: Float?
+    /// Changes the other selected photos as part of the edit just committed to the open one
+    private func applyToOtherSelected(
+        completion: (@MainActor () -> Void)? = nil,
+        _ change: @escaping @Sendable (Int64, pc_edit_params_t, (id: Int64, amount: Float)) -> (pc_edit_params_t, (id: Int64, amount: Float))
     ) {
         let others = selectedPhotoIDs.subtracting(activePhotoID.map { [$0] } ?? [])
         guard !others.isEmpty else { return }
+        applyBatch(to: Array(others), recordStep: true, completion: completion, change)
+    }
+
+    /// Saves changed edits for several photos and remembers what each one had before.
+    /// Batches run one after another, so a quick undo always sees the finished batch.
+    private func applyBatch(
+        to ids: [Int64],
+        recordStep: Bool,
+        completion: (@MainActor () -> Void)? = nil,
+        _ change: @escaping @Sendable (Int64, pc_edit_params_t, (id: Int64, amount: Float)) -> (pc_edit_params_t, (id: Int64, amount: Float))
+    ) {
         let catalogRef = catalog
-        Task.detached(priority: .userInitiated) { [weak self] in
-            for id in others {
-                let (existing, existingPresetID, existingPresetAmt) = await catalogRef.loadEdits(photoID: id)
-                let merged = existing.applying(from: source, mask: mask)
-                catalogRef.saveEdits(
-                    photoID: id,
-                    params: merged,
-                    presetID: presetID ?? existingPresetID,
-                    presetAmount: presetAmount ?? existingPresetAmt
-                )
+        let previous = batchHistoryTask
+        let work = Task.detached(priority: .userInitiated) { () -> [BatchEdit] in
+            await previous?.value
+            var edits: [BatchEdit] = []
+            for id in ids {
+                let (existing, pid, amt) = await catalogRef.loadEdits(photoID: id)
+                let (merged, preset) = change(id, existing, (pid, amt))
+                catalogRef.saveEdits(photoID: id, params: merged, presetID: preset.id, presetAmount: preset.amount)
+                edits.append(BatchEdit(photoID: id, before: existing, after: merged,
+                                       beforePreset: (pid, amt), afterPreset: preset))
             }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                Task { await self.refreshCatalog() }
+            return edits
+        }
+        if recordStep, lastCommitAddedStep, let open = historyPhotoID {
+            batchSteps.append(BatchStep(photoID: open, depth: undoStack.count, work: work))
+        }
+        batchHistoryTask = Task { [weak self] in
+            let edits = await work.value
+            guard let self else { return }
+            for e in edits { self.recordExternalEdit(e.photoID, before: e.before, after: e.after) }
+            await self.refreshCatalog()
+            completion?()
+        }
+    }
+
+    /// Lets a photo changed from elsewhere undo that change once it is opened
+    private func recordExternalEdit(_ id: Int64, before: pc_edit_params_t, after: pc_edit_params_t) {
+        guard id != historyPhotoID, !paramsRoughlyEqual(before, after) else { return }
+        var h = editHistories[id] ?? EditHistory(undo: [], redo: [], current: before)
+        if !paramsRoughlyEqual(h.current, before) { h.undo.append(h.current) }
+        h.undo.append(before)
+        if h.undo.count > 40 { h.undo.removeFirst(h.undo.count - 40) }
+        h.redo = []
+        h.current = after
+        storeEditHistory(h, for: id)
+    }
+
+    private func storeEditHistory(_ history: EditHistory, for id: Int64) {
+        editHistories[id] = history
+        editHistoryOrder.removeAll { $0 == id }
+        editHistoryOrder.append(id)
+        while editHistoryOrder.count > 60 {
+            editHistories.removeValue(forKey: editHistoryOrder.removeFirst())
+        }
+    }
+
+    private func switchEditHistory(to photoID: Int64) {
+        guard historyPhotoID != photoID else { return }
+        if let old = historyPhotoID, !(undoStack.isEmpty && redoStack.isEmpty) {
+            storeEditHistory(EditHistory(undo: undoStack, redo: redoStack, current: lastCommittedParams), for: old)
+        }
+        historyPhotoID = photoID
+        let kept = editHistories.removeValue(forKey: photoID)
+        editHistoryOrder.removeAll { $0 == photoID }
+        undoStack = kept?.undo ?? []
+        redoStack = kept?.redo ?? []
+        lastCommittedParams = kept?.current ?? .makeDefault()
+    }
+
+    /// Edits saved since the history was put away (Sync, AI Magic, XMP…) become one more undo step
+    private func reconcileEditHistory(photoID: Int64, saved: pc_edit_params_t) {
+        guard historyPhotoID == photoID, !(undoStack.isEmpty && redoStack.isEmpty),
+              !paramsRoughlyEqual(lastCommittedParams, saved) else { return }
+        undoStack.append(lastCommittedParams)
+        redoStack = []
+        batchSteps.removeAll { $0.photoID == photoID && $0.depth >= undoStack.count }
+    }
+
+    /// Moves the photos of every batch step between two places in the open photo's history.
+    /// A photo edited since then keeps its newer edits.
+    private func moveBatchSteps(from old: Int, to new: Int) {
+        let undoing = new < old
+        let lower = min(old, new), upper = max(old, new)
+        var steps = batchSteps.filter { $0.photoID == historyPhotoID && $0.depth > lower && $0.depth <= upper }
+        guard !steps.isEmpty else { return }
+        steps.sort { undoing ? $0.depth > $1.depth : $0.depth < $1.depth }
+        let catalogRef = catalog
+        let previous = batchHistoryTask
+        batchHistoryTask = Task { [weak self] in
+            await previous?.value
+            var moved = Set<Int64>()
+            var kept = Set<Int64>()
+            for step in steps {
+                for e in await step.work.value {
+                    guard let self else { return }
+                    let (now, _, _) = await catalogRef.loadEdits(photoID: e.photoID)
+                    let (from, to) = undoing ? (e.after, e.before) : (e.before, e.after)
+                    guard self.paramsRoughlyEqual(now, from), e.photoID != self.activePhotoID else {
+                        kept.insert(e.photoID)
+                        continue
+                    }
+                    let preset = undoing ? e.beforePreset : e.afterPreset
+                    catalogRef.saveEdits(photoID: e.photoID, params: to, presetID: preset.id, presetAmount: preset.amount)
+                    self.recordExternalEdit(e.photoID, before: now, after: to)
+                    moved.insert(e.photoID)
+                }
             }
+            guard let self else { return }
+            await self.refreshCatalog()
+            kept.subtract(moved)
+            guard !(moved.isEmpty && kept.isEmpty) else { return }
+            self.flashStatus("\(undoing ? "Undid" : "Redid") the edit on \(moved.count) more photo(s)"
+                + (kept.isEmpty ? "" : " · \(kept.count) edited since then kept"))
         }
     }
 
     func undo() {
         guard let prev = undoStack.popLast() else { return }
+        moveBatchSteps(from: undoStack.count + 1, to: undoStack.count)
         PCHaptics.alignment()
         endHoverPreview()
         hoverPreviewCache.removeAll()
@@ -3176,6 +3413,7 @@ final class AppState: ObservableObject {
 
     func redo() {
         guard let next = redoStack.popLast() else { return }
+        moveBatchSteps(from: undoStack.count, to: undoStack.count + 1)
         PCHaptics.alignment()
         endHoverPreview()
         hoverPreviewCache.removeAll()
@@ -3216,6 +3454,7 @@ final class AppState: ObservableObject {
     func revertToHistoryIndex(_ index: Int) {
         let timeline = undoStack + [editParams] + redoStack.reversed()
         guard index >= 0 && index < timeline.count && index != undoStack.count else { return }
+        moveBatchSteps(from: undoStack.count, to: index)
         undoStack = Array(timeline[0..<index])
         editParams = timeline[index]
         lastCommittedParams = editParams
@@ -3231,89 +3470,512 @@ final class AppState: ObservableObject {
         scheduleSave()
     }
 
-    private func describeEditStep(from prev: pc_edit_params_t, to cur: pc_edit_params_t) -> String {
-        if cur.isIdentity { return "Reset" }
+    private func toolDisplayName(for flag: UInt32) -> String {
+        switch flag {
+        case UInt32(PC_TOOL_DEVELOP): return "Develop"
+        case UInt32(PC_TOOL_ENHANCE): return "Enhance"
+        case UInt32(PC_TOOL_CROP): return "Crop"
+        case UInt32(PC_TOOL_STRUCTURE): return "Structure"
+        case UInt32(PC_TOOL_COLOR): return "Color"
+        case UInt32(PC_TOOL_BW): return "B&W"
+        case UInt32(PC_TOOL_DETAILS): return "Details"
+        case UInt32(PC_TOOL_DENOISE): return "Denoise"
+        case UInt32(PC_TOOL_VIGNETTE): return "Vignette"
+        case UInt32(PC_TOOL_RELIGHT): return "Relight"
+        case UInt32(PC_TOOL_ATMOSPHERE): return "Atmosphere"
+        case UInt32(PC_TOOL_LANDSCAPE): return "Landscape"
+        case UInt32(PC_TOOL_SUNRAYS): return "Sunrays"
+        case UInt32(PC_TOOL_DRAMATIC): return "Dramatic"
+        case UInt32(PC_TOOL_GLOW): return "Glow"
+        case UInt32(PC_TOOL_MATTE): return "Matte"
+        case UInt32(PC_TOOL_HIGH_KEY): return "High Key"
+        case UInt32(PC_TOOL_MOOD): return "Mood"
+        case UInt32(PC_TOOL_TONING): return "Toning"
+        case UInt32(PC_TOOL_GRAIN): return "Grain"
+        case UInt32(PC_TOOL_SUPERCONTRAST): return "Supercontrast"
+        case UInt32(PC_TOOL_COLOR_HARMONY): return "Color Harmony"
+        case UInt32(PC_TOOL_DODGE_BURN): return "Dodge & Burn"
+        case UInt32(PC_TOOL_AI_RETOUCH): return "AI Retouch"
+        case UInt32(PC_TOOL_PORTRAIT): return "Portrait"
+        case UInt32(PC_TOOL_CALIBRATION): return "Calibration"
+        case UInt32(PC_TOOL_POINT_COLOR): return "Point Color"
+        case UInt32(PC_TOOL_MASKS): return "Masks"
+        case UInt32(PC_TOOL_LENS_BLUR): return "Lens Blur"
+        case UInt32(PC_TOOL_ERASE): return "GenErase"
+        case UInt32(PC_TOOL_AI_DENOISE): return "AI Denoise"
+        default: return "Tool"
+        }
+    }
 
-        if prev.lut_builtin_id != cur.lut_builtin_id || cString(prev.lut_path) != cString(cur.lut_path) {
-            if cur.lut_builtin_id > 0, let name = pc_lut_builtin_name(cur.lut_builtin_id) {
-                return String(cString: name)
-            }
-            return "Mood"
+    func describeEditStep(from prev: pc_edit_params_t, to cur: pc_edit_params_t) -> String {
+        func changed(_ a: Float, _ b: Float, eps: Float = 0.05) -> Bool {
+            abs(a - b) > eps
         }
 
-        // Detect single Develop slider change for concise label
-        var devChanges: [String] = []
-        if abs(prev.exposure - cur.exposure) > 0.005 { devChanges.append(String(format: "Exposure %+.2f", cur.exposure)) }
-        if abs(prev.contrast - cur.contrast) > 0.05 { devChanges.append(String(format: "Contrast %+.0f", cur.contrast)) }
-        if abs(prev.highlights - cur.highlights) > 0.05 { devChanges.append(String(format: "Highlights %+.0f", cur.highlights)) }
-        if abs(prev.shadows - cur.shadows) > 0.05 { devChanges.append(String(format: "Shadows %+.0f", cur.shadows)) }
-        if abs(prev.whites - cur.whites) > 0.05 { devChanges.append(String(format: "Whites %+.0f", cur.whites)) }
-        if abs(prev.blacks - cur.blacks) > 0.05 { devChanges.append(String(format: "Blacks %+.0f", cur.blacks)) }
-        if abs(prev.temperature - cur.temperature) > 0.05 { devChanges.append(String(format: "Temp %+.0f", cur.temperature)) }
-        if abs(prev.tint - cur.tint) > 0.05 { devChanges.append(String(format: "Tint %+.0f", cur.tint)) }
+        func bytesDiffer<T>(_ a: T, _ b: T) -> Bool {
+            withUnsafeBytes(of: a) { ab in
+                withUnsafeBytes(of: b) { bb in
+                    guard ab.count == bb.count else { return true }
+                    guard ab.count > 0, let ap = ab.baseAddress, let bp = bb.baseAddress else { return false }
+                    return memcmp(ap, bp, ab.count) != 0
+                }
+            }
+        }
 
         var changedTools: [String] = []
-        if !devChanges.isEmpty { changedTools.append(devChanges.count == 1 ? devChanges[0] : "Develop") }
-        if abs(prev.crop_x - cur.crop_x) > 0.002 || abs(prev.crop_y - cur.crop_y) > 0.002 ||
-            abs(prev.crop_w - cur.crop_w) > 0.002 || abs(prev.crop_h - cur.crop_h) > 0.002 ||
-            abs(prev.straighten - cur.straighten) > 0.05 || prev.rotate_steps != cur.rotate_steps ||
-            prev.flip_h != cur.flip_h || prev.flip_v != cur.flip_v {
-            changedTools.append("Crop")
+
+        // 1. GenErase
+        if cur.erase_stroke_count != prev.erase_stroke_count {
+            if cur.erase_stroke_count == 0 && prev.erase_stroke_count > 0 {
+                changedTools.append("GenErase · Clear")
+            } else if cur.erase_stroke_count < prev.erase_stroke_count {
+                changedTools.append("GenErase · Undo")
+            } else {
+                let added = cur.erase_stroke_count - prev.erase_stroke_count
+                changedTools.append("GenErase (+\(added))")
+            }
+        } else if cur.erase_stroke_count > 0 && bytesDiffer(prev.erase_strokes, cur.erase_strokes) {
+            changedTools.append("GenErase")
         }
-        if abs(prev.structure_amount - cur.structure_amount) > 0.05 || abs(prev.structure_boost - cur.structure_boost) > 0.05 {
+
+        // 2. Masks
+        if cur.mask_count > prev.mask_count {
+            let m = cur.maskLayer(at: Int(cur.mask_count) - 1)
+            let nm = cString(m.name)
+            changedTools.append("Add \(nm.isEmpty ? "Mask" : nm)")
+        } else if cur.mask_count < prev.mask_count {
+            changedTools.append("Remove Mask")
+        } else if cur.mask_count > 0 {
+            for i in 0..<Int(cur.mask_count) {
+                let pm = prev.maskLayer(at: i)
+                let cm = cur.maskLayer(at: i)
+                guard bytesDiffer(pm, cm) else { continue }
+                let nm = cString(cm.name)
+                let name = nm.isEmpty ? "Mask \(i + 1)" : nm
+
+                if pm.stroke_count != cm.stroke_count {
+                    if cm.stroke_count > pm.stroke_count && cm.stroke_count > 0 {
+                        let lastStroke = cm.maskStroke(at: Int(cm.stroke_count) - 1)
+                        changedTools.append("\(name) · \(lastStroke.erase != 0 ? "Erase" : "Brush")")
+                    } else {
+                        changedTools.append("\(name) · Brush")
+                    }
+                    continue
+                }
+                if pm.enabled != cm.enabled {
+                    changedTools.append("\(name) · \(cm.enabled != 0 ? "Show" : "Hide")")
+                    continue
+                }
+                if pm.inverted != cm.inverted {
+                    changedTools.append("\(name) · Invert")
+                    continue
+                }
+                if pm.combine_op != cm.combine_op {
+                    changedTools.append("\(name) · Combine")
+                    continue
+                }
+
+                var mDiffs: [String] = []
+                if changed(pm.exposure, cm.exposure, eps: 0.005) { mDiffs.append(String(format: "Exposure %+.2f", cm.exposure)) }
+                if changed(pm.contrast, cm.contrast) { mDiffs.append(String(format: "Contrast %+.0f", cm.contrast)) }
+                if changed(pm.highlights, cm.highlights) { mDiffs.append(String(format: "Highlights %+.0f", cm.highlights)) }
+                if changed(pm.shadows, cm.shadows) { mDiffs.append(String(format: "Shadows %+.0f", cm.shadows)) }
+                if changed(pm.temperature, cm.temperature) { mDiffs.append(String(format: "Temp %+.0f", cm.temperature)) }
+                if changed(pm.tint, cm.tint) { mDiffs.append(String(format: "Tint %+.0f", cm.tint)) }
+                if changed(pm.saturation, cm.saturation) { mDiffs.append(String(format: "Sat %+.0f", cm.saturation)) }
+                if changed(pm.structure, cm.structure) { mDiffs.append(String(format: "Structure %+.0f", cm.structure)) }
+                if changed(pm.sharpen, cm.sharpen) { mDiffs.append(String(format: "Sharpen %.0f", cm.sharpen)) }
+                if changed(pm.denoise, cm.denoise) { mDiffs.append(String(format: "Denoise %.0f", cm.denoise)) }
+                if changed(pm.opacity, cm.opacity) { mDiffs.append(String(format: "Opacity %.0f%%", cm.opacity)) }
+                if changed(pm.feather, cm.feather) { mDiffs.append(String(format: "Feather %.0f", cm.feather)) }
+                if changed(pm.range_min, cm.range_min, eps: 0.005) || changed(pm.range_max, cm.range_max, eps: 0.005) ||
+                    changed(pm.range_hue, cm.range_hue) || changed(pm.range_hue_width, cm.range_hue_width) {
+                    mDiffs.append("Range")
+                }
+                if changed(pm.x0, cm.x0, eps: 0.002) || changed(pm.y0, cm.y0, eps: 0.002) ||
+                    changed(pm.x1, cm.x1, eps: 0.002) || changed(pm.y1, cm.y1, eps: 0.002) ||
+                    changed(pm.rx, cm.rx, eps: 0.002) || changed(pm.ry, cm.ry, eps: 0.002) {
+                    mDiffs.append("Shape")
+                }
+                if mDiffs.count == 1 {
+                    changedTools.append("\(name) · \(mDiffs[0])")
+                } else {
+                    changedTools.append(name)
+                }
+            }
+        }
+
+        // 3. Lens Blur
+        let lensFocusChanged = changed(prev.lens_blur_focus_x, cur.lens_blur_focus_x, eps: 0.002) ||
+            changed(prev.lens_blur_focus_y, cur.lens_blur_focus_y, eps: 0.002) ||
+            changed(prev.lens_blur_focus_depth, cur.lens_blur_focus_depth, eps: 0.005)
+        var lensDiffs: [String] = []
+        if changed(prev.lens_blur_amount, cur.lens_blur_amount) {
+            lensDiffs.append("Lens Blur \(Int(cur.lens_blur_amount.rounded()))")
+        }
+        if changed(prev.lens_blur_focus_range, cur.lens_blur_focus_range) {
+            lensDiffs.append("Focus Range \(Int(cur.lens_blur_focus_range.rounded()))")
+        }
+        if changed(prev.lens_blur_bokeh_boost, cur.lens_blur_bokeh_boost) {
+            lensDiffs.append("Bokeh Boost \(Int(cur.lens_blur_bokeh_boost.rounded()))")
+        }
+        if lensFocusChanged {
+            changedTools.append("Lens Focus Point")
+        } else if lensDiffs.count == 1 {
+            changedTools.append(lensDiffs[0])
+        } else if lensDiffs.count > 1 {
+            changedTools.append("Lens Blur")
+        }
+
+        // 4. Portrait Retouch
+        var portraitDiffs: [String] = []
+        if prev.heal_spot_count != cur.heal_spot_count || bytesDiffer(prev.heal_spots, cur.heal_spots) {
+            portraitDiffs.append("Blemishes (\(cur.heal_spot_count))")
+        } else if changed(prev.portrait_blemish_amount, cur.portrait_blemish_amount) {
+            portraitDiffs.append("Blemishes \(Int(cur.portrait_blemish_amount.rounded()))")
+        }
+        if changed(prev.portrait_skin_smooth, cur.portrait_skin_smooth) {
+            portraitDiffs.append("Skin Smooth \(Int(cur.portrait_skin_smooth.rounded()))")
+        }
+        if changed(prev.portrait_eye_enhance, cur.portrait_eye_enhance) {
+            portraitDiffs.append("Eyes \(Int(cur.portrait_eye_enhance.rounded()))")
+        }
+        if changed(prev.portrait_undereye, cur.portrait_undereye) {
+            portraitDiffs.append("Under-Eye \(Int(cur.portrait_undereye.rounded()))")
+        }
+        if changed(prev.portrait_face_light, cur.portrait_face_light) {
+            portraitDiffs.append("Face Light \(Int(cur.portrait_face_light.rounded()))")
+        }
+        if portraitDiffs.count == 1 {
+            changedTools.append(portraitDiffs[0])
+        } else if portraitDiffs.count > 1 {
+            changedTools.append("Portrait Retouch")
+        }
+
+        // 5. AI Denoise
+        if changed(prev.ai_denoise_amount, cur.ai_denoise_amount) {
+            changedTools.append("AI Denoise \(Int(cur.ai_denoise_amount.rounded()))")
+        }
+
+        // 6. Camera Calibration
+        var calDiffs: [String] = []
+        if changed(prev.cal_shadow_tint, cur.cal_shadow_tint) { calDiffs.append(String(format: "Cal Shadow Tint %+.0f", cur.cal_shadow_tint)) }
+        if changed(prev.cal_red_hue, cur.cal_red_hue) { calDiffs.append(String(format: "Cal Red Hue %+.0f", cur.cal_red_hue)) }
+        if changed(prev.cal_red_sat, cur.cal_red_sat) { calDiffs.append(String(format: "Cal Red Sat %+.0f", cur.cal_red_sat)) }
+        if changed(prev.cal_green_hue, cur.cal_green_hue) { calDiffs.append(String(format: "Cal Green Hue %+.0f", cur.cal_green_hue)) }
+        if changed(prev.cal_green_sat, cur.cal_green_sat) { calDiffs.append(String(format: "Cal Green Sat %+.0f", cur.cal_green_sat)) }
+        if changed(prev.cal_blue_hue, cur.cal_blue_hue) { calDiffs.append(String(format: "Cal Blue Hue %+.0f", cur.cal_blue_hue)) }
+        if changed(prev.cal_blue_sat, cur.cal_blue_sat) { calDiffs.append(String(format: "Cal Blue Sat %+.0f", cur.cal_blue_sat)) }
+        if calDiffs.count == 1 {
+            changedTools.append(calDiffs[0])
+        } else if calDiffs.count > 1 {
+            changedTools.append("Calibration")
+        }
+
+        // 7. Point Color
+        var pointColorChanges: [String] = []
+        for i in 0..<Int(PC_MAX_POINT_COLORS) {
+            let pp = prev.pointColor(at: i)
+            let cp = cur.pointColor(at: i)
+            guard bytesDiffer(pp, cp) else { continue }
+            if pp.enabled == 0 && cp.enabled != 0 {
+                pointColorChanges.append("Point Color · Pick")
+            } else if pp.enabled != 0 && cp.enabled == 0 {
+                pointColorChanges.append("Point Color · Off")
+            } else if changed(pp.src_h, cp.src_h) || changed(pp.src_s, cp.src_s, eps: 0.005) || changed(pp.src_l, cp.src_l, eps: 0.005) {
+                pointColorChanges.append("Point Color · Pick")
+            } else {
+                var pcDiffs: [String] = []
+                if changed(pp.shift_h, cp.shift_h) { pcDiffs.append(String(format: "Hue %+.0f", cp.shift_h)) }
+                if changed(pp.shift_s, cp.shift_s) { pcDiffs.append(String(format: "Sat %+.0f", cp.shift_s)) }
+                if changed(pp.shift_l, cp.shift_l) { pcDiffs.append(String(format: "Lum %+.0f", cp.shift_l)) }
+                if changed(pp.range, cp.range) { pcDiffs.append(String(format: "Range %.0f", cp.range)) }
+                pointColorChanges.append(pcDiffs.count == 1 ? "Point Color · \(pcDiffs[0])" : "Point Color")
+            }
+        }
+        if !pointColorChanges.isEmpty {
+            changedTools.append(pointColorChanges.count == 1 ? pointColorChanges[0] : "Point Color")
+        }
+
+        // 8. Develop (Exposure, Curves, Sharpen, Noise Reduction, Optics, Transform)
+        var devChanges: [String] = []
+        if changed(prev.exposure, cur.exposure, eps: 0.005) { devChanges.append(String(format: "Exposure %+.2f", cur.exposure)) }
+        if changed(prev.contrast, cur.contrast) { devChanges.append(String(format: "Contrast %+.0f", cur.contrast)) }
+        if changed(prev.highlights, cur.highlights) { devChanges.append(String(format: "Highlights %+.0f", cur.highlights)) }
+        if changed(prev.shadows, cur.shadows) { devChanges.append(String(format: "Shadows %+.0f", cur.shadows)) }
+        if changed(prev.whites, cur.whites) { devChanges.append(String(format: "Whites %+.0f", cur.whites)) }
+        if changed(prev.blacks, cur.blacks) { devChanges.append(String(format: "Blacks %+.0f", cur.blacks)) }
+        if changed(prev.temperature, cur.temperature) { devChanges.append(String(format: "Temp %+.0f", cur.temperature)) }
+        if changed(prev.tint, cur.tint) { devChanges.append(String(format: "Tint %+.0f", cur.tint)) }
+        if bytesDiffer(prev.curve_rgb, cur.curve_rgb) || bytesDiffer(prev.curve_r, cur.curve_r) ||
+            bytesDiffer(prev.curve_g, cur.curve_g) || bytesDiffer(prev.curve_b, cur.curve_b) {
+            devChanges.append("Tone Curve")
+        }
+        if changed(prev.dev_sharpen, cur.dev_sharpen) || changed(prev.dev_sharpen_radius, cur.dev_sharpen_radius) ||
+            changed(prev.dev_sharpen_masking, cur.dev_sharpen_masking) {
+            devChanges.append("Sharpness \(Int(cur.dev_sharpen.rounded()))")
+        }
+        if changed(prev.dev_denoise_luma, cur.dev_denoise_luma) || changed(prev.dev_denoise_color, cur.dev_denoise_color) ||
+            changed(prev.dev_denoise_boost, cur.dev_denoise_boost) {
+            devChanges.append("Noise Reduction")
+        }
+        if prev.optics_auto_profile != cur.optics_auto_profile {
+            devChanges.append(cur.optics_auto_profile != 0 ? "Lens Profile On" : "Lens Profile Off")
+        } else if changed(prev.optics_distortion, cur.optics_distortion) || changed(prev.optics_devignette, cur.optics_devignette) ||
+            changed(prev.optics_vignette_midpoint, cur.optics_vignette_midpoint) || changed(prev.optics_ca, cur.optics_ca) ||
+            bytesDiffer(prev.optics_profile_name, cur.optics_profile_name) {
+            devChanges.append("Optics")
+        }
+        if changed(prev.transform_vertical, cur.transform_vertical) || changed(prev.transform_horizontal, cur.transform_horizontal) ||
+            changed(prev.transform_aspect, cur.transform_aspect) {
+            devChanges.append("Transform")
+        }
+        if !devChanges.isEmpty {
+            changedTools.append(devChanges.count == 1 ? devChanges[0] : "Develop")
+        }
+
+        // 9. Enhance
+        if changed(prev.accent, cur.accent) { changedTools.append(String(format: "Accent AI %.0f", cur.accent)) }
+        if changed(prev.sky_enhancer, cur.sky_enhancer) { changedTools.append(String(format: "Sky Enhancer %.0f", cur.sky_enhancer)) }
+
+        // 10. Crop & Geometry
+        let cropRectChanged = changed(prev.crop_x, cur.crop_x, eps: 0.002) || changed(prev.crop_y, cur.crop_y, eps: 0.002) ||
+            changed(prev.crop_w, cur.crop_w, eps: 0.002) || changed(prev.crop_h, cur.crop_h, eps: 0.002)
+        if prev.rotate_steps != cur.rotate_steps {
+            changedTools.append("Rotate")
+        } else if prev.flip_h != cur.flip_h || prev.flip_v != cur.flip_v {
+            changedTools.append("Flip")
+        } else if cropRectChanged {
+            changedTools.append("Crop")
+        } else if changed(prev.straighten, cur.straighten) {
+            changedTools.append(String(format: "Straighten %+.1f°", cur.straighten))
+        }
+
+        // 11. Structure
+        if changed(prev.structure_amount, cur.structure_amount) && !changed(prev.structure_boost, cur.structure_boost) {
+            changedTools.append(String(format: "Structure %+.0f", cur.structure_amount))
+        } else if changed(prev.structure_amount, cur.structure_amount) || changed(prev.structure_boost, cur.structure_boost) {
             changedTools.append("Structure")
         }
-        if abs(prev.saturation - cur.saturation) > 0.05 || abs(prev.vibrance - cur.vibrance) > 0.05 ||
-            abs(prev.remove_color_cast - cur.remove_color_cast) > 0.05 {
+
+        // 12. Color & HSL
+        var colorDiffs: [String] = []
+        if changed(prev.saturation, cur.saturation) { colorDiffs.append(String(format: "Saturation %+.0f", cur.saturation)) }
+        if changed(prev.vibrance, cur.vibrance) { colorDiffs.append(String(format: "Vibrance %+.0f", cur.vibrance)) }
+        if changed(prev.remove_color_cast, cur.remove_color_cast) { colorDiffs.append(String(format: "Color Cast %.0f", cur.remove_color_cast)) }
+        if bytesDiffer(prev.hsl_hue, cur.hsl_hue) || bytesDiffer(prev.hsl_sat, cur.hsl_sat) || bytesDiffer(prev.hsl_lum, cur.hsl_lum) {
+            colorDiffs.append("HSL")
+        }
+        if colorDiffs.count == 1 {
+            changedTools.append(colorDiffs[0])
+        } else if colorDiffs.count > 1 {
             changedTools.append("Color")
         }
-        if prev.bw_enabled != cur.bw_enabled { changedTools.append("B&W") }
-        if abs(prev.details_small - cur.details_small) > 0.05 || abs(prev.details_medium - cur.details_medium) > 0.05 ||
-            abs(prev.details_large - cur.details_large) > 0.05 || abs(prev.sharpen_amount - cur.sharpen_amount) > 0.05 {
+
+        // 13. Black & White
+        if prev.bw_enabled != cur.bw_enabled {
+            changedTools.append(cur.bw_enabled != 0 ? "B&W On" : "B&W Off")
+        } else if bytesDiffer(prev.bw_lum, cur.bw_lum) || bytesDiffer(prev.bw_sat, cur.bw_sat) {
+            changedTools.append("B&W Mix")
+        }
+
+        // 14. Details
+        if changed(prev.details_small, cur.details_small) || changed(prev.details_medium, cur.details_medium) ||
+            changed(prev.details_large, cur.details_large) || changed(prev.details_masking, cur.details_masking) ||
+            changed(prev.sharpen_amount, cur.sharpen_amount) || changed(prev.sharpen_radius, cur.sharpen_radius) ||
+            changed(prev.sharpen_masking, cur.sharpen_masking) {
             changedTools.append("Details")
         }
-        if abs(prev.denoise_luma - cur.denoise_luma) > 0.05 || abs(prev.denoise_color - cur.denoise_color) > 0.05 {
+
+        // 15. Denoise
+        if changed(prev.denoise_luma, cur.denoise_luma) || changed(prev.denoise_color, cur.denoise_color) ||
+            changed(prev.denoise_boost, cur.denoise_boost) {
             changedTools.append("Denoise")
         }
-        if abs(prev.dehaze - cur.dehaze) > 0.05 || abs(prev.golden_hour - cur.golden_hour) > 0.05 ||
-            abs(prev.foliage_enhancer - cur.foliage_enhancer) > 0.05 {
+
+        // 16. Landscape
+        if changed(prev.dehaze, cur.dehaze) && !changed(prev.golden_hour, cur.golden_hour) &&
+            !changed(prev.foliage_enhancer, cur.foliage_enhancer) && !changed(prev.foliage_hue, cur.foliage_hue) {
+            changedTools.append(String(format: "Dehaze %.0f", cur.dehaze))
+        } else if changed(prev.golden_hour, cur.golden_hour) && !changed(prev.dehaze, cur.dehaze) &&
+            !changed(prev.foliage_enhancer, cur.foliage_enhancer) && !changed(prev.foliage_hue, cur.foliage_hue) {
+            changedTools.append(String(format: "Golden Hour %.0f", cur.golden_hour))
+        } else if changed(prev.dehaze, cur.dehaze) || changed(prev.golden_hour, cur.golden_hour) ||
+            changed(prev.foliage_enhancer, cur.foliage_enhancer) || changed(prev.foliage_hue, cur.foliage_hue) {
             changedTools.append("Landscape")
         }
-        if abs(prev.vignette_amount - cur.vignette_amount) > 0.05 { changedTools.append("Vignette") }
-        if abs(prev.sun_amount - cur.sun_amount) > 0.05 { changedTools.append("Sunrays") }
-        if abs(prev.dramatic_amount - cur.dramatic_amount) > 0.05 { changedTools.append("Dramatic") }
-        if abs(prev.lut_amount - cur.lut_amount) > 0.05 { changedTools.append("Mood") }
-        if abs(prev.toning_highlights_sat - cur.toning_highlights_sat) > 0.05 || abs(prev.toning_shadows_sat - cur.toning_shadows_sat) > 0.05 {
+
+        // 17. Vignette
+        if changed(prev.vignette_amount, cur.vignette_amount) &&
+            !changed(prev.vignette_size, cur.vignette_size) && !changed(prev.vignette_roundness, cur.vignette_roundness) &&
+            !changed(prev.vignette_feather, cur.vignette_feather) && !changed(prev.vignette_inner_light, cur.vignette_inner_light) &&
+            !changed(prev.vignette_center_x, cur.vignette_center_x, eps: 0.002) && !changed(prev.vignette_center_y, cur.vignette_center_y, eps: 0.002) {
+            changedTools.append(String(format: "Vignette %+.0f", cur.vignette_amount))
+        } else if changed(prev.vignette_amount, cur.vignette_amount) || changed(prev.vignette_size, cur.vignette_size) ||
+            changed(prev.vignette_roundness, cur.vignette_roundness) || changed(prev.vignette_feather, cur.vignette_feather) ||
+            changed(prev.vignette_inner_light, cur.vignette_inner_light) ||
+            changed(prev.vignette_center_x, cur.vignette_center_x, eps: 0.002) || changed(prev.vignette_center_y, cur.vignette_center_y, eps: 0.002) {
+            changedTools.append("Vignette")
+        }
+
+        // 18. Sunrays
+        if changed(prev.sun_amount, cur.sun_amount) || changed(prev.sun_look, cur.sun_look) ||
+            changed(prev.sun_length, cur.sun_length) || changed(prev.sun_penetration, cur.sun_penetration) ||
+            changed(prev.sun_radius, cur.sun_radius) || changed(prev.sun_glow_radius, cur.sun_glow_radius) ||
+            changed(prev.sun_glow_amount, cur.sun_glow_amount) || changed(prev.sun_rays_number, cur.sun_rays_number) ||
+            changed(prev.sun_randomize, cur.sun_randomize) || changed(prev.sun_warmth, cur.sun_warmth) ||
+            changed(prev.sun_rays_warmth, cur.sun_rays_warmth) ||
+            changed(prev.sun_center_x, cur.sun_center_x, eps: 0.002) || changed(prev.sun_center_y, cur.sun_center_y, eps: 0.002) {
+            changedTools.append("Sunrays")
+        }
+
+        // 19. Dramatic
+        if changed(prev.dramatic_amount, cur.dramatic_amount) || changed(prev.dramatic_local_contrast, cur.dramatic_local_contrast) ||
+            changed(prev.dramatic_brightness, cur.dramatic_brightness) || changed(prev.dramatic_saturation, cur.dramatic_saturation) {
+            changedTools.append("Dramatic")
+        }
+
+        // 20. Mood / 3D LUT
+        let lutChanged = prev.lut_builtin_id != cur.lut_builtin_id || cString(prev.lut_path) != cString(cur.lut_path)
+        if lutChanged || changed(prev.lut_amount, cur.lut_amount) ||
+            changed(prev.lut_contrast, cur.lut_contrast) || changed(prev.lut_saturation, cur.lut_saturation) {
+            if cur.lut_builtin_id > 0, let name = pc_lut_builtin_name(cur.lut_builtin_id) {
+                changedTools.append(String(cString: name))
+            } else {
+                changedTools.append("Mood")
+            }
+        }
+
+        // 21. Split Toning
+        if changed(prev.toning_amount, cur.toning_amount) || changed(prev.toning_highlights_hue, cur.toning_highlights_hue) ||
+            changed(prev.toning_highlights_sat, cur.toning_highlights_sat) || changed(prev.toning_shadows_hue, cur.toning_shadows_hue) ||
+            changed(prev.toning_shadows_sat, cur.toning_shadows_sat) || changed(prev.toning_balance, cur.toning_balance) {
             changedTools.append("Toning")
         }
-        if abs(prev.matte_amount - cur.matte_amount) > 0.05 { changedTools.append("Matte") }
-        if abs(prev.glow_amount - cur.glow_amount) > 0.05 { changedTools.append("Glow") }
-        if abs(prev.grain_amount - cur.grain_amount) > 0.05 { changedTools.append("Grain") }
-        if abs(prev.atmosphere_amount - cur.atmosphere_amount) > 0.05 { changedTools.append("Atmosphere") }
-        if abs(prev.highkey_amount - cur.highkey_amount) > 0.05 { changedTools.append("High Key") }
-        if abs(prev.relight_near - cur.relight_near) > 0.05 || abs(prev.relight_far - cur.relight_far) > 0.05 {
+
+        // 22. Matte
+        if changed(prev.matte_amount, cur.matte_amount) &&
+            !changed(prev.matte_fade, cur.matte_fade) && !changed(prev.matte_contrast, cur.matte_contrast) &&
+            !changed(prev.matte_vividness, cur.matte_vividness) && !changed(prev.matte_tone_range, cur.matte_tone_range) &&
+            !changed(prev.matte_tone_hue, cur.matte_tone_hue) && !changed(prev.matte_tone_sat, cur.matte_tone_sat) {
+            changedTools.append(String(format: "Matte %.0f", cur.matte_amount))
+        } else if changed(prev.matte_amount, cur.matte_amount) || changed(prev.matte_fade, cur.matte_fade) ||
+            changed(prev.matte_contrast, cur.matte_contrast) || changed(prev.matte_vividness, cur.matte_vividness) ||
+            changed(prev.matte_tone_range, cur.matte_tone_range) || changed(prev.matte_tone_hue, cur.matte_tone_hue) ||
+            changed(prev.matte_tone_sat, cur.matte_tone_sat) {
+            changedTools.append("Matte")
+        }
+
+        // 23. Glow
+        if changed(prev.glow_amount, cur.glow_amount) &&
+            prev.glow_type == cur.glow_type && !changed(prev.glow_softness, cur.glow_softness) &&
+            !changed(prev.glow_brightness, cur.glow_brightness) && !changed(prev.glow_contrast, cur.glow_contrast) &&
+            !changed(prev.glow_warmth, cur.glow_warmth) {
+            changedTools.append(String(format: "Glow %.0f", cur.glow_amount))
+        } else if prev.glow_type != cur.glow_type || changed(prev.glow_amount, cur.glow_amount) ||
+            changed(prev.glow_softness, cur.glow_softness) || changed(prev.glow_brightness, cur.glow_brightness) ||
+            changed(prev.glow_contrast, cur.glow_contrast) || changed(prev.glow_warmth, cur.glow_warmth) {
+            changedTools.append("Glow")
+        }
+
+        // 24. Grain
+        if changed(prev.grain_amount, cur.grain_amount) &&
+            !changed(prev.grain_size, cur.grain_size) && !changed(prev.grain_roughness, cur.grain_roughness) {
+            changedTools.append(String(format: "Grain %.0f", cur.grain_amount))
+        } else if changed(prev.grain_amount, cur.grain_amount) || changed(prev.grain_size, cur.grain_size) ||
+            changed(prev.grain_roughness, cur.grain_roughness) {
+            changedTools.append("Grain")
+        }
+
+        // 25. Atmosphere
+        if prev.atmosphere_mode != cur.atmosphere_mode || changed(prev.atmosphere_amount, cur.atmosphere_amount) ||
+            changed(prev.atmosphere_depth, cur.atmosphere_depth) || changed(prev.atmosphere_lightness, cur.atmosphere_lightness) {
+            changedTools.append("Atmosphere")
+        }
+
+        // 26. High Key
+        if changed(prev.highkey_amount, cur.highkey_amount) || changed(prev.highkey_standard, cur.highkey_standard) ||
+            changed(prev.highkey_dynamic, cur.highkey_dynamic) || changed(prev.highkey_blacks, cur.highkey_blacks) ||
+            changed(prev.highkey_glow, cur.highkey_glow) || changed(prev.highkey_saturation, cur.highkey_saturation) ||
+            changed(prev.highkey_contrast, cur.highkey_contrast) {
+            changedTools.append("High Key")
+        }
+
+        // 27. Relight
+        if changed(prev.relight_near, cur.relight_near) || changed(prev.relight_far, cur.relight_far) ||
+            changed(prev.relight_depth, cur.relight_depth) || changed(prev.relight_dehalo, cur.relight_dehalo) ||
+            changed(prev.relight_warmth_near, cur.relight_warmth_near) || changed(prev.relight_warmth_far, cur.relight_warmth_far) {
             changedTools.append("Relight")
         }
-        if abs(prev.sc_highlights - cur.sc_highlights) > 0.05 || abs(prev.sc_midtones - cur.sc_midtones) > 0.05 ||
-            abs(prev.sc_shadows - cur.sc_shadows) > 0.05 {
+
+        // 28. Supercontrast
+        if changed(prev.sc_highlights, cur.sc_highlights) || changed(prev.sc_highlights_balance, cur.sc_highlights_balance) ||
+            changed(prev.sc_midtones, cur.sc_midtones) || changed(prev.sc_midtones_balance, cur.sc_midtones_balance) ||
+            changed(prev.sc_shadows, cur.sc_shadows) || changed(prev.sc_shadows_balance, cur.sc_shadows_balance) {
             changedTools.append("Supercontrast")
         }
-        if abs(prev.ch_brilliance - cur.ch_brilliance) > 0.05 || abs(prev.ch_warmth - cur.ch_warmth) > 0.05 {
+
+        // 29. Color Harmony
+        if changed(prev.ch_brilliance, cur.ch_brilliance) || changed(prev.ch_warmth, cur.ch_warmth) ||
+            changed(prev.ch_contrast_amount, cur.ch_contrast_amount) || changed(prev.ch_contrast_hue, cur.ch_contrast_hue) ||
+            changed(prev.ch_split_warm, cur.ch_split_warm) || changed(prev.ch_split_cool, cur.ch_split_cool) ||
+            bytesDiffer(prev.ch_bal_sh, cur.ch_bal_sh) || bytesDiffer(prev.ch_bal_mid, cur.ch_bal_mid) ||
+            bytesDiffer(prev.ch_bal_hi, cur.ch_bal_hi) {
             changedTools.append("Color Harmony")
         }
-        if prev.dodge_burn_count != cur.dodge_burn_count { changedTools.append("Dodge & Burn") }
-        if prev.rsfnet_style != cur.rsfnet_style || abs(prev.rsfnet_amount - cur.rsfnet_amount) > 0.5 {
+
+        // 30. Dodge & Burn
+        if prev.dodge_burn_count != cur.dodge_burn_count || changed(prev.dodge_burn_amount, cur.dodge_burn_amount) ||
+            bytesDiffer(prev.dodge_burn_strokes, cur.dodge_burn_strokes) {
+            changedTools.append("Dodge & Burn")
+        }
+
+        // 31. AI Retouch
+        if prev.rsfnet_style != cur.rsfnet_style || changed(prev.rsfnet_amount, cur.rsfnet_amount, eps: 0.5) {
             if let st = RSFNetStyle(rawValue: cur.rsfnet_style), cur.rsfnet_amount > 0.01 {
-                changedTools.append("\(st.title)")
+                if prev.rsfnet_style == cur.rsfnet_style {
+                    changedTools.append("\(st.title) \(Int(cur.rsfnet_amount.rounded()))%")
+                } else {
+                    changedTools.append(st.title)
+                }
             } else {
                 changedTools.append("AI Retouch Off")
             }
         }
 
-        if changedTools.isEmpty { return "Edit" }
+        // 32. Preset Amount
+        if changedTools.isEmpty && changed(prev.preset_amount, cur.preset_amount, eps: 0.005) {
+            changedTools.append("Preset \(Int((cur.preset_amount * 100).rounded()))%")
+        }
+
+        // 33. Tool Visibility Toggle Fallback
+        if changedTools.isEmpty && prev.enabled_tools != cur.enabled_tools {
+            let diff = prev.enabled_tools ^ cur.enabled_tools
+            var bits: [UInt32] = []
+            for shift in 0..<32 {
+                let bit = UInt32(1) << shift
+                if (diff & bit) != 0 { bits.append(bit) }
+            }
+            if bits.count == 1 {
+                let bit = bits[0]
+                let verb = (cur.enabled_tools & bit) != 0 ? "Enable" : "Disable"
+                changedTools.append("\(verb) \(toolDisplayName(for: bit))")
+            } else {
+                changedTools.append("Toggle Tools")
+            }
+        }
+
+        if cur.isIdentity && !prev.isIdentity {
+            if changedTools.count == 1 && changedTools[0] == "Remove Mask" {
+                return "Remove Mask"
+            }
+            return "Reset"
+        }
+
+        if changedTools.isEmpty { return "Adjust" }
         if changedTools.count == 1 { return changedTools[0] }
         if changedTools.count == 2 { return "\(changedTools[0]), \(changedTools[1])" }
-        return activePresetID != 0 ? activePresetName : "Multiple (\(changedTools.count))"
+        return "\(changedTools[0]), \(changedTools[1]) +\(changedTools.count - 2)"
     }
 
     func copyAdjustments(fromPhotoID explicitID: Int64? = nil) {
@@ -3370,29 +4032,21 @@ final class AppState: ObservableObject {
         let clipPresetID = clipboardPresetID
         let clipPresetAmt = clipboardPresetAmount
         let others = targets.subtracting(activePhotoID.map { [$0] } ?? [])
-        if !others.isEmpty {
-            let catalogRef = catalog
-            Task.detached(priority: .userInitiated) { [weak self] in
-                for id in others {
-                    let (existing, _, _) = await catalogRef.loadEdits(photoID: id)
-                    let merged = existing.applying(from: clip, mask: mask)
-                    catalogRef.saveEdits(photoID: id, params: merged, presetID: clipPresetID, presetAmount: clipPresetAmt)
-                }
-                await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    Task { await self.refreshCatalog() }
-                }
-            }
-        }
         if let aid = activePhotoID, targets.contains(aid) {
             userModifiedDuringLoad = true
-            editParams = editParams.applying(from: clip, mask: mask)
+            editParams = editParams.applying(from: clip, mask: mask, photoSize: photoSize)
             activePresetID = clipPresetID
             presetAmount = clipPresetAmt
             activePresetBase = presets.first(where: { $0.id == clipPresetID })?.params
             armFilterWash(direction: 1.0)
             scheduleRender()
             commitUndoSnapshot(syncSelection: false)
+        }
+        if !others.isEmpty {
+            let sizes = photoSizes(of: others)
+            applyBatch(to: Array(others), recordStep: others.count < targets.count) { id, existing, _ in
+                (existing.applying(from: clip, mask: mask, photoSize: sizes[id] ?? PhotoSize(3, 2)), (clipPresetID, clipPresetAmt))
+            }
         }
         PCHaptics.alignment()
         flashTriageToast(
@@ -3401,6 +4055,10 @@ final class AppState: ObservableObject {
             colorName: "warm"
         )
         flashStatus("Applied style to \(targets.count) photo(s)")
+    }
+
+    private func photoSizes(of ids: Set<Int64>) -> [Int64: PhotoSize] {
+        Dictionary(photos.filter { ids.contains($0.id) }.map { ($0.id, $0.uncroppedSize) }, uniquingKeysWith: { a, _ in a })
     }
 
     func openSyncSheet() {
@@ -3443,7 +4101,7 @@ final class AppState: ObservableObject {
             var syncedCount = 0
             for item in targetItems {
                 let (existing, _, _) = await catalogRef.loadEdits(photoID: item.id)
-                var merged = existing.applying(from: sourceParams, mask: mask)
+                var merged = existing.applying(from: sourceParams, mask: mask, photoSize: item.uncroppedSize)
                 if matchExposure {
                     let targetLuma: Float?
                     if let cached = cachedMap[item.id] {
@@ -3460,6 +4118,7 @@ final class AppState: ObservableObject {
                     }
                 }
                 catalogRef.saveEdits(photoID: item.id, params: merged, presetID: 0, presetAmount: 1.0)
+                await self?.recordExternalEdit(item.id, before: existing, after: merged)
                 syncedCount += 1
             }
             let finalCount = syncedCount
@@ -3532,6 +4191,7 @@ final class AppState: ObservableObject {
         } else if let id = activePhotoID, proxyPhotoID == id, let last = lastPersisted, last.id == id,
                   !paramsRoughlyEqual(last.params, editParams) {
             persist(PendingSave(id: id, params: editParams, presetID: activePresetID, presetAmount: presetAmount))
+            updateEditedThumbnails()
         }
     }
 
@@ -3996,32 +4656,19 @@ final class AppState: ObservableObject {
             flushSave()
         }
         guard !others.isEmpty else { return }
-        let catalogRef = catalog
-        Task.detached(priority: .userInitiated) { [weak self] in
-            for id in others {
-                let (existing, existingPresetID, existingPresetAmt) = await catalogRef.loadEdits(photoID: id)
-                var p = existing
-                if let style {
-                    p.rsfnet_style = style.rawValue
-                    p.rsfnet_amount = clampedAmt
-                    p.enabled_tools |= UInt32(PC_TOOL_AI_RETOUCH)
-                    p.ai_sliders_applied = 0
-                    p.ai_base = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-                } else {
-                    p.rsfnet_style = Int32(PC_RSFNET_NONE)
-                    p.rsfnet_amount = 100
-                    p.ai_sliders_applied = 0
-                    p.ai_base = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
-                }
-                catalogRef.saveEdits(photoID: id, params: p, presetID: existingPresetID, presetAmount: existingPresetAmt)
-            }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                Task { await self.refreshCatalog() }
-                if includeActive {
-                    self.flashStatus("Applied '\(style?.title ?? "AI Retouch Off")' to \(photoIDs.count) photo(s)")
-                }
-            }
+        let styleValue = style?.rawValue
+        let message = "Applied '\(style?.title ?? "AI Retouch Off")' to \(photoIDs.count) photo(s)"
+        // Called for the rest of a selection when the open photo has just changed the same way
+        applyBatch(to: Array(others), recordStep: !includeActive, completion: { [weak self] in
+            if includeActive { self?.flashStatus(message) }
+        }) { _, existing, preset in
+            var p = existing
+            p.rsfnet_style = styleValue ?? Int32(PC_RSFNET_NONE)
+            p.rsfnet_amount = styleValue == nil ? 100 : clampedAmt
+            if styleValue != nil { p.enabled_tools |= UInt32(PC_TOOL_AI_RETOUCH) }
+            p.ai_sliders_applied = 0
+            p.ai_base = (0, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+            return (p, preset)
         }
     }
 
@@ -4064,10 +4711,20 @@ final class AppState: ObservableObject {
         vlmTask = Task { [weak self] in
             guard let self else { return }
             do {
+                var enrichedTelemetry = telemetry
+                let zonesTel = await Task.detached(priority: .userInitiated) { () -> VLMZonesTelemetry in
+                    let sid = UInt32.random(in: 1...UInt32.max)
+                    let alpha = SubjectMask.detect(in: workImg)
+                    SubjectMask.store(alpha, for: sid)
+                    let rep = workImg.analyzeZones(params: nil, subjectMaskID: alpha == nil ? 0 : sid)
+                    return VLMZonesTelemetry(rep)
+                }.value
+                enrichedTelemetry.zones = zonesTel
+
                 let plan = try await VLMRetouchWorker.shared.analyze(
                     image: workImg,
                     userPrompt: goal,
-                    telemetry: telemetry
+                    telemetry: enrichedTelemetry
                 ) { status in
                     Task { @MainActor [weak self] in
                         if self?.activePhotoID == photoID && self?.isRunningVLM == true {
@@ -4254,22 +4911,11 @@ final class AppState: ObservableObject {
         if selectedPhotoIDs.count > 1 {
             let others = selectedPhotoIDs.subtracting(activePhotoID.map { [$0] } ?? [])
             if !others.isEmpty {
-                let catalogRef = catalog
                 let presetID = preset.id
                 let presetParams = preset.params
-                let totalCount = selectedPhotoIDs.count
-                let presetName = preset.name
-                Task.detached(priority: .userInitiated) { [weak self] in
-                    for id in others {
-                        let (existing, _, _) = await catalogRef.loadEdits(photoID: id)
-                        let merged = existing.neutralPreservingGeometry.blended(with: presetParams, amount: amt)
-                        catalogRef.saveEdits(photoID: id, params: merged, presetID: presetID, presetAmount: amt)
-                    }
-                    await MainActor.run { [weak self] in
-                        guard let self else { return }
-                        Task { await self.refreshCatalog() }
-                        self.flashStatus("Applied '\(presetName)' to \(totalCount) photo(s)")
-                    }
+                let message = "Applied '\(preset.name)' to \(selectedPhotoIDs.count) photo(s)"
+                applyToOtherSelected(completion: { [weak self] in self?.flashStatus(message) }) { _, existing, _ in
+                    (existing.neutralPreservingGeometry.blended(with: presetParams, amount: amt), (presetID, amt))
                 }
             }
         }
@@ -4282,15 +4928,13 @@ final class AppState: ObservableObject {
             applyPreset(preset, amount: 1.0)
             flushSave()
         }
-        let cat = catalog
-        Task {
-            for id in others {
-                // Each photo keeps its own crop and rotation
-                let (existing, _, _) = await cat.loadEdits(photoID: id)
-                let merged = existing.neutralPreservingGeometry.blended(with: preset.params, amount: 1.0)
-                cat.saveEdits(photoID: id, params: merged, presetID: preset.id, presetAmount: 1.0)
+        let presetID = preset.id
+        let presetParams = preset.params
+        if !others.isEmpty {
+            // Each photo keeps its own crop and rotation
+            applyBatch(to: Array(others), recordStep: others.count < photoIDs.count) { _, existing, _ in
+                (existing.neutralPreservingGeometry.blended(with: presetParams, amount: 1.0), (presetID, 1.0))
             }
-            await refreshCatalog()
         }
         flashStatus("Applied '\(preset.name)' to \(photoIDs.count) photo(s)")
     }
@@ -4304,22 +4948,10 @@ final class AppState: ObservableObject {
         if commit {
             commitUndoSnapshot(syncSelection: false)
             if selectedPhotoIDs.count > 1 {
-                let others = selectedPhotoIDs.subtracting(activePhotoID.map { [$0] } ?? [])
-                if !others.isEmpty {
-                    let catalogRef = catalog
-                    let pid = activePresetID
-                    let amt = presetAmount
-                    Task.detached(priority: .userInitiated) { [weak self] in
-                        for id in others {
-                            let (existing, _, _) = await catalogRef.loadEdits(photoID: id)
-                            let merged = existing.neutralPreservingGeometry.blended(with: target, amount: amt)
-                            catalogRef.saveEdits(photoID: id, params: merged, presetID: pid, presetAmount: amt)
-                        }
-                        await MainActor.run { [weak self] in
-                            guard let self else { return }
-                            Task { await self.refreshCatalog() }
-                        }
-                    }
+                let pid = activePresetID
+                let amt = presetAmount
+                applyToOtherSelected { _, existing, _ in
+                    (existing.neutralPreservingGeometry.blended(with: target, amount: amt), (pid, amt))
                 }
             }
         } else {
@@ -5268,7 +5900,8 @@ final class AppState: ObservableObject {
                 self?.exportTotalCount = totalCount
             }
 
-            let maxConcurrent = min(4, max(2, ProcessInfo.processInfo.activeProcessorCount / 2))
+            let maxConcurrent = ExportSettings.concurrency(
+                largestPixelCount: targets.map { $0.width * $0.height }.max() ?? 0)
             var okCount = 0
             var completed = 0
             var exportedURLs: [URL] = []
@@ -5400,6 +6033,7 @@ final class AppState: ObservableObject {
         m.rx = 0.32; m.ry = 0.32
         m.range_min = 0.0; m.range_max = 1.0
         m.range_hue = 210; m.range_hue_width = 35
+        m.luma_use_base = (type == Int32(PC_MASK_LUMA_RANGE)) ? 1 : 0
         let label: String
         switch type {
         case Int32(PC_MASK_BRUSH): label = "Brush"
@@ -5432,67 +6066,69 @@ final class AppState: ObservableObject {
     }
 
     func computeSubjectMask(for maskID: UInt32) {
-        guard let src = workingProxy ?? interactiveProxy,
-              let cg = src.toCGImage(showClipping: false, showFocusMask: false) else {
+        guard let src = workingProxy ?? interactiveProxy else {
             flashStatus("No image loaded for subject mask")
             return
         }
         let photoID = activePhotoID
         flashStatus("Detecting subject...")
         Task.detached(priority: .userInitiated) { [weak self] in
-            var alphaBytes: [UInt8]?
-            var mw = 0, mh = 0
-            if #available(macOS 14.0, *) {
-                let req = VNGenerateForegroundInstanceMaskRequest()
-                let handler = VNImageRequestHandler(cgImage: cg, options: [:])
-                do {
-                    try handler.perform([req])
-                    if let obs = req.results?.first {
-                        let pb = try obs.generateScaledMaskForImage(forInstances: obs.allInstances, from: handler)
-                        CVPixelBufferLockBaseAddress(pb, .readOnly)
-                        defer { CVPixelBufferUnlockBaseAddress(pb, .readOnly) }
-                        mw = CVPixelBufferGetWidth(pb)
-                        mh = CVPixelBufferGetHeight(pb)
-                        let bpr = CVPixelBufferGetBytesPerRow(pb)
-                        let pf = CVPixelBufferGetPixelFormatType(pb)
-                        if let base = CVPixelBufferGetBaseAddress(pb), mw > 0, mh > 0 {
-                            var buf = [UInt8](repeating: 0, count: mw * mh)
-                            if pf == kCVPixelFormatType_OneComponent32Float {
-                                for y in 0..<mh {
-                                    let row = base.advanced(by: y * bpr).assumingMemoryBound(to: Float.self)
-                                    for x in 0..<mw {
-                                        buf[y * mw + x] = UInt8(max(0, min(255, Int(row[x] * 255.0 + 0.5))))
-                                    }
-                                }
-                            } else {
-                                for y in 0..<mh {
-                                    let row = base.advanced(by: y * bpr).assumingMemoryBound(to: UInt8.self)
-                                    for x in 0..<mw {
-                                        buf[y * mw + x] = row[x]
-                                    }
-                                }
-                            }
-                            alphaBytes = buf
-                        }
-                    }
-                } catch {
-                    alphaBytes = nil
-                }
-            }
-            let capturedAlpha = alphaBytes
-            let capturedW = mw
-            let capturedH = mh
+            let alpha = SubjectMask.detect(in: src)
+            SubjectMask.store(alpha, for: maskID)
             await MainActor.run { [weak self] in
                 guard let self, self.activePhotoID == photoID else { return }
-                if let alpha = capturedAlpha, capturedW > 0, capturedH > 0 {
-                    alpha.withUnsafeBufferPointer { ptr in
-                        pc_mask_set_ai_alpha(maskID, ptr.baseAddress, Int32(capturedW), Int32(capturedH))
+                self.scheduleRender(interactive: false)
+                if self.showMaskOverlay { self.refreshMaskOverlay() }
+                self.flashStatus(alpha == nil ? "No foreground subject detected" : "Subject mask ready")
+            }
+        }
+    }
+
+    func applyAutoLayers() {
+        guard let full = workingProxy ?? interactiveProxy else {
+            flashStatus("No image loaded for auto layers")
+            return
+        }
+        PCHaptics.tap()
+        let photoID = activePhotoID
+        let iso = activePhoto?.iso ?? 100
+        let face = framedPortraitReport?.face
+        let paramsSnap = editParams
+        flashStatus("Analyzing zones for auto layers...")
+
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let aligned = full.applyingGeometry(params: paramsSnap, applyCrop: true) ?? full
+            let subjectID = UInt32.random(in: 1...UInt32.max)
+            let alpha = SubjectMask.detect(in: full)
+            SubjectMask.store(alpha, for: subjectID)
+
+            var nextParams = paramsSnap
+            let report = aligned.generateAutoLayers(
+                iso: iso,
+                subjectMaskID: alpha == nil ? 0 : subjectID,
+                face: face,
+                params: &nextParams
+            )
+            let finalParams = nextParams
+            let summary = cString(report.summary)
+            let added = Int(report.layers_added)
+
+            await MainActor.run { [weak self] in
+                guard let self, self.activePhotoID == photoID else { return }
+                self.updateParams({ $0 = finalParams }, commit: true)
+                if added > 0 {
+                    var firstAuto: Int?
+                    for i in 0..<Int(self.editParams.mask_count) {
+                        if self.editParams.maskLayer(at: i).is_auto != 0 {
+                            firstAuto = i
+                            break
+                        }
                     }
-                    self.scheduleRender(interactive: false)
+                    self.activeMaskIndex = firstAuto ?? max(0, Int(self.editParams.mask_count) - 1)
                     if self.showMaskOverlay { self.refreshMaskOverlay() }
-                    self.flashStatus("Subject mask ready")
+                    self.flashTriageToast(icon: "wand.and.stars", text: "Auto Layers: \(summary)", colorName: "warm")
                 } else {
-                    self.flashStatus("No foreground subject detected")
+                    self.flashStatus("Photo already well balanced")
                 }
             }
         }
@@ -5502,15 +6138,20 @@ final class AppState: ObservableObject {
         guard showMaskOverlay,
               let idx = activeMaskIndex,
               idx >= 0, idx < Int(editParams.mask_count),
-              let src = workingProxy ?? interactiveProxy else {
+              let full = workingProxy ?? interactiveProxy else {
             maskOverlayImage = nil
             return
         }
         let paramsSnap = editParams
         let photoID = activePhotoID
+        let applyCrop = !isCropToolExpanded
         Task.detached(priority: .userInitiated) { [weak self] in
             var p = paramsSnap
+            // Masks belong to the photo as it is shown: rotated, cropped and lens-corrected
+            let src = full.applyingGeometry(params: p, applyCrop: applyCrop) ?? full
+            if !applyCrop { p.uncrop(photoSize: full.size) }
             var ovPtr: UnsafeMutablePointer<pc_rgba8_t>?
+            SubjectMask.prepare(&p, source: full)
             let st = pc_mask_render_overlay(src.ptr, &p, Int32(idx), &ovPtr)
             let cg: CGImage?
             if st == PC_OK, let valid = ovPtr {
@@ -5565,12 +6206,18 @@ final class AppState: ObservableObject {
             return
         }
         var prof = pc_lens_profile_t()
-        let st = photo.cameraMake.withCString { mk in
-            photo.cameraModel.withCString { md in
-                photo.lensModel.withCString { ln in
-                    pc_lens_match_profile(mk, md, ln, photo.focalLength, &prof)
+        // The camera's own data for this shot beats any lens table
+        var st = photo.path.withCString { pc_lens_read_embedded_profile($0, &prof) }
+        if st != PC_OK || prof.found == 0 {
+            st = photo.cameraMake.withCString { mk in
+                photo.cameraModel.withCString { md in
+                    photo.lensModel.withCString { ln in
+                        pc_lens_match_profile_ex(mk, md, ln, photo.focalLength, photo.aperture, &prof)
+                    }
                 }
             }
+        } else {
+            writeCString("\(photo.lensModel.isEmpty ? photo.cameraModel : photo.lensModel) · camera data", to: &prof.matched_name)
         }
         if st == PC_OK && prof.found != 0 {
             let name = cString(prof.matched_name)
@@ -5635,7 +6282,9 @@ final class AppState: ObservableObject {
                 )
             }
             await MainActor.run { [weak self] in
-                self?.flashStatus(st == PC_OK ? "Saved XMP sidecar" : "Failed to save XMP sidecar")
+                self?.flashStatus(st == PC_OK ? "Saved XMP sidecar"
+                    : st == PC_ERR_UNSUPPORTED ? "The existing .xmp file isn't in a known format, so it was left unchanged"
+                    : "Failed to save XMP sidecar")
             }
         }
     }

@@ -214,6 +214,16 @@ struct SidebarCounts: Equatable {
     var rejected = 0
 }
 
+/// Pixel size of an uncropped photo, at any scale
+struct PhotoSize: Sendable {
+    let width: Int32
+    let height: Int32
+    init(_ width: Int, _ height: Int) {
+        self.width = Int32(clamping: width)
+        self.height = Int32(clamping: height)
+    }
+}
+
 struct PhotoItem: Identifiable, Hashable {
     let id: Int64
     let path: String
@@ -260,6 +270,8 @@ struct PhotoItem: Identifiable, Hashable {
     var aiQualityBucket: String
     var aiBurstGroup: Int
     var aiIsBurstBest: Bool
+
+    var uncroppedSize: PhotoSize { width > 0 && height > 0 ? PhotoSize(width, height) : PhotoSize(3, 2) }
     var parentPhotoID: Int64 = 0
     var copyName: String = ""
 
@@ -708,6 +720,14 @@ struct ExportSettings {
         return url
     }
 
+    /// How many photos to export at once. A full-size photo with heavy edits needs about 125 bytes per pixel
+    /// (7 GB at 61 MP), and swapping is far slower than waiting. Each photo already uses every core.
+    static func concurrency(largestPixelCount: Int,
+                            memory: UInt64 = ProcessInfo.processInfo.physicalMemory) -> Int {
+        let perPhoto = Double(max(largestPixelCount, 12_000_000)) * 125
+        return max(1, min(4, Int(Double(memory) * 0.6 / perPhoto)))
+    }
+
     mutating func apply(_ preset: ExportPreset) {
         format = preset.format
         quality = preset.quality
@@ -775,6 +795,7 @@ extension pc_edit_params_t {
             dev_denoise_luma = 0; dev_denoise_color = 0; dev_denoise_boost = 0
             optics_distortion = 0; optics_devignette = 0; optics_vignette_midpoint = d.optics_vignette_midpoint; optics_ca = 0
             transform_vertical = 0; transform_horizontal = 0; transform_aspect = 0
+            hdr_fusion = 0
         case UInt32(PC_TOOL_ENHANCE):
             accent = d.accent; sky_enhancer = d.sky_enhancer
         case UInt32(PC_TOOL_CROP):
@@ -883,7 +904,8 @@ extension pc_edit_params_t {
             return nz(exposure) || nz(contrast) || nz(highlights) || nz(shadows) || nz(whites) || nz(blacks) || nz(temperature) || nz(tint) || curvesMoved ||
                 nz(dev_sharpen) || nz(dev_denoise_luma) || nz(dev_denoise_color) ||
                 nz(optics_distortion) || nz(optics_devignette) || nz(optics_ca) ||
-                nz(transform_vertical) || nz(transform_horizontal) || nz(transform_aspect)
+                nz(transform_vertical) || nz(transform_horizontal) || nz(transform_aspect) ||
+                nz(hdr_fusion)
         case UInt32(PC_TOOL_ENHANCE):
             return nz(accent) || nz(sky_enhancer)
         case UInt32(PC_TOOL_CROP):
@@ -1004,7 +1026,8 @@ extension pc_edit_params_t {
         self = p
     }
 
-    func applying(from src: pc_edit_params_t, mask: EditSyncMask) -> pc_edit_params_t {
+    /// `photoSize`: the uncropped photo these edits belong to; its proportions keep local edits in place when the crop changes
+    func applying(from src: pc_edit_params_t, mask: EditSyncMask, photoSize: PhotoSize = PhotoSize(3, 2)) -> pc_edit_params_t {
         var out = self
         func syncToolBit(_ flag: UInt32) {
             if (src.enabled_tools & flag) != 0 {
@@ -1217,6 +1240,7 @@ extension pc_edit_params_t {
             out.transform_aspect = src.transform_aspect
             syncToolBit(UInt32(PC_TOOL_CROP))
         }
+        out.followGeometry(from: self, photoSize: photoSize)
         if mask.dodgeAndBurn {
             out.dodge_burn_amount = src.dodge_burn_amount
             out.dodge_burn_count = src.dodge_burn_count
@@ -1263,6 +1287,23 @@ extension pc_edit_params_t {
             cropAndTransform: false,
             dodgeAndBurn: false
         )
+    }
+
+    // MARK: - Local edits stay on the photo
+
+    /// Call after changing crop, rotation or lens settings. `old` is the geometry the local edits were
+    /// placed in; nil when they are in coordinates of the whole photo.
+    mutating func followGeometry(from old: pc_edit_params_t?, photoSize: PhotoSize) {
+        if let old {
+            _ = withUnsafePointer(to: old) { pc_edit_params_follow_geometry(&self, $0, photoSize.width, photoSize.height) }
+        } else {
+            _ = pc_edit_params_follow_geometry(&self, nil, photoSize.width, photoSize.height)
+        }
+    }
+
+    /// Switches the crop off for display and moves local edits to match
+    mutating func uncrop(photoSize: PhotoSize) {
+        pc_edit_params_uncrop(&self, photoSize.width, photoSize.height)
     }
 
     // MARK: - Point Color / Mask / Erase Tuple Helpers
@@ -1346,6 +1387,22 @@ extension pc_edit_params_t {
     mutating func undoLastEraseStroke() {
         if erase_stroke_count > 0 {
             erase_stroke_count -= 1
+        }
+    }
+
+    func eraseStroke(at index: Int) -> pc_erase_stroke_t {
+        let idx = max(0, min(Int(PC_MAX_ERASE_STROKES) - 1, index))
+        return withUnsafeBytes(of: erase_strokes) { raw in
+            raw.bindMemory(to: pc_erase_stroke_t.self)[idx]
+        }
+    }
+}
+
+extension pc_mask_layer_t {
+    func maskStroke(at index: Int) -> pc_mask_stroke_t {
+        let idx = max(0, min(Int(PC_MAX_MASK_STROKES) - 1, index))
+        return withUnsafeBytes(of: strokes) { raw in
+            raw.bindMemory(to: pc_mask_stroke_t.self)[idx]
         }
     }
 }
@@ -1630,7 +1687,7 @@ enum AIEngine {
         for dir in candidates {
             // Any one model is enough: an open-licence install leaves the restricted files out.
             let markers = ["lut_models", "rsfnet", "adaptive_photo_mobile_int8_qdq.onnx",
-                           "image_adaptive_3dlut_classifier_srgb.onnx", "geoclip"]
+                           "image_adaptive_3dlut_classifier_srgb.onnx", "geoclip", "depth", "superres", "inpaint"]
             if markers.contains(where: { FileManager.default.fileExists(atPath: dir.appendingPathComponent($0).path) }) {
                 if dir.path.withCString({ pc_ai_init($0) }) == PC_OK {
                     return true
@@ -1725,6 +1782,7 @@ final class ManagedImage: @unchecked Sendable {
 
     var width: Int { Int(ptr.pointee.width) }
     var isLinear: Bool { ptr.pointee.is_linear != 0 }
+    var size: PhotoSize { PhotoSize(Int(ptr.pointee.width), Int(ptr.pointee.height)) }
     var height: Int { Int(ptr.pointee.height) }
 
     deinit {
@@ -1833,6 +1891,7 @@ final class ManagedImage: @unchecked Sendable {
     }
 
     func process(paramsPtr: UnsafePointer<pc_edit_params_t>, applyCrop: Bool) -> ManagedImage? {
+        SubjectMask.prepare(paramsPtr, source: self)
         var out: UnsafeMutablePointer<pc_image_t>?
         guard pc_process_image(ptr, paramsPtr, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
         return ManagedImage(valid)
@@ -1847,6 +1906,7 @@ final class ManagedImage: @unchecked Sendable {
     /// Fast path for slider drags; follow it with `process` for the exact result
     func processInteractive(params: pc_edit_params_t, applyCrop: Bool) -> ManagedImage? {
         withUnsafePointer(to: params) { pPtr in
+            SubjectMask.prepare(pPtr, source: self)
             var out: UnsafeMutablePointer<pc_image_t>?
             guard pc_process_image_interactive(ptr, pPtr, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
             return ManagedImage(valid)
@@ -1859,6 +1919,30 @@ final class ManagedImage: @unchecked Sendable {
             guard pc_image_apply_geometry_only(ptr, pPtr, applyCrop ? 1 : 0, &out) == PC_OK, let valid = out else { return nil }
             return ManagedImage(valid)
         }
+    }
+
+    func analyzeZones(params: pc_edit_params_t? = nil, subjectMaskID: UInt32 = 0) -> pc_auto_layers_report_t {
+        var report = pc_auto_layers_report_t()
+        if let p = params {
+            withUnsafePointer(to: p) { pPtr in
+                _ = pc_analyze_zones(ptr, pPtr, subjectMaskID, &report)
+            }
+        } else {
+            _ = pc_analyze_zones(ptr, nil, subjectMaskID, &report)
+        }
+        return report
+    }
+
+    func generateAutoLayers(iso: Int, subjectMaskID: UInt32, face: pc_face_geom_t?, params: inout pc_edit_params_t) -> pc_auto_layers_report_t {
+        var report = pc_auto_layers_report_t()
+        if let f = face {
+            withUnsafePointer(to: f) { fPtr in
+                _ = pc_auto_generate_layers(ptr, Int32(iso), subjectMaskID, fPtr, &params, &report)
+            }
+        } else {
+            _ = pc_auto_generate_layers(ptr, Int32(iso), subjectMaskID, nil, &params, &report)
+        }
+        return report
     }
 
     func renderTileCGImage(
@@ -2185,6 +2269,13 @@ final class CatalogBridge: @unchecked Sendable {
         queue.sync {}
     }
 
+    /// Asynchronously waits until every write queued so far (including dropEditedThumb) has finished
+    func waitForPendingWritesAsync() async {
+        await withCheckedContinuation { cont in
+            queue.async { cont.resume() }
+        }
+    }
+
     func createVirtualCopy(photoID: Int64, copyName: String? = nil) async -> Int64? {
         await withCheckedContinuation { cont in
             queue.async { [weak self] in
@@ -2217,18 +2308,26 @@ final class CatalogBridge: @unchecked Sendable {
         let rev = editRevision(photo.id)
         let (params, _, _) = await loadEdits(photoID: photo.id)
         guard !params.isIdentity,
-              let src = ManagedImage.load(path: photo.thumbPath, maxDim: 0, halfSizeRaw: false),
-              let out = src.process(params: params, applyCrop: true) else { return false }
+              let src = ManagedImage.load(path: photo.thumbPath, maxDim: 0, halfSizeRaw: false) else { return false }
+        var p = params
+        SubjectMask.prepare(&p, source: src)
+        guard let out = src.process(params: p, applyCrop: true) else { return false }
         let opts = pc_export_options_t(
             format: Int32(PC_EXPORT_JPEG), quality: 86, bit_depth: 8,
             resize_mode: Int32(PC_RESIZE_NONE), resize_value: 0, color_space: Int32(PC_CS_SRGB)
         )
         guard out.export(to: path, options: opts) == PC_OK else { return false }
-        ThumbnailCache.shared.remove(forPath: path)
         if editRevision(photo.id) != rev {
             // Edited again meanwhile: this render is already out of date
             try? FileManager.default.removeItem(atPath: path)
+            ThumbnailCache.shared.remove(forPath: path)
             return false
+        }
+        if let cg = out.toCGImage() {
+            let ns = NSImage(cgImage: cg, size: NSSize(width: cg.width, height: cg.height))
+            ThumbnailCache.shared.store(ns, forPath: path)
+        } else {
+            ThumbnailCache.shared.remove(forPath: path)
         }
         return true
     }

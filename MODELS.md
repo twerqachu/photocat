@@ -27,5 +27,6 @@ Pass `--open` to `./scripts/build_app.sh` to exclude models whose weights restri
 ## Runtime Paths
 
 - Bundled models: `PhotoCat.app/Contents/Resources/Models/` (or `Resources/Models/` when running via SwiftPM).
+- Downloaded release: the `.dmg` has no models inside. Put them in `~/Library/Application Support/PhotoCat/Models/` with the same subfolders as in the table (`lut_models/`, `geoclip/`, `depth/`, …) and restart the app. The retouch models are converted from the authors' checkpoints with `scripts/export_retouch_models.py`.
 - Optional large models (`lama.onnx`, `scunet_psnr.onnx`): `~/Library/Application Support/PhotoCat/ai_models/`.
 - Optional native VLM models (`Qwen3.5-4B` GGUF + `mmproj`): `~/Library/Application Support/PhotoCat/vlm_models/`.

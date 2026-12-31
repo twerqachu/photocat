@@ -235,6 +235,36 @@ static void pc_ensure_ai_columns(sqlite3 *db) {
     pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_ai_quality ON photos(ai_quality_bucket);");
 }
 
+static int64_t pc_scalar_int64(sqlite3 *db, const char *sql) {
+    sqlite3_stmt *stmt = NULL;
+    int64_t v = -1;
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, NULL) == SQLITE_OK && sqlite3_step(stmt) == SQLITE_ROW) {
+        v = sqlite3_column_int64(stmt, 0);
+    }
+    sqlite3_finalize(stmt);
+    return v;
+}
+
+/* Copies a catalog that has photos to "<catalog>.before-upgrade" (once). Without a copy there is no upgrade. */
+static pc_status_t pc_backup_before_upgrade(sqlite3 *db) {
+    const char *file = sqlite3_db_filename(db, "main");
+    if (!file || !file[0] || pc_scalar_int64(db, "SELECT COUNT(*) FROM photos;") <= 0) return PC_OK;
+    char path[1200];
+    if (snprintf(path, sizeof(path), "%s.before-upgrade", file) >= (int)sizeof(path)) return PC_ERR_DB;
+    struct stat sb;
+    if (stat(path, &sb) == 0) return PC_OK;
+    sqlite3_stmt *stmt = NULL;
+    int rc = sqlite3_prepare_v2(db, "VACUUM INTO ?1;", -1, &stmt, NULL);
+    if (rc == SQLITE_OK) {
+        sqlite3_bind_text(stmt, 1, path, -1, SQLITE_TRANSIENT);
+        rc = sqlite3_step(stmt);
+    }
+    sqlite3_finalize(stmt);
+    if (rc == SQLITE_DONE) return PC_OK;
+    remove(path); /* made by this call: it did not exist above */
+    return PC_ERR_DB;
+}
+
 static void pc_ensure_virtual_copy_columns(sqlite3 *db) {
     /* Rebuild photos table once if path has a single-column UNIQUE constraint so virtual copies share path */
     int needs_rebuild = 0;
@@ -249,8 +279,7 @@ static void pc_ensure_virtual_copy_columns(sqlite3 *db) {
         sqlite3_finalize(stmt);
     }
 
-    if (needs_rebuild) {
-        pc_exec_sql(db, "PRAGMA foreign_keys=OFF; BEGIN TRANSACTION;");
+    if (needs_rebuild && pc_backup_before_upgrade(db) == PC_OK) {
         const char *new_ddl =
             "CREATE TABLE photos_v2 ("
             "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -303,36 +332,41 @@ static void pc_ensure_virtual_copy_columns(sqlite3 *db) {
             "  copy_name TEXT DEFAULT '',"
             "  UNIQUE(path, copy_name)"
             ");";
-        if (pc_exec_sql(db, new_ddl) == PC_OK) {
-            const char *copy_sql =
-                "INSERT INTO photos_v2 ("
-                "  id, path, folder_path, filename, format_name, is_raw, width, height, file_size, mtime,"
-                "  camera_make, camera_model, lens_model, iso, exposure_time, aperture, focal_length, date_taken,"
-                "  rating, flag, is_favorite, is_edited, active_preset_id, preset_amount, edits_json, thumb_path, added_at,"
-                "  has_gps, gps_lat, gps_lon, geo_source, geo_confidence, location_country, location_city, location_label,"
-                "  ai_analyzed, ai_category, ai_tags, ai_lighting, ai_face_count, ai_eyes_closed,"
-                "  ai_sharpness, ai_aesthetic, ai_quality_bucket, ai_burst_group, ai_is_burst_best"
-                ") SELECT "
-                "  id, path, folder_path, filename, format_name, is_raw, width, height, file_size, mtime,"
-                "  camera_make, camera_model, lens_model, iso, exposure_time, aperture, focal_length, date_taken,"
-                "  rating, flag, is_favorite, is_edited, active_preset_id, preset_amount, edits_json, thumb_path, added_at,"
-                "  has_gps, gps_lat, gps_lon, geo_source, geo_confidence, location_country, location_city, location_label,"
-                "  ai_analyzed, ai_category, ai_tags, ai_lighting, ai_face_count, ai_eyes_closed,"
-                "  ai_sharpness, ai_aesthetic, ai_quality_bucket, ai_burst_group, ai_is_burst_best"
-                " FROM photos;";
-            if (pc_exec_sql(db, copy_sql) == PC_OK) {
-                pc_exec_sql(db, "DROP TABLE photos; ALTER TABLE photos_v2 RENAME TO photos;");
-                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder_path);");
-                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_added ON photos(added_at DESC);");
-                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_location ON photos(location_label);");
-                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_ai_category ON photos(ai_category);");
-                pc_exec_sql(db, "CREATE INDEX IF NOT EXISTS idx_photos_ai_quality ON photos(ai_quality_bucket);");
-                pc_exec_sql(db, "COMMIT;");
-            } else {
-                pc_exec_sql(db, "ROLLBACK;");
-            }
-        } else {
-            pc_exec_sql(db, "ROLLBACK;");
+        const char *copy_sql =
+            "INSERT INTO photos_v2 ("
+            "  id, path, folder_path, filename, format_name, is_raw, width, height, file_size, mtime,"
+            "  camera_make, camera_model, lens_model, iso, exposure_time, aperture, focal_length, date_taken,"
+            "  rating, flag, is_favorite, is_edited, active_preset_id, preset_amount, edits_json, thumb_path, added_at,"
+            "  has_gps, gps_lat, gps_lon, geo_source, geo_confidence, location_country, location_city, location_label,"
+            "  ai_analyzed, ai_category, ai_tags, ai_lighting, ai_face_count, ai_eyes_closed,"
+            "  ai_sharpness, ai_aesthetic, ai_quality_bucket, ai_burst_group, ai_is_burst_best"
+            ") SELECT "
+            "  id, path, folder_path, filename, format_name, is_raw, width, height, file_size, mtime,"
+            "  camera_make, camera_model, lens_model, iso, exposure_time, aperture, focal_length, date_taken,"
+            "  rating, flag, is_favorite, is_edited, active_preset_id, preset_amount, edits_json, thumb_path, added_at,"
+            "  has_gps, gps_lat, gps_lon, geo_source, geo_confidence, location_country, location_city, location_label,"
+            "  ai_analyzed, ai_category, ai_tags, ai_lighting, ai_face_count, ai_eyes_closed,"
+            "  ai_sharpness, ai_aesthetic, ai_quality_bucket, ai_burst_group, ai_is_burst_best"
+            " FROM photos;";
+        static const char *kIndexes =
+            "CREATE INDEX IF NOT EXISTS idx_photos_folder ON photos(folder_path);"
+            "CREATE INDEX IF NOT EXISTS idx_photos_added ON photos(added_at DESC);"
+            "CREATE INDEX IF NOT EXISTS idx_photos_location ON photos(location_label);"
+            "CREATE INDEX IF NOT EXISTS idx_photos_ai_category ON photos(ai_category);"
+            "CREATE INDEX IF NOT EXISTS idx_photos_ai_quality ON photos(ai_quality_bucket);";
+        /* All or nothing: any failed step leaves the old table exactly as it was */
+        pc_exec_sql(db, "PRAGMA foreign_keys=OFF;");
+        int64_t before = pc_scalar_int64(db, "SELECT COUNT(*) FROM photos;");
+        pc_status_t up = pc_exec_sql(db, "BEGIN IMMEDIATE;");
+        if (up == PC_OK) {
+            up = pc_exec_sql(db, new_ddl);
+            if (up == PC_OK) up = pc_exec_sql(db, copy_sql);
+            if (up == PC_OK && pc_scalar_int64(db, "SELECT COUNT(*) FROM photos_v2;") != before) up = PC_ERR_DB;
+            if (up == PC_OK) up = pc_exec_sql(db, "DROP TABLE photos;");
+            if (up == PC_OK) up = pc_exec_sql(db, "ALTER TABLE photos_v2 RENAME TO photos;");
+            if (up == PC_OK) up = pc_exec_sql(db, kIndexes);
+            if (up == PC_OK) up = pc_exec_sql(db, "COMMIT;");
+            if (up != PC_OK) pc_exec_sql(db, "ROLLBACK;");
         }
         pc_exec_sql(db, "PRAGMA foreign_keys=ON;");
     }

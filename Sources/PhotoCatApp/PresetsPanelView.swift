@@ -52,7 +52,7 @@ private struct AIModelPreviewCard: View, Equatable {
                     Text(style.shortLabel)
                         .lineLimit(1)
                         .minimumScaleFactor(0.8)
-                        .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                        .font(.system(size: 10, weight: .bold).monospacedDigit())
                         .foregroundColor(.white)
                         .padding(.horizontal, 4)
                         .padding(.vertical, 1.5)
@@ -107,6 +107,7 @@ struct RSFNetStyleStrip: View {
             },
             onHoverChange: { hovering in
                 if hovering {
+                    PCHaptics.scrollTick(minInterval: 0.075)
                     state.beginHoverPreview(rsfStyle: style)
                 } else {
                     state.endHoverPreview(matchingKey: "rsf:\(style.rawValue)")
@@ -176,7 +177,7 @@ struct RSFNetStyleStrip: View {
 
             if state.isRunningVLM && !state.vlmStatusText.isEmpty {
                 Text(state.vlmStatusText)
-                    .font(.system(size: 9.5))
+                    .font(.system(size: 10))
                     .foregroundColor(PCTheme.accentWarm)
                     .lineLimit(1)
             } else if let res = state.vlmResult {
@@ -187,7 +188,7 @@ struct RSFNetStyleStrip: View {
                             .foregroundColor(.white)
                             .lineLimit(1)
                         Text(res.baseModelBadge)
-                            .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                            .font(.system(size: 10, weight: .bold).monospacedDigit())
                             .foregroundColor(PCTheme.accentWarm)
                             .padding(.horizontal, 4.5)
                             .padding(.vertical, 1)
@@ -196,28 +197,30 @@ struct RSFNetStyleStrip: View {
                         Spacer()
                         if let ms = res.inference_ms {
                             Text(String(format: "%.1fs", ms / 1000.0))
-                                .font(.system(size: 8.5, design: .monospaced))
+                                .font(.system(size: 10).monospacedDigit())
                                 .foregroundColor(PCTheme.textMuted)
                         }
                         Button {
                             state.vlmResult = nil
                         } label: {
                             Image(systemName: "xmark")
-                                .font(.system(size: 8.5, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(PCTheme.textMuted)
                         }
+                        .accessibilityLabel("Dismiss")
+                        .help("Dismiss")
                         .buttonStyle(.plain)
                         .pointingHand()
                     }
                     if !res.diagnosis.isEmpty {
                         Text(res.diagnosis)
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 10))
                             .foregroundColor(PCTheme.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                     }
                     if !res.plan.isEmpty {
                         Text(res.plan)
-                            .font(.system(size: 9.5))
+                            .font(.system(size: 10))
                             .foregroundColor(PCTheme.textMuted)
                             .fixedSize(horizontal: false, vertical: true)
                     }
@@ -225,7 +228,7 @@ struct RSFNetStyleStrip: View {
                         HStack(spacing: 4) {
                             ForEach(notes, id: \.self) { note in
                                 Text("✓ \(note)")
-                                    .font(.system(size: 8.5, weight: .medium))
+                                    .font(.system(size: 10, weight: .medium))
                                     .foregroundColor(PCTheme.pickGreen)
                                     .padding(.horizontal, 5)
                                     .padding(.vertical, 1.5)
@@ -258,7 +261,7 @@ struct RSFNetStyleStrip: View {
                         } label: {
                             HStack(spacing: 5) {
                                 Image(systemName: othersOpen ? "chevron.down" : "chevron.right")
-                                    .font(.system(size: 8.5, weight: .semibold))
+                                    .font(.system(size: 10, weight: .semibold))
                                 Text("More looks")
                                     .font(.system(size: 10.5, weight: .medium))
                                 Text("non-commercial")
@@ -333,7 +336,7 @@ struct RSFNetStyleStrip: View {
                     .allowsHitTesting(isRetouchActive)
 
                     Text("\(Int(state.editParams.rsfnet_amount.rounded()))%")
-                        .font(.system(size: 10.5, weight: isRetouchActive ? .semibold : .regular, design: .monospaced))
+                        .font(.system(size: 10.5, weight: isRetouchActive ? .semibold : .regular).monospacedDigit())
                         .foregroundColor(isRetouchActive ? PCTheme.textPrimary : PCTheme.textMuted)
                         .frame(width: 32, alignment: .trailing)
                 }
@@ -373,6 +376,8 @@ struct PresetsSectionCard: View {
     @EnvironmentObject var thumbStore: PreviewThumbStore
     @Binding var isExpanded: Bool
     @State private var searchText = ""
+    @State private var isSearchOpen = false
+    @FocusState private var isSearchFocused: Bool
     @State private var selectedTab: PresetTab = .forThisPhoto
     @State private var collapsedCategories: Set<String> = []
 
@@ -434,7 +439,7 @@ struct PresetsSectionCard: View {
                             .foregroundColor(PCTheme.textPrimary)
                         if state.hasActiveLook {
                             Text(state.activePresetName)
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(PCTheme.accentWarm)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -443,7 +448,7 @@ struct PresetsSectionCard: View {
                                 .lineLimit(1)
                         } else if hasAI {
                             Text(RSFNetStyle(rawValue: state.editParams.rsfnet_style)?.shortLabel ?? "AI")
-                                .font(.system(size: 9.5, weight: .semibold))
+                                .font(.system(size: 10, weight: .semibold))
                                 .foregroundColor(PCTheme.accentWarm)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 2)
@@ -471,6 +476,8 @@ struct PresetsSectionCard: View {
                         .font(.system(size: 12.5))
                         .foregroundColor(PCTheme.textSecondary)
                 }
+                .accessibilityLabel("Import or export presets")
+                .help("Import or export presets")
                 .menuStyle(.borderlessButton)
                 .menuIndicator(.hidden)
                 .fixedSize()
@@ -487,6 +494,8 @@ struct PresetsSectionCard: View {
                         .frame(width: 18, height: 18)
                         .contentShape(Rectangle())
                 }
+                .accessibilityLabel(isExpanded ? "Collapse presets" : "Expand presets")
+                .help(isExpanded ? "Collapse presets" : "Expand presets")
                 .buttonStyle(.plain)
                 .pointingHand()
             }
@@ -511,6 +520,7 @@ struct PresetsSectionCard: View {
                             if state.editParams.rsfnet_style > 0 {
                                 let aiEnabled = state.editParams.isToolEnabled(UInt32(PC_TOOL_AI_RETOUCH))
                                 Button {
+                                    PCHaptics.tap()
                                     state.updateParams({ $0.toggleTool(UInt32(PC_TOOL_AI_RETOUCH)) }, commit: true)
                                 } label: {
                                     Image(systemName: aiEnabled ? "eye" : "eye.slash")
@@ -530,37 +540,12 @@ struct PresetsSectionCard: View {
 
                     PCHairline()
 
-                    // Compact Search bar
-                    HStack(spacing: 6) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.system(size: 11))
-                            .foregroundColor(PCTheme.textMuted)
-                        TextField("Search presets...", text: $searchText)
-                            .textFieldStyle(.plain)
-                            .font(.system(size: 11.5))
-                            .onSubmit { state.resignTextFocus() }
-                            .onExitCommand { state.resignTextFocus() }
-                        if !searchText.isEmpty {
-                            Button { searchText = "" } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 10))
-                                    .foregroundColor(PCTheme.textMuted)
-                            }
-                            .buttonStyle(.plain)
-                            .pointingHand()
-                        }
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 4.5)
-                    .background(PCTheme.canvasBg.opacity(0.65))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(PCTheme.borderSubtle, lineWidth: 1))
-
-                    // 4 compact pill tabs
+                    // 4 compact pill tabs + trailing search toggle
                     HStack(spacing: 2) {
                         ForEach(PresetTab.allCases) { tab in
                             let active = selectedTab == tab
                             Button {
+                                PCHaptics.tap()
                                 selectedTab = tab
                             } label: {
                                 Text(tab.rawValue)
@@ -577,10 +562,84 @@ struct PresetsSectionCard: View {
                             .buttonStyle(.plain)
                             .pointingHand()
                         }
+
+                        Button {
+                            PCHaptics.tap()
+                            withAnimation(.easeOut(duration: 0.14)) {
+                                if isSearchOpen {
+                                    isSearchOpen = false
+                                    searchText = ""
+                                    isSearchFocused = false
+                                    state.resignTextFocus()
+                                } else {
+                                    isSearchOpen = true
+                                    isSearchFocused = true
+                                }
+                            }
+                        } label: {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 10, weight: (isSearchOpen || !searchText.isEmpty) ? .semibold : .medium))
+                                .foregroundColor(!searchText.isEmpty ? PCTheme.accentWarm : (isSearchOpen ? .white : PCTheme.textMuted))
+                                .frame(width: 26)
+                                .padding(.vertical, 4)
+                                .background((isSearchOpen || !searchText.isEmpty) ? PCTheme.elevatedBg : Color.clear)
+                                .clipShape(RoundedRectangle(cornerRadius: 5))
+                                .contentShape(Rectangle())
+                        }
+                        .accessibilityLabel("Search presets")
+                        .help("Search presets")
+                        .buttonStyle(.plain)
+                        .pointingHand()
                     }
                     .padding(2)
                     .background(PCTheme.canvasBg.opacity(0.7))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
+
+                    if isSearchOpen || !searchText.isEmpty {
+                        HStack(spacing: 6) {
+                            Image(systemName: "magnifyingglass")
+                                .font(.system(size: 11))
+                                .foregroundColor(PCTheme.textMuted)
+                            TextField("Search presets...", text: $searchText)
+                                .textFieldStyle(.plain)
+                                .font(.system(size: 11.5))
+                                .focused($isSearchFocused)
+                                .onSubmit { state.resignTextFocus() }
+                                .onExitCommand {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        searchText = ""
+                                        isSearchOpen = false
+                                        isSearchFocused = false
+                                    }
+                                    state.resignTextFocus()
+                                }
+                            Button {
+                                if !searchText.isEmpty {
+                                    searchText = ""
+                                } else {
+                                    withAnimation(.easeOut(duration: 0.14)) {
+                                        isSearchOpen = false
+                                        isSearchFocused = false
+                                    }
+                                    state.resignTextFocus()
+                                }
+                            } label: {
+                                Image(systemName: "xmark.circle.fill")
+                                    .font(.system(size: 10))
+                                    .foregroundColor(PCTheme.textMuted)
+                            }
+                            .accessibilityLabel(!searchText.isEmpty ? "Clear search" : "Close search")
+                            .help(!searchText.isEmpty ? "Clear search" : "Close search")
+                            .buttonStyle(.plain)
+                            .pointingHand()
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 4.5)
+                        .background(PCTheme.canvasBg.opacity(0.65))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(PCTheme.borderSubtle, lineWidth: 1))
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
 
                     if selectedTab == .forThisPhoto {
                         let pills = state.scenePills
@@ -588,9 +647,11 @@ struct PresetsSectionCard: View {
                             HStack(spacing: 4) {
                                 ForEach(pills.prefix(4), id: \.self) { pill in
                                     Text(pill)
-                                        .font(.system(size: 9.5, weight: .medium))
+                                        .font(.system(size: 10, weight: .medium))
+                                        .lineLimit(1)
+                                        .minimumScaleFactor(0.9)
                                         .foregroundColor(PCTheme.accentWarm)
-                                        .padding(.horizontal, 6)
+                                        .padding(.horizontal, 5)
                                         .padding(.vertical, 2)
                                         .background(PCTheme.accentWarm.opacity(0.14))
                                         .clipShape(Capsule())
@@ -624,7 +685,7 @@ struct PresetsSectionCard: View {
                                         .font(.system(size: 10.5, weight: .medium))
                                     Spacer()
                                     Image(systemName: "chevron.right")
-                                        .font(.system(size: 9.5, weight: .semibold))
+                                        .font(.system(size: 10, weight: .semibold))
                                 }
                                 .foregroundColor(PCTheme.textSecondary)
                                 .padding(.horizontal, 8)
@@ -698,7 +759,7 @@ struct PresetsSectionCard: View {
                                 .frame(height: 20)
 
                                 Text("\(Int((state.presetAmount * 100).rounded()))%")
-                                    .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                    .font(.system(size: 10.5, weight: .semibold).monospacedDigit())
                                     .foregroundColor(PCTheme.textPrimary)
                                     .frame(width: 32, alignment: .trailing)
                             }
@@ -794,6 +855,7 @@ struct PresetsSectionCard: View {
                     onDelete: preset.isBuiltin ? nil : { state.deletePreset(preset) },
                     onHoverChange: { hovering in
                         if hovering {
+                            PCHaptics.scrollTick(minInterval: 0.075)
                             state.beginHoverPreview(preset: preset)
                         } else {
                             state.endHoverPreview(matchingKey: "preset:\(preset.id)")

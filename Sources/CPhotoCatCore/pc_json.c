@@ -252,7 +252,7 @@ static void sb_write_params_fields(pc_strbuf_t *sb, const pc_edit_params_t *p) {
     int dbc = pc_clampi(p->dodge_burn_count, 0, PC_MAX_DB_STROKES);
     for (int i = 0; i < dbc; i++) {
         const pc_db_stroke_t *s = &p->dodge_burn_strokes[i];
-        sb_appendf(sb, "%s[%.4f,%.4f,%.4f,%.4f]", i > 0 ? "," : "",
+        sb_appendf(sb, "%s[%.5f,%.5f,%.5f,%.4f]", i > 0 ? "," : "",
                    (double)s->x, (double)s->y, (double)s->radius, (double)s->strength);
     }
     sb_appendf(sb, "],");
@@ -304,25 +304,27 @@ static void sb_write_params_fields(pc_strbuf_t *sb, const pc_edit_params_t *p) {
     for (int i = 0; i < mcnt; i++) {
         const pc_mask_layer_t *m = &p->masks[i];
         sb_appendf(sb, "%s{\"id\":%u,\"enabled\":%d,\"type\":%d,\"inverted\":%d,\"combine_op\":%d,"
-                   "\"opacity\":%.3f,\"feather\":%.3f,\"x0\":%.4f,\"y0\":%.4f,\"x1\":%.4f,\"y1\":%.4f,"
-                   "\"rx\":%.4f,\"ry\":%.4f,\"range_min\":%.4f,\"range_max\":%.4f,"
+                   "\"opacity\":%.3f,\"feather\":%.3f,\"x0\":%.5f,\"y0\":%.5f,\"x1\":%.5f,\"y1\":%.5f,"
+                   "\"rx\":%.5f,\"ry\":%.5f,\"angle\":%.3f,\"range_min\":%.4f,\"range_max\":%.4f,"
                    "\"range_hue\":%.3f,\"range_hue_width\":%.3f,"
                    "\"exposure\":%.4f,\"contrast\":%.3f,\"highlights\":%.3f,\"shadows\":%.3f,"
                    "\"temperature\":%.3f,\"tint\":%.3f,\"saturation\":%.3f,\"structure\":%.3f,"
-                   "\"sharpen\":%.3f,\"denoise\":%.3f,\"name\":",
+                   "\"sharpen\":%.3f,\"denoise\":%.3f,\"whites\":%.3f,\"blacks\":%.3f,"
+                   "\"dehaze\":%.3f,\"vibrance\":%.3f,\"is_auto\":%d,\"luma_use_base\":%d,\"name\":",
                    i > 0 ? "," : "", m->id, m->enabled, m->type, m->inverted, m->combine_op,
                    (double)m->opacity, (double)m->feather, (double)m->x0, (double)m->y0,
-                   (double)m->x1, (double)m->y1, (double)m->rx, (double)m->ry,
+                   (double)m->x1, (double)m->y1, (double)m->rx, (double)m->ry, (double)m->angle,
                    (double)m->range_min, (double)m->range_max, (double)m->range_hue, (double)m->range_hue_width,
                    (double)m->exposure, (double)m->contrast, (double)m->highlights, (double)m->shadows,
                    (double)m->temperature, (double)m->tint, (double)m->saturation, (double)m->structure,
-                   (double)m->sharpen, (double)m->denoise);
+                   (double)m->sharpen, (double)m->denoise, (double)m->whites, (double)m->blacks,
+                   (double)m->dehaze, (double)m->vibrance, m->is_auto, m->luma_use_base);
         sb_append_json_str(sb, m->name);
         sb_appendf(sb, ",\"strokes\":[");
         int scnt = pc_clampi(m->stroke_count, 0, PC_MAX_MASK_STROKES);
         for (int j = 0; j < scnt; j++) {
             const pc_mask_stroke_t *ms = &m->strokes[j];
-            sb_appendf(sb, "%s[%.4f,%.4f,%.4f,%.3f,%d]", j > 0 ? "," : "",
+            sb_appendf(sb, "%s[%.5f,%.5f,%.5f,%.3f,%d]", j > 0 ? "," : "",
                        (double)ms->x, (double)ms->y, (double)ms->radius, (double)ms->feather, ms->erase);
         }
         sb_appendf(sb, "]}");
@@ -330,8 +332,8 @@ static void sb_write_params_fields(pc_strbuf_t *sb, const pc_edit_params_t *p) {
     sb_appendf(sb, "],");
 
     sb_appendf(sb, "\"lens_blur_amount\":%.4f,", (double)p->lens_blur_amount);
-    sb_appendf(sb, "\"lens_blur_focus_x\":%.4f,", (double)p->lens_blur_focus_x);
-    sb_appendf(sb, "\"lens_blur_focus_y\":%.4f,", (double)p->lens_blur_focus_y);
+    sb_appendf(sb, "\"lens_blur_focus_x\":%.5f,", (double)p->lens_blur_focus_x);
+    sb_appendf(sb, "\"lens_blur_focus_y\":%.5f,", (double)p->lens_blur_focus_y);
     sb_appendf(sb, "\"lens_blur_focus_depth\":%.4f,", (double)p->lens_blur_focus_depth);
     sb_appendf(sb, "\"lens_blur_focus_range\":%.4f,", (double)p->lens_blur_focus_range);
     sb_appendf(sb, "\"lens_blur_bokeh_boost\":%.4f,", (double)p->lens_blur_bokeh_boost);
@@ -340,7 +342,7 @@ static void sb_write_params_fields(pc_strbuf_t *sb, const pc_edit_params_t *p) {
     int ecnt = pc_clampi(p->erase_stroke_count, 0, PC_MAX_ERASE_STROKES);
     for (int i = 0; i < ecnt; i++) {
         const pc_erase_stroke_t *es = &p->erase_strokes[i];
-        sb_appendf(sb, "%s[%.4f,%.4f,%.4f]", i > 0 ? "," : "",
+        sb_appendf(sb, "%s[%.5f,%.5f,%.5f]", i > 0 ? "," : "",
                    (double)es->x, (double)es->y, (double)es->radius);
     }
     sb_appendf(sb, "],");
@@ -359,6 +361,7 @@ static void sb_write_params_fields(pc_strbuf_t *sb, const pc_edit_params_t *p) {
     sb_append_json_str(sb, p->optics_profile_name);
     sb_appendf(sb, ",");
 
+    sb_appendf(sb, "\"hdr_fusion\":%.4f,", (double)p->hdr_fusion);
     sb_appendf(sb, "\"preset_amount\":%.5f", (double)p->preset_amount);
 }
 
@@ -675,6 +678,7 @@ static int parse_params_object(const char **p, pc_edit_params_t *out) {
                                 else if (strcmp(mkey, "y1") == 0) m->y1 = mv;
                                 else if (strcmp(mkey, "rx") == 0) m->rx = mv;
                                 else if (strcmp(mkey, "ry") == 0) m->ry = mv;
+                                else if (strcmp(mkey, "angle") == 0) m->angle = mv;
                                 else if (strcmp(mkey, "range_min") == 0) m->range_min = mv;
                                 else if (strcmp(mkey, "range_max") == 0) m->range_max = mv;
                                 else if (strcmp(mkey, "range_hue") == 0) m->range_hue = mv;
@@ -689,6 +693,12 @@ static int parse_params_object(const char **p, pc_edit_params_t *out) {
                                 else if (strcmp(mkey, "structure") == 0) m->structure = mv;
                                 else if (strcmp(mkey, "sharpen") == 0) m->sharpen = mv;
                                 else if (strcmp(mkey, "denoise") == 0) m->denoise = mv;
+                                else if (strcmp(mkey, "whites") == 0) m->whites = mv;
+                                else if (strcmp(mkey, "blacks") == 0) m->blacks = mv;
+                                else if (strcmp(mkey, "dehaze") == 0) m->dehaze = mv;
+                                else if (strcmp(mkey, "vibrance") == 0) m->vibrance = mv;
+                                else if (strcmp(mkey, "is_auto") == 0) m->is_auto = (int)mdv;
+                                else if (strcmp(mkey, "luma_use_base") == 0) m->luma_use_base = (int)mdv;
                             } else {
                                 skip_json_value(p);
                             }
@@ -707,6 +717,7 @@ static int parse_params_object(const char **p, pc_edit_params_t *out) {
         } else if (parse_json_double(p, &dv)) {
             float v = (float)dv;
             if (strcmp(key, "exposure") == 0) out->exposure = v;
+            else if (strcmp(key, "hdr_fusion") == 0) out->hdr_fusion = v;
             else if (strcmp(key, "contrast") == 0) out->contrast = v;
             else if (strcmp(key, "highlights") == 0) out->highlights = v;
             else if (strcmp(key, "shadows") == 0) out->shadows = v;

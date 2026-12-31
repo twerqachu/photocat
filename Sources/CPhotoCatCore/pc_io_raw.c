@@ -342,6 +342,64 @@ static void pc_percentiles_linear_luma(const pc_image_t *img, int is_linear_scal
     if (out_p92) *out_p92 = exp2f(((float)b92 / 127.0f) * 10.0f - 9.0f);
 }
 
+/* LibRaw reports progress at the end of its pre-interpolation stage, when `image` holds the scaled mosaic.
+ * That is the place to demosaic it here, with LibRaw's own single-threaded step switched off. */
+typedef struct pc_raw_ahd {
+    libraw_data_t *lr;
+    float exp_shift;
+    int done;
+} pc_raw_ahd_t;
+
+typedef struct pc_raw_shift_ctx {
+    uint16_t (*image)[4];
+    int w;
+    float shift;
+} pc_raw_shift_ctx_t;
+
+static void pc_raw_shift_rows(int y0, int y1, void *arg) {
+    pc_raw_shift_ctx_t *c = (pc_raw_shift_ctx_t *)arg;
+    uint16_t *px = c->image[(size_t)y0 * (size_t)c->w];
+    size_t n = (size_t)(y1 - y0) * (size_t)c->w * 4;
+    for (size_t i = 0; i < n; i++) px[i] = (uint16_t)((float)px[i] * c->shift);
+}
+
+static int pc_raw_progress(void *data, enum LibRaw_progress stage, int iteration, int expected) {
+    pc_raw_ahd_t *a = (pc_raw_ahd_t *)data;
+    if (stage == LIBRAW_PROGRESS_PRE_INTERPOLATE && iteration + 1 == expected && !a->done) {
+        libraw_data_t *lr = a->lr;
+        /* LibRaw lowers the exposure between this point and the demosaic; the order matters for its rounding */
+        if (a->exp_shift > 0.0f) {
+            pc_raw_shift_ctx_t c = { lr->image, lr->sizes.iwidth, a->exp_shift };
+            pc_parallel_rows(lr->sizes.iheight, pc_raw_shift_rows, &c);
+            lr->color.data_maximum = (unsigned)((float)lr->color.data_maximum * a->exp_shift);
+            lr->color.maximum = (unsigned)((float)lr->color.maximum * a->exp_shift);
+        }
+        a->done = pc_demosaic_ahd(lr->image, lr->sizes.iwidth, lr->sizes.iheight,
+                                  lr->idata.filters, (const float (*)[4])lr->color.rgb_cam) == PC_OK;
+    }
+    return 0;
+}
+
+static int pc_raw_process(libraw_data_t *lr) {
+    pc_raw_ahd_t ahd = { lr, 0.0f, 0 };
+    int exp_correc = lr->params.exp_correc;
+    int bayer_rgb = !lr->params.half_size && lr->params.user_qual == 3 &&
+                    lr->idata.filters > 1000 && lr->idata.colors == 3 && !lr->params.four_color_rgb &&
+                    (!exp_correc || lr->params.exp_shift <= 1.0f);
+    if (bayer_rgb) {
+        if (exp_correc) ahd.exp_shift = lr->params.exp_shift;
+        lr->params.exp_correc = 0;
+        lr->params.no_interpolation = 1;
+        libraw_set_progress_handler(lr, pc_raw_progress, &ahd);
+    }
+    int rc = libraw_dcraw_process(lr);
+    libraw_set_progress_handler(lr, NULL, NULL);
+    lr->params.no_interpolation = 0;
+    lr->params.exp_correc = exp_correc;
+    if (bayer_rgb && !ahd.done) rc = libraw_dcraw_process(lr); /* LibRaw's own demosaic */
+    return rc;
+}
+
 pc_status_t pc_raw_load_image(const char *path, int max_dim, int half_size, pc_image_t **out_img) {
     return pc_raw_load_image_ex(path, max_dim, half_size, out_img, NULL);
 }
@@ -427,7 +485,7 @@ pc_status_t pc_raw_load_image_ex(const char *path, int max_dim, int half_size,
         return PC_ERR_DECODE;
     }
 
-    if (libraw_dcraw_process(lr) != LIBRAW_SUCCESS) {
+    if (pc_raw_process(lr) != LIBRAW_SUCCESS) {
         libraw_close(lr);
         return PC_ERR_DECODE;
     }
@@ -440,10 +498,11 @@ pc_status_t pc_raw_load_image_ex(const char *path, int max_dim, int half_size,
         return PC_ERR_DECODE;
     }
 
+    /* `mem` is a copy: at 60 MP LibRaw's own buffers are 600 MB that need not overlap with the float image */
+    libraw_close(lr);
     pc_image_t *img = NULL;
     pc_status_t st = pc_convert_libraw_mem_image(mem, &img);
     libraw_dcraw_clear_mem(mem);
-    libraw_close(lr);
 
     if (st != PC_OK) return st;
 
